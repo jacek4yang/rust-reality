@@ -11,6 +11,7 @@
 //! UDP/443 + genuine HTTP/3 and stock Xray cases are `#[ignore]` and wired
 //! into Exact-head Native like the Direct XUDP gates.
 
+mod common;
 #[path = "support/socks_tcp.rs"]
 mod socks_tcp;
 
@@ -44,6 +45,7 @@ impl Drop for KillOnDrop {
 struct DirGuard(PathBuf);
 impl Drop for DirGuard {
     fn drop(&mut self) {
+        common::retain_process_logs_on_failure(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }

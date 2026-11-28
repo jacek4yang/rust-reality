@@ -415,8 +415,11 @@ jobs:
             ${{ runner.temp }}/rr-cloud-cell/**/*clock-transport*.log
             ${{ runner.temp }}/rr-cloud-cell/**/*clock-*.json
             ${{ runner.temp }}/rr-cloud-cell/**/*terminal*.json
+            ${{ runner.temp }}/rr-cloud-cell/**/terminal-status.json
             ${{ runner.temp }}/rr-cloud-cell/**/cell-diagnosis.json
             ${{ runner.temp }}/rr-cloud-cell/cells-summary.json
+            ${{ runner.temp }}/rr-cloud-cell/**/*-helper.stdout
+            ${{ runner.temp }}/rr-cloud-cell/**/*-helper.stderr
             ${{ runner.temp }}/rr-cloud-fixture/ssh-ready-failure.json
             ${{ runner.temp }}/rr-cloud-fixture/landing/serial.log
             ${{ runner.temp }}/rr-cloud-fixture/landing/provision.log

@@ -43,6 +43,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 
+mod common;
+
 const MARKER: &[u8] = b"rr-udp443-xudp-echo-ok";
 const H3_BODY: &[u8] = b"rust-reality-genuine-h3-udp443-ok";
 const DEST_443: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
@@ -58,6 +60,7 @@ impl Drop for KillOnDrop {
 struct DirGuard(PathBuf);
 impl Drop for DirGuard {
     fn drop(&mut self) {
+        common::retain_process_logs_on_failure(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
