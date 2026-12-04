@@ -54,8 +54,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential perl libtext-template-perl binutils curl ca-certificates \
             tar gzip unzip util-linux iproute2 iputils-ping
-          mkdir -p "$RUNNER_TEMP/qualification" "$RUNNER_TEMP/rr-runtime" "$RUNNER_TEMP/rr-cache"
+          mkdir -p "$RUNNER_TEMP/qualification" "$RUNNER_TEMP/qualification-diag" "$RUNNER_TEMP/rr-runtime" "$RUNNER_TEMP/rr-cache"
           echo "Q=$RUNNER_TEMP/qualification" >> "$GITHUB_ENV"
+          echo "RR_QUALIFICATION_DIAG=$RUNNER_TEMP/qualification-diag" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/rr-runtime" >> "$GITHUB_ENV"
           echo "XDG_CACHE_HOME=$RUNNER_TEMP/rr-cache" >> "$GITHUB_ENV"
           rustup toolchain install
@@ -1008,6 +1009,20 @@ jobs:
           path: ${{ runner.temp }}/qualification-public/
           if-no-files-found: error
           retention-days: 30
+      # Failure-only: cargo-test.log (including nxr-udp443-h3 / handoff-udp443-h3,
+      # which the PASS allowlist omits) and process logs retained into
+      # RR_QUALIFICATION_DIAG. Does not change the PASS names list, verdicts,
+      # evaluators, or thresholds. No configs or keys.
+      - name: Retain failure-only native diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-diagnostics-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            ${{ runner.temp }}/qualification/**/cargo-test.log
+            ${{ runner.temp }}/qualification-diag/
+          if-no-files-found: warn
+          retention-days: 7
 
   long-lived-connections:
     name: 600s connection matrix

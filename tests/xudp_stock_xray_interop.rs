@@ -25,6 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod common;
+
 const MARKER: &[u8] = b"rust-reality-xudp-stock-interop-ok";
 const QUIC_PROBE: &[u8] = b"\x00\x00\x00\x01quic-h3-udp443-probe-no-tcp";
 
@@ -39,6 +41,7 @@ impl Drop for KillOnDrop {
 struct DirGuard(PathBuf);
 impl Drop for DirGuard {
     fn drop(&mut self) {
+        common::retain_process_logs_on_failure(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
