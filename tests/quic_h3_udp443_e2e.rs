@@ -15,6 +15,9 @@
 //! Not native QUIC on the REALITY LINE: XUDP still carries UDP datagrams.
 //! Test-only Quinn/h3 deps; never linked into the production binary.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::{
     fs,
     io::{self, ErrorKind, IoSliceMut, Read, Write},
@@ -30,6 +33,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use ports::free_port;
 
 use bytes::{Buf, Bytes};
 use futures::future;
@@ -139,14 +144,6 @@ fn require_udp443_capability() {
     // Always fail closed when this binary is the mandatory gate: missing bind
     // privilege must never register as a green skip.
     let _probe = bind_udp443();
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local addr")
-        .port()
 }
 
 fn wait_tcp(port: u16, budget: Duration) {

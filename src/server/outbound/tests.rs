@@ -1360,13 +1360,10 @@ async fn an_established_session_relays_while_the_concurrency_limit_is_exhausted(
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_dial_releases_its_permit() {
-    // Reserve a port and drop the listener so connects are refused fast.
-    let refused_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("probe listener must bind")
-        .local_addr()
-        .expect("probe address must exist")
-        .port();
+    // Bind the target first, then reserve and drop a probe port so connects
+    // are refused fast. While the target listener is held the kernel cannot
+    // hand its port to the probe; the reverse order let the freed probe port
+    // be reassigned to the target (observed on an aarch64 runner).
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("target listener must bind");
@@ -1374,6 +1371,16 @@ async fn a_failed_dial_releases_its_permit() {
         .local_addr()
         .expect("target address must exist")
         .port();
+    let refused_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("probe listener must bind")
+        .local_addr()
+        .expect("probe address must exist")
+        .port();
+    assert_ne!(
+        refused_port, good_port,
+        "probe must not reuse the target port"
+    );
     let barrier = DirectBarrier::new(&DirectBarrierPolicy {
         max_concurrent: 1,
         max_per_second: 1_000,
