@@ -12,15 +12,20 @@
 //! These numbers are implementation-cost / loopback RTT, never Internet
 //! throughput and never a universal speedup claim.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{SocketAddr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+use ports::free_port;
 
 const MARKER: &[u8] = b"rr-xudp-perf-q4";
 
@@ -37,14 +42,6 @@ impl Drop for DirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local addr")
-        .port()
 }
 
 fn wait_port(port: u16, budget: Duration) {
