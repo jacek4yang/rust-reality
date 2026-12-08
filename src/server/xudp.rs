@@ -176,6 +176,32 @@ pub fn require_handoff_xudp_landward(
     }
 }
 
+/// Admits one destination-bearing packet on an open association (ADR 0060).
+///
+/// Every New/Keep destination is re-authorized before this call; the packet's
+/// capability must equal the association's, so a rewrite can never move an
+/// association to another egress class (no silent remapping, no Direct
+/// fallback). The landward gate for that capability is then re-checked.
+///
+/// # Errors
+///
+/// [`XudpSessionError::EgressCapabilityChanged`] when the capabilities differ;
+/// [`XudpSessionError::Outbound`] if the landward gate refuses.
+pub fn require_xudp_packet_capability(
+    packet: XudpEgressCapability,
+    association: XudpEgressCapability,
+) -> Result<(), XudpSessionError> {
+    if packet != association {
+        return Err(XudpSessionError::EgressCapabilityChanged);
+    }
+    match packet {
+        XudpEgressCapability::Direct => require_direct_xudp_landward(packet),
+        XudpEgressCapability::Nxr => require_nxr_xudp_landward(packet),
+        XudpEgressCapability::Handoff => require_handoff_xudp_landward(packet),
+    }
+    .map_err(XudpSessionError::Outbound)
+}
+
 /// Errors from server XUDP association handling.
 #[derive(Debug)]
 pub enum XudpSessionError {
@@ -899,6 +925,28 @@ pub fn drain_xudp_frames(buffer: &mut Vec<u8>) -> Result<Vec<XudpPacket>, XudpSe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_capability_must_equal_the_association_capability() {
+        let all = [
+            XudpEgressCapability::Direct,
+            XudpEgressCapability::Nxr,
+            XudpEgressCapability::Handoff,
+        ];
+        for association in all {
+            for packet in all {
+                let result = require_xudp_packet_capability(packet, association);
+                if packet == association {
+                    assert!(result.is_ok(), "{packet:?} on {association:?} must pass");
+                } else {
+                    assert!(
+                        matches!(result, Err(XudpSessionError::EgressCapabilityChanged)),
+                        "{packet:?} on {association:?} must fail closed: {result:?}"
+                    );
+                }
+            }
+        }
+    }
     use crate::protocol::vless::VISION_FLOW;
     use std::net::Ipv4Addr;
 
