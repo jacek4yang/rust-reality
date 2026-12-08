@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn missing_sidecar_means_idle() {
-        let dir = tempfile_dir();
+        let dir = tempfile_dir("idle");
         let exe = dir.join("server");
         fs::write(&exe, b"x").unwrap();
         assert_eq!(read_observe_hz(&exe), 0);
@@ -164,16 +164,20 @@ mod tests {
 
     #[test]
     fn sidecar_one_selects_observed() {
-        let dir = tempfile_dir();
+        let dir = tempfile_dir("observed");
         let exe = dir.join("server");
         fs::write(&exe, b"x").unwrap();
         fs::write(dir.join(OBSERVE_HZ_SIDECAR), "1\n").unwrap();
         assert_eq!(read_observe_hz(&exe), 1);
     }
 
-    fn tempfile_dir() -> PathBuf {
+    /// Per-test directory. The timestamp alone is not unique: the two tests
+    /// run in parallel and can read the same clock value, sharing one
+    /// directory so the idle test sees the observed test's sidecar.
+    fn tempfile_dir(test: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rr-evidence-observe-{}",
+            "rr-evidence-observe-{test}-{}-{}",
+            std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
