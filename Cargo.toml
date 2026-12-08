@@ -134,6 +134,10 @@ name = "nxr_request"
 harness = false
 
 [[bench]]
+name = "xudp_codec"
+harness = false
+
+[[bench]]
 name = "vision"
 harness = false
 
