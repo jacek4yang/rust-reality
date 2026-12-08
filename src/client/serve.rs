@@ -19,14 +19,25 @@ pub enum ClientRuntimeError {
     /// Configuration could not compile a LINE.
     Line(LineError),
     /// Listener bind failed.
-    Bind(io::Error),
+    Bind {
+        /// Address the listener tried to bind.
+        address: std::net::SocketAddr,
+        /// Operating-system failure.
+        source: io::Error,
+    },
     /// Accept failed.
     Accept(io::Error),
 }
 
 impl std::fmt::Display for ClientRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("client runtime failed")
+        match self {
+            Self::Line(source) => source.fmt(f),
+            Self::Bind { address, source } => {
+                write!(f, "failed to bind client listener {address}: {source}")
+            }
+            Self::Accept(source) => write!(f, "client listener accept failed: {source}"),
+        }
     }
 }
 
@@ -34,7 +45,8 @@ impl std::error::Error for ClientRuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Line(e) => Some(e),
-            Self::Bind(e) | Self::Accept(e) => Some(e),
+            Self::Bind { source, .. } => Some(source),
+            Self::Accept(e) => Some(e),
         }
     }
 }
@@ -103,10 +115,12 @@ async fn open_listener(
     } else {
         bind
     };
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(ClientRuntimeError::Bind)?;
-    let bound = listener.local_addr().map_err(ClientRuntimeError::Bind)?;
+    let bind_error = |source| ClientRuntimeError::Bind {
+        address: bind,
+        source,
+    };
+    let listener = TcpListener::bind(bind).await.map_err(bind_error)?;
+    let bound = listener.local_addr().map_err(bind_error)?;
     Ok((listener, bound))
 }
 
@@ -208,5 +222,26 @@ mod tests {
         );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn listener_bind_failure_names_the_address_and_cause() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = held.local_addr().unwrap();
+        let listener_cfg: ListenerConfig = serde_json::from_value(serde_json::json!({
+            "port": address.port(), "ipv4": "127.0.0.1"
+        }))
+        .unwrap();
+        let error = open_listener(&listener_cfg).await.unwrap_err();
+        assert!(
+            matches!(&error, ClientRuntimeError::Bind { address: bound, source }
+                if *bound == address && source.kind() == io::ErrorKind::AddrInUse),
+            "{error:?}"
+        );
+        let rendered = crate::cli::CliError::Client(error).to_string();
+        assert!(
+            rendered.starts_with(&format!("failed to bind client listener {address}: ")),
+            "{rendered}"
+        );
     }
 }
