@@ -279,6 +279,14 @@ The accepted layering (ADR 0008) is:
 - After a merge, `git fetch origin` and verify `origin/main` contains the merge
   before starting the next transaction. Do not stack a new PR on stale
   pre-merge main unless the stacking is intentional and stated.
+- Branches are temporary. Branch new work from the latest `origin/main`. After
+  a merge, confirm that the remote branch is gone. Handle the branch of a closed
+  or abandoned PR promptly, recording any independent value first. Do not keep
+  superseded `-vN` iteration branches. End each development round by pruning
+  leftover remote and local branches and finished worktrees, judging what is
+  merged squash-aware rather than by ancestry alone. With no active work, only
+  `main` remains. See `docs/en/development/development-workflow.md`
+  (Branch lifecycle).
 - **Before any destructive Git operation** (`git reset --hard`, `git clean`,
   `git restore .`, `git checkout .`, `git switch`, `git rebase`, `git pull`,
   `git merge`), an agent MUST first inspect:

@@ -137,6 +137,25 @@ action family。每个 `uses:` 引用都必须固定到完整 commit SHA。默�
 - 必须在计划合入的精确 head SHA 上通过 CI——旧 head 的绿色结果不能验证新提交。
 - 合入后执行 `git fetch origin`，下一分支从更新后的 `origin/main` 开始。
 
+### 分支生命周期
+
+所有非 `main` 分支都是临时分支，只服务于一项正在进行的变更。
+
+- 每个新任务先执行 `git fetch origin`，再从最新的 `origin/main` 创建新分支。
+- PR 合入后立即确认远程分支已删除。仓库设置会在合入时自动删除 head 分支；
+  如果分支仍然存在，用 `git push origin --delete <branch>` 删除。
+- PR 关闭或放弃后，及时处理对应分支：直接删除；如果其中有独立价值的成果
+  （代码、测试、证据），先记录到 PR、对应 issue 或 convergence 台账，再删除。
+- 不保留已被替代的迭代分支（`-v1`、`-v2`、`-v3` 等）。后续迭代合入或取代之后，
+  删除之前的分支。
+- 每轮开发结束时，列出远程分支（`git ls-remote --heads origin`）并清理残留。
+  本地执行 `git fetch --prune`，删除远程已不存在的本地分支，移除已完成的
+  worktree，但不得丢弃未提交或未推送的工作。
+- 没有进行中的开发时，只保留 `main`。
+- 清理分支不放宽任何门禁。删除分支前，必须以 squash 感知的方式把它的内容和
+  `main` 比对（squash merge 会改变提交 SHA，不能只凭祖先关系判断是否已合入）。
+  不为清理执行 force-push，也不删除 `main`、tag 或 release。
+
 ## 工具格式化纪律
 
 只格式化有意修改的文件。不要随意对 `tools/` 工作区运行 `cargo fmt --all`：
