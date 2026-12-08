@@ -793,6 +793,7 @@ fn run_cell(
                     command: format!("{role} guest helper"),
                     code: result.code,
                     stderr: result.stderr,
+                    test_failures: String::new(),
                 })
             }
         }) {
