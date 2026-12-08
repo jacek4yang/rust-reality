@@ -671,6 +671,8 @@ pub struct XudpNxrAssociation<'a> {
     seq_out: NxrUdpSeq,
     seq_in: NxrUdpSeq,
     last_uplink_destination: Destination,
+    /// Uplink frame storage reused for every datagram and the final CLOSE.
+    uplink_wire: Vec<u8>,
     inbound_buf: Vec<u8>,
     pending_downlink: VecDeque<crate::protocol::nxr_udp::NxrUdpFrame>,
     global_lease: Option<XudpGlobalLease<'a>>,
@@ -705,6 +707,7 @@ impl<'a> XudpNxrAssociation<'a> {
             seq_out: NxrUdpSeq::new(),
             seq_in: NxrUdpSeq::new(),
             last_uplink_destination: destination.clone(),
+            uplink_wire: Vec::new(),
             inbound_buf: Vec::new(),
             pending_downlink: VecDeque::new(),
             global_lease,
@@ -758,7 +761,6 @@ impl<'a> XudpNxrAssociation<'a> {
                 .seq_out
                 .next_out()
                 .map_err(XudpSessionError::NxrCarrier)?;
-            let mut wire = Vec::new();
             encode_frame(
                 &self.session,
                 DIR_LINE_TO_LANDING,
@@ -766,11 +768,11 @@ impl<'a> XudpNxrAssociation<'a> {
                 seq,
                 dest_for_frame.as_ref(),
                 &packet.payload,
-                &mut wire,
+                &mut self.uplink_wire,
             )
             .map_err(XudpSessionError::NxrCarrier)?;
             self.stream
-                .write_all(&wire)
+                .write_all(&self.uplink_wire)
                 .await
                 .map_err(XudpSessionError::Io)?;
             if !packet.payload.is_empty() {
@@ -853,7 +855,6 @@ impl<'a> XudpNxrAssociation<'a> {
     }
 
     pub async fn close(mut self, now: Instant) {
-        let mut wire = Vec::new();
         if let Ok(seq) = self.seq_out.next_out()
             && encode_frame(
                 &self.session,
@@ -862,11 +863,11 @@ impl<'a> XudpNxrAssociation<'a> {
                 seq,
                 None,
                 &[],
-                &mut wire,
+                &mut self.uplink_wire,
             )
             .is_ok()
         {
-            let _ = self.stream.write_all(&wire).await;
+            let _ = self.stream.write_all(&self.uplink_wire).await;
         }
         let _ = self.stream.shutdown().await;
         if let Some(lease) = self.global_lease {
@@ -1418,6 +1419,7 @@ mod tests {
             seq_out: NxrUdpSeq::new(),
             seq_in: NxrUdpSeq::new(),
             last_uplink_destination: source.clone(),
+            uplink_wire: Vec::new(),
             inbound_buf: Vec::new(),
             pending_downlink: VecDeque::new(),
             global_lease: None,
@@ -1456,5 +1458,83 @@ mod tests {
             Err(XudpSessionError::NxrCarrier(NxrUdpError::Sequence))
         ));
         assert_eq!(assoc.downlink_datagrams(), 1);
+    }
+
+    #[test]
+    fn nxr_uplink_reuses_frame_storage_across_datagrams() {
+        use crate::protocol::{nxr::NxrKey, nxr_udp::NxrUdpSessionKey};
+        use tokio::io::AsyncReadExt;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (line, mut landing) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let (line, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            (line.unwrap(), accepted.unwrap().0)
+        });
+        let drain = rt.spawn(async move {
+            let mut sink = vec![0_u8; 1 << 20];
+            while let Ok(n) = landing.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let budget = crate::transport::FdBudget::new(4);
+        let key = NxrKey::new([0x44; 32]);
+        let mut association = XudpNxrAssociation {
+            stream: line,
+            _permit: OutboundPermit::for_test(budget.try_acquire(1).unwrap()),
+            session: NxrUdpSessionKey::derive(&key, b"uplink-storage"),
+            seq_out: NxrUdpSeq::new(),
+            seq_in: NxrUdpSeq::new(),
+            last_uplink_destination: Destination::from(SocketAddr::from((
+                Ipv4Addr::new(9, 9, 9, 9),
+                53,
+            ))),
+            uplink_wire: Vec::new(),
+            inbound_buf: Vec::new(),
+            pending_downlink: VecDeque::new(),
+            global_lease: None,
+            last_activity: Instant::now(),
+            uplink_datagrams: 0,
+            downlink_datagrams: 0,
+        };
+        let packet = XudpPacket {
+            session_id: 0,
+            status: XudpSessionStatus::Keep,
+            option: crate::protocol::vless::XudpOption::DATA,
+            destination: None,
+            global_id: None,
+            payload: vec![0x5a; 1200],
+        };
+        let mut send = |rounds: usize| {
+            rt.block_on(async {
+                for _ in 0..rounds {
+                    association
+                        .handle_uplink_packet(&packet, None, Instant::now())
+                        .await
+                        .unwrap();
+                }
+            });
+        };
+        send(10);
+        let rounds = 1_000;
+        let measured = allocation_counter::measure(|| send(rounds));
+        // One fresh frame Vec per datagram would be `rounds` allocations; the
+        // margin only absorbs runtime bookkeeping, not per-datagram storage.
+        assert!(
+            measured.count_total < (rounds / 10) as u64,
+            "{} allocations for {rounds} uplink datagrams",
+            measured.count_total
+        );
+        drop(association);
+        drain.abort();
     }
 }
