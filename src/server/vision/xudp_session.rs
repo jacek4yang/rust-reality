@@ -20,6 +20,7 @@ use crate::server::xudp::{
     XUDP_ASSOCIATION_IDLE, XudpDirectAssociation, XudpEgressCapability, XudpNxrAssociation,
     XudpSessionError, authorize_xudp_egress, drain_xudp_frames, process_xudp_global_map,
     require_direct_xudp_landward, require_handoff_xudp_landward, require_nxr_xudp_landward,
+    require_xudp_packet_capability,
 };
 
 use super::VisionHandler;
@@ -304,32 +305,8 @@ impl VisionHandler {
                         let now = std::time::Instant::now();
                         let resolved = if let Some((capability, resolved, _)) = authorized.as_ref()
                         {
-                            if *capability != assoc.capability() {
-                                return Err(VisionSessionError::Xudp(
-                                    XudpSessionError::EgressCapabilityChanged,
-                                ));
-                            }
-                            match capability {
-                                XudpEgressCapability::Direct => {
-                                    require_direct_xudp_landward(*capability).map_err(|error| {
-                                        VisionSessionError::Xudp(XudpSessionError::Outbound(error))
-                                    })?;
-                                }
-                                XudpEgressCapability::Nxr => {
-                                    require_nxr_xudp_landward(*capability).map_err(|error| {
-                                        VisionSessionError::Xudp(XudpSessionError::Outbound(error))
-                                    })?;
-                                }
-                                XudpEgressCapability::Handoff => {
-                                    require_handoff_xudp_landward(*capability).map_err(
-                                        |error| {
-                                            VisionSessionError::Xudp(XudpSessionError::Outbound(
-                                                error,
-                                            ))
-                                        },
-                                    )?;
-                                }
-                            }
+                            require_xudp_packet_capability(*capability, assoc.capability())
+                                .map_err(VisionSessionError::Xudp)?;
                             Some(resolved.clone())
                         } else {
                             None
@@ -416,40 +393,11 @@ impl VisionHandler {
                                             dest,
                                         )
                                         .await?;
-                                    if capability != assoc.capability() {
-                                        return Err(VisionSessionError::Xudp(
-                                            XudpSessionError::EgressCapabilityChanged,
-                                        ));
-                                    }
-                                    match capability {
-                                        XudpEgressCapability::Direct => {
-                                            require_direct_xudp_landward(capability).map_err(
-                                                |error| {
-                                                    VisionSessionError::Xudp(
-                                                        XudpSessionError::Outbound(error),
-                                                    )
-                                                },
-                                            )?;
-                                        }
-                                        XudpEgressCapability::Nxr => {
-                                            require_nxr_xudp_landward(capability).map_err(
-                                                |error| {
-                                                    VisionSessionError::Xudp(
-                                                        XudpSessionError::Outbound(error),
-                                                    )
-                                                },
-                                            )?;
-                                        }
-                                        XudpEgressCapability::Handoff => {
-                                            require_handoff_xudp_landward(capability).map_err(
-                                                |error| {
-                                                    VisionSessionError::Xudp(
-                                                        XudpSessionError::Outbound(error),
-                                                    )
-                                                },
-                                            )?;
-                                        }
-                                    }
+                                    require_xudp_packet_capability(
+                                        capability,
+                                        assoc.capability(),
+                                    )
+                                    .map_err(VisionSessionError::Xudp)?;
                                     Some(resolved)
                                 } else {
                                     None
