@@ -288,38 +288,61 @@ pub fn encode_xudp_packet(
             length: payload.len(),
         })?;
 
-    // Failure-atomic: stage into a scratch buffer and append only on success so
-    // a MetaTooLarge / address error cannot leave a partial frame in `output`.
-    let mut staged = Vec::with_capacity(2 + XUDP_MAX_META_LEN + 2 + payload.len());
-    staged.extend_from_slice(&[0, 0]); // metaLen placeholder
-    staged.extend_from_slice(&0_u16.to_be_bytes()); // session id 0
-
-    if new_association {
-        staged.push(XudpSessionStatus::New as u8);
-        staged.push(XudpOption::DATA.as_byte());
-        staged.push(XudpNetwork::Udp as u8);
-        write_port_then_address(&mut staged, destination)?;
-        if let Some(id) = global_id {
-            staged.extend_from_slice(&id);
-        }
-    } else {
-        staged.push(XudpSessionStatus::Keep as u8);
-        staged.push(XudpOption::DATA.as_byte());
-        if rewrite_destination {
-            staged.push(XudpNetwork::Udp as u8);
-            write_port_then_address(&mut staged, destination)?;
-        }
+    // Failure-atomic: write in place after the caller's bytes and truncate
+    // back to `start` on any error, so a MetaTooLarge / address error cannot
+    // leave a partial frame in `output`. Writing in place (instead of staging
+    // and appending) avoids one allocation and one payload copy per datagram.
+    let start = output.len();
+    output.reserve(2 + XUDP_MAX_META_LEN + 2 + payload.len());
+    if let Err(error) = write_xudp_metadata(
+        destination,
+        new_association,
+        global_id,
+        rewrite_destination,
+        output,
+    ) {
+        output.truncate(start);
+        return Err(error);
     }
-
-    let meta_len = staged.len() - 2;
+    let meta_len = output.len() - start - 2;
     if meta_len > XUDP_MAX_META_LEN {
+        output.truncate(start);
         return Err(XudpCodecError::MetaTooLarge { length: meta_len });
     }
     let meta_len_u16 = u16::try_from(meta_len).expect("meta_len fits u16 after bound check");
-    staged[0..2].copy_from_slice(&meta_len_u16.to_be_bytes());
-    staged.extend_from_slice(&payload_len.to_be_bytes());
-    staged.extend_from_slice(payload);
-    output.extend_from_slice(&staged);
+    output[start..start + 2].copy_from_slice(&meta_len_u16.to_be_bytes());
+    output.extend_from_slice(&payload_len.to_be_bytes());
+    output.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Appends the metaLen placeholder and the Mux metadata of one XUDP frame.
+fn write_xudp_metadata(
+    destination: &Destination,
+    new_association: bool,
+    global_id: Option<XudpGlobalId>,
+    rewrite_destination: bool,
+    output: &mut Vec<u8>,
+) -> Result<(), XudpCodecError> {
+    output.extend_from_slice(&[0, 0]); // metaLen placeholder
+    output.extend_from_slice(&0_u16.to_be_bytes()); // session id 0
+
+    if new_association {
+        output.push(XudpSessionStatus::New as u8);
+        output.push(XudpOption::DATA.as_byte());
+        output.push(XudpNetwork::Udp as u8);
+        write_port_then_address(output, destination)?;
+        if let Some(id) = global_id {
+            output.extend_from_slice(&id);
+        }
+    } else {
+        output.push(XudpSessionStatus::Keep as u8);
+        output.push(XudpOption::DATA.as_byte());
+        if rewrite_destination {
+            output.push(XudpNetwork::Udp as u8);
+            write_port_then_address(output, destination)?;
+        }
+    }
     Ok(())
 }
 
@@ -735,6 +758,44 @@ mod tests {
             out,
             vec![0xAA, 0xBB],
             "failed encode must be failure-atomic"
+        );
+    }
+
+    #[test]
+    fn repeated_encode_into_reserved_output_does_not_allocate() {
+        let cases = [
+            Destination::new(Address::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), 443),
+            Destination::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443),
+            Destination::new(Address::Domain("a".repeat(255)), 53),
+        ];
+        let payload = vec![0x5a; XUDP_MAX_PAYLOAD_LEN];
+        let mut output = Vec::with_capacity(2 + XUDP_MAX_META_LEN + 2 + XUDP_MAX_PAYLOAD_LEN);
+        let measured = allocation_counter::measure(|| {
+            for destination in &cases {
+                for (new_association, global_id, rewrite) in [
+                    (true, Some([7; 8]), false),
+                    (false, None, false),
+                    (false, None, true),
+                ] {
+                    for _ in 0..64 {
+                        output.clear();
+                        encode_xudp_packet(
+                            std::hint::black_box(destination),
+                            std::hint::black_box(&payload),
+                            new_association,
+                            global_id,
+                            rewrite,
+                            &mut output,
+                        )
+                        .expect("datagram must encode");
+                        std::hint::black_box(output.as_slice());
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            measured.count_total, 0,
+            "XUDP encode into reserved output must not allocate: {measured:?}"
         );
     }
 
