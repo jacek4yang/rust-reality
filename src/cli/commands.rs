@@ -48,8 +48,7 @@ fn run_client_node(client: &crate::config::node::ClientConfig) -> Result<(), Cli
         .build()?;
     let result = runtime.block_on(crate::client::run_client(client));
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    result.map_err(|error| CliError::Io(std::io::Error::other(error.to_string())))?;
-    Ok(())
+    result.map_err(CliError::Client)
 }
 
 pub(crate) fn run_server(arguments: ConfigPath) -> Result<(), CliError> {
