@@ -156,6 +156,30 @@ policy deliberately.
 - After merging, `git fetch origin` and start the next branch from the updated
   `origin/main`.
 
+### Branch lifecycle
+
+Every non-`main` branch is temporary and exists only for one active change.
+
+- Start each new task on a fresh branch created from the latest `origin/main`
+  (`git fetch origin` first).
+- Right after a PR merges, confirm that its remote branch was deleted. The
+  repository setting deletes head branches on merge automatically; if the
+  branch still exists, delete it with `git push origin --delete <branch>`.
+- When a PR is closed or abandoned, handle its branch promptly: delete it, or
+  first record anything of independent value (code, tests, evidence) on the
+  PR, its issue, or the convergence ledger, then delete it.
+- Do not keep superseded iteration branches (`-v1`, `-v2`, `-v3`, and so on).
+  Once a later iteration lands or replaces them, delete the earlier ones.
+- At the end of each development round, list the remote branches
+  (`git ls-remote --heads origin`) and clean up any leftovers. Locally, run
+  `git fetch --prune`, delete local branches whose remote is gone, and remove
+  finished worktrees, without discarding uncommitted or unpushed work.
+- When no development is active, only `main` remains.
+- Branch cleanup never relaxes any gate. Delete a branch only after a
+  squash-aware check of its content against `main` (squash merges change
+  commit SHAs, so ancestry alone does not prove a merge). Never force-push
+  to clean up, and never delete `main`, tags, or releases.
+
 ## Tooling formatting discipline
 
 Format only files you intentionally touched. Never run `cargo fmt --all` over
