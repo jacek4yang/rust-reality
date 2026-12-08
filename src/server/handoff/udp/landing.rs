@@ -331,9 +331,11 @@ async fn handle_packet<P>(
     let received = {
         let mut endpoint = session.endpoint.lock().await;
         // Replies to probes go to the authenticated sender's address.
+        // Own the datagram: egress must not hold the endpoint lock.
         let received = endpoint
             .receive(socket, Target::To(source), packet, now)
-            .await;
+            .await
+            .map(Received::into_owned);
         if received.is_err() {
             endpoint.note_rejected();
         }

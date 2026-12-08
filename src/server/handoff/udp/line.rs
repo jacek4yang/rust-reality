@@ -251,10 +251,14 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => continue,
                 Err(error) => return Err(XudpSessionError::Io(error)),
             };
-            let packet = self.recv_buf[..length].to_vec();
             match self
                 .endpoint
-                .receive(&self.socket, Target::Connected, &packet, now)
+                .receive(
+                    &self.socket,
+                    Target::Connected,
+                    &self.recv_buf[..length],
+                    now,
+                )
                 .await
             {
                 Ok(Received::Data(source, payload)) => {
@@ -263,7 +267,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                     output.clear();
                     encode_xudp_packet(
                         &Destination::from(source),
-                        &payload,
+                        payload,
                         false,
                         None,
                         true,

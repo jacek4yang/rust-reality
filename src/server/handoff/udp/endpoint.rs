@@ -28,14 +28,30 @@ pub(crate) enum Target {
 }
 
 /// One received, authenticated packet's meaning for the owner.
+///
+/// [`ChannelEndpoint::receive`] lends the datagram (`P = &[u8]`) from the
+/// endpoint's own plaintext storage, so LINE encodes it without a copy. An
+/// owner that must release the endpoint first takes [`Received::into_owned`].
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Received {
+pub(crate) enum Received<P> {
     /// A whole datagram with its destination (uplink) or source (downlink).
-    Data(SocketAddr, Vec<u8>),
+    Data(SocketAddr, P),
     OpenAck,
     Close,
     /// Control traffic fully handled here, or an incomplete fragment group.
     Handled,
+}
+
+impl Received<&[u8]> {
+    /// Copies a lent datagram so the endpoint borrow can end.
+    pub(crate) fn into_owned(self) -> Received<Vec<u8>> {
+        match self {
+            Self::Data(address, payload) => Received::Data(address, payload.to_vec()),
+            Self::OpenAck => Received::OpenAck,
+            Self::Close => Received::Close,
+            Self::Handled => Received::Handled,
+        }
+    }
 }
 
 /// Builds the prober for one direction from the configured fixed MTU or
@@ -281,19 +297,22 @@ impl ChannelEndpoint {
         target: Target,
         packet: &[u8],
         now: Instant,
-    ) -> Result<Received, UdpPacketError> {
+    ) -> Result<Received<&[u8]>, UdpPacketError> {
         let packet_type = self.channel.open(packet, &mut self.plain)?;
         match packet_type {
             PacketType::Data => {
                 let (address, payload) = decode_data(&self.plain)?;
-                Ok(Received::Data(address, payload.to_vec()))
+                Ok(Received::Data(address, payload))
             }
             PacketType::Frag => match self.reassembler.insert(&self.plain, now)? {
                 Some(whole) => {
                     self.stats.reassembled_datagrams =
                         self.stats.reassembled_datagrams.saturating_add(1);
-                    let (address, payload) = decode_data(&whole)?;
-                    Ok(Received::Data(address, payload.to_vec()))
+                    // The reassembled group becomes the plaintext storage
+                    // the datagram is lent from.
+                    self.plain = whole;
+                    let (address, payload) = decode_data(&self.plain)?;
+                    Ok(Received::Data(address, payload))
                 }
                 None => Ok(Received::Handled),
             },
