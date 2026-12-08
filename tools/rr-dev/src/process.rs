@@ -126,6 +126,9 @@ pub enum ToolError {
         code: Option<i32>,
         /// Captured standard error, truncated for readability.
         stderr: String,
+        /// The libtest failure report from captured standard output, truncated
+        /// for readability; empty when stdout carried none.
+        test_failures: String,
     },
     /// The child exceeded its execution deadline and was terminated.
     Timeout {
@@ -165,16 +168,20 @@ impl fmt::Display for ToolError {
                 command,
                 code,
                 stderr,
+                test_failures,
             } => {
                 let status = match code {
                     Some(code) => format!("exit status {code}"),
                     None => "terminated by signal".to_owned(),
                 };
-                if stderr.is_empty() {
-                    write!(formatter, "`{command}` failed with {status}")
-                } else {
-                    write!(formatter, "`{command}` failed with {status}\n{stderr}")
+                write!(formatter, "`{command}` failed with {status}")?;
+                if !stderr.is_empty() {
+                    write!(formatter, "\n{stderr}")?;
                 }
+                if !test_failures.is_empty() {
+                    write!(formatter, "\ntest failures (stdout):\n{test_failures}")?;
+                }
+                Ok(())
             }
             Self::Timeout { command, timeout } => {
                 write!(
@@ -481,6 +488,7 @@ impl Tool {
             command: self.redacted(),
             code: outcome.code,
             stderr: terminal_excerpt(&outcome.stderr),
+            test_failures: test_failure_excerpt(&outcome.stdout),
         })
     }
 
@@ -806,6 +814,22 @@ pub(crate) fn terminal_excerpt(text: &str) -> String {
     )
 }
 
+/// Shortens libtest's failure report so a failing `cargo test` names its
+/// failing tests and their panic messages in the terminal.
+///
+/// libtest prints each failing test's captured output and assertion to
+/// stdout, starting at a line that is exactly `failures:`, while the stderr
+/// excerpt only says that a test binary failed. Only that report is kept,
+/// never other stdout, so no unrelated command output reaches the terminal.
+pub(crate) fn test_failure_excerpt(stdout: &str) -> String {
+    let report = if stdout.starts_with("failures:\n") {
+        Some(0)
+    } else {
+        stdout.find("\nfailures:\n").map(|start| start + 1)
+    };
+    report.map_or_else(String::new, |start| terminal_excerpt(&stdout[start..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +845,34 @@ mod tests {
         ));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_libtest_failure_report_is_kept_from_stdout() {
+        let stdout = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\nfailures:\n\n---- b stdout ----\nassertion `left == right` failed\n  left: 1\n right: 0\n\nfailures:\n    b\n\ntest result: FAILED. 1 passed; 1 failed\n";
+        let excerpt = test_failure_excerpt(stdout);
+        assert!(
+            excerpt.starts_with("failures:\n\n---- b stdout ----"),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains(" right: 0"), "{excerpt}");
+        assert!(!excerpt.contains("running 2 tests"), "{excerpt}");
+        assert_eq!(test_failure_excerpt("cargo fmt diff\nfailures: none\n"), "");
+        assert_eq!(test_failure_excerpt(""), "");
+    }
+
+    #[test]
+    fn a_failed_test_command_reports_the_failure_report() {
+        let error = ToolError::Failed {
+            command: "cargo test".to_owned(),
+            code: Some(101),
+            stderr: "error: test failed".to_owned(),
+            test_failures: "failures:\n    b".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`cargo test` failed with exit status 101\nerror: test failed\ntest failures (stdout):\nfailures:\n    b"
+        );
     }
 
     #[test]
@@ -895,6 +947,32 @@ mod tests {
         let probed = tool.probe().expect("probe must capture a failing exit");
         assert!(!probed.success());
         assert!(matches!(tool.run(), Err(ToolError::Failed { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_logged_failing_test_run_reports_its_libtest_failures() {
+        let dir = scratch("rr-dev-test-failures");
+        let error = Tool::new("sh")
+            .args([
+                "-c",
+                "printf 'running 1 test\\n\\nfailures:\\n\\n---- b stdout ----\\n right: 0\\n'; echo 'error: test failed' >&2; exit 101",
+            ])
+            .log_output(dir.join("stdout.log"), dir.join("stderr.log"))
+            .run()
+            .expect_err("a non-zero exit must fail");
+        let rendered = error.to_string();
+        assert!(rendered.contains("error: test failed"), "{rendered}");
+        assert!(
+            rendered
+                .contains("test failures (stdout):\nfailures:\n\n---- b stdout ----\n right: 0"),
+            "{rendered}"
+        );
+        let (_, report) = rendered
+            .split_once("test failures (stdout):\n")
+            .expect("the failure report must be rendered");
+        assert!(!report.contains("running 1 test"), "{rendered}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
