@@ -25,7 +25,7 @@ pub use open::{
     open_authenticated_prefix, udp_open_len_from_header,
 };
 pub use seq::NxrUdpSeq;
-pub use wire::{NxrUdpFrame, decode_frame, drain_frames, encode_frame, frame_wire_len_from_prefix};
+pub use wire::{NxrUdpFrame, decode_frame, encode_frame, frame_wire_len_from_prefix, next_frame};
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub use wire::fuzz_decode_frame;
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_handles_split_and_coalesced_frames() {
+    fn next_frame_handles_split_and_coalesced_frames() {
         let session = NxrUdpSessionKey::derive(&key(), b"prefix");
         let mut a = Vec::new();
         let mut b = Vec::new();
@@ -177,18 +177,72 @@ mod tests {
 
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&a[..3]);
-        assert!(
-            drain_frames(&mut buffer, &session, DIR_LANDING_TO_LINE)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            next_frame(&buffer, &session, DIR_LANDING_TO_LINE).unwrap(),
+            None
         );
-        buffer.extend_from_slice(&a[3..]);
+        buffer.extend_from_slice(&a[3..a.len() - 1]);
+        assert_eq!(
+            next_frame(&buffer, &session, DIR_LANDING_TO_LINE).unwrap(),
+            None
+        );
+        buffer.push(a[a.len() - 1]);
         buffer.extend_from_slice(&b);
-        let frames = drain_frames(&mut buffer, &session, DIR_LANDING_TO_LINE).unwrap();
-        assert!(buffer.is_empty());
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].payload, b"one");
-        assert_eq!(frames[1].payload, b"two");
+        let (first, first_len) = next_frame(&buffer, &session, DIR_LANDING_TO_LINE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_len, a.len());
+        assert_eq!(first.payload, b"one");
+        let (second, second_len) = next_frame(&buffer[first_len..], &session, DIR_LANDING_TO_LINE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_len, b.len());
+        assert_eq!(second.payload, b"two");
+        assert_eq!(
+            next_frame(
+                &buffer[first_len + second_len..],
+                &session,
+                DIR_LANDING_TO_LINE
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn next_frame_borrows_ip_addressed_frames_without_allocating() {
+        let session = NxrUdpSessionKey::derive(&key(), b"borrowed");
+        let source = Destination::new(Address::Ipv4(Ipv4Addr::new(9, 9, 9, 9)), 53);
+        let mut buffer = Vec::new();
+        let mut wire = Vec::new();
+        for seq in 0..64 {
+            encode_frame(
+                &session,
+                DIR_LINE_TO_LANDING,
+                FRAME_TYPE_DATAGRAM,
+                seq,
+                Some(&source),
+                &[0x5a; 1200],
+                &mut wire,
+            )
+            .unwrap();
+            buffer.extend_from_slice(&wire);
+        }
+        let mut decoded = 0;
+        let measured = allocation_counter::measure(|| {
+            let mut consumed = 0;
+            while let Some((frame, len)) =
+                next_frame(&buffer[consumed..], &session, DIR_LINE_TO_LANDING).unwrap()
+            {
+                assert_eq!(frame.payload, [0x5a; 1200]);
+                assert_eq!(frame.destination.as_ref(), Some(&source));
+                consumed += len;
+                decoded += 1;
+            }
+            assert_eq!(consumed, buffer.len());
+        });
+        assert_eq!(decoded, 64);
+        assert_eq!(measured.count_total, 0);
     }
 
     #[test]

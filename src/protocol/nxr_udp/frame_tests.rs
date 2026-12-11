@@ -40,7 +40,7 @@ fn domain_destination(length: usize) -> Vec<u8> {
     destination
 }
 
-fn decode(wire: &[u8]) -> Result<super::NxrUdpFrame, NxrUdpError> {
+fn decode(wire: &[u8]) -> Result<super::NxrUdpFrame<'_>, NxrUdpError> {
     decode_frame(wire, &session(), DIR_LINE_TO_LANDING).map(|(frame, _)| frame)
 }
 
@@ -77,7 +77,8 @@ fn authenticated_bodies_reject_unknown_types_trailing_bytes_and_oversized_payloa
     assert_eq!(decode(&sealed(&trailing)), Err(NxrUdpError::Length));
 
     let at_cap = vec![0_u8; NXR_UDP_MAX_PAYLOAD];
-    let frame = decode(&sealed(&body(FRAME_TYPE_DATAGRAM, 0, &[], &at_cap))).unwrap();
+    let wire = sealed(&body(FRAME_TYPE_DATAGRAM, 0, &[], &at_cap));
+    let frame = decode(&wire).unwrap();
     assert_eq!(frame.payload.len(), NXR_UDP_MAX_PAYLOAD);
     let over = vec![0_u8; NXR_UDP_MAX_PAYLOAD + 1];
     assert_eq!(
@@ -95,13 +96,13 @@ fn authenticated_destinations_reject_port_zero_and_out_of_range_domains() {
         Err(NxrUdpError::Port)
     );
 
-    let frame = decode(&sealed(&body(
+    let wire = sealed(&body(
         FRAME_TYPE_DATAGRAM,
         1,
         &domain_destination(MAX_DOMAIN_LEN),
         b"x",
-    )))
-    .expect("maximum domain is accepted");
+    ));
+    let frame = decode(&wire).expect("maximum domain is accepted");
     assert_eq!(
         frame.destination,
         Some(Destination::new(

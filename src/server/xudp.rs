@@ -11,7 +11,7 @@
 //! [`crate::server::handoff::udp::XudpHandoffUdpAssociation`]) — never silently as Direct.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     error::Error,
     fmt,
     net::{IpAddr, SocketAddr},
@@ -27,7 +27,7 @@ use tokio::{
 use crate::protocol::{
     nxr_udp::{
         DIR_LANDING_TO_LINE, DIR_LINE_TO_LANDING, FRAME_TYPE_CLOSE, FRAME_TYPE_DATAGRAM,
-        NxrUdpError, NxrUdpSeq, NxrUdpSessionKey, drain_frames, encode_frame,
+        NxrUdpError, NxrUdpFrame, NxrUdpSeq, NxrUdpSessionKey, encode_frame, next_frame,
     },
     vless::{
         Address, Destination, XudpCodecError, XudpGlobalId, XudpPacket, XudpSessionStatus,
@@ -699,8 +699,11 @@ pub struct XudpNxrAssociation<'a> {
     last_uplink_destination: Destination,
     /// Uplink frame storage reused for every datagram and the final CLOSE.
     uplink_wire: Vec<u8>,
+    /// Downlink stream bytes; frames are decoded in place from
+    /// `inbound_buf[inbound_start..]` and the consumed prefix is compacted
+    /// once before each read.
     inbound_buf: Vec<u8>,
-    pending_downlink: VecDeque<crate::protocol::nxr_udp::NxrUdpFrame>,
+    inbound_start: usize,
     global_lease: Option<XudpGlobalLease<'a>>,
     last_activity: Instant,
     uplink_datagrams: u64,
@@ -735,7 +738,7 @@ impl<'a> XudpNxrAssociation<'a> {
             last_uplink_destination: destination.clone(),
             uplink_wire: Vec::new(),
             inbound_buf: Vec::new(),
-            pending_downlink: VecDeque::new(),
+            inbound_start: 0,
             global_lease,
             last_activity: now,
             uplink_datagrams: 0,
@@ -817,21 +820,21 @@ impl<'a> XudpNxrAssociation<'a> {
         now: Instant,
     ) -> Result<usize, XudpSessionError> {
         loop {
-            if let Some(frame) = self.pending_downlink.pop_front() {
-                return self.finish_downlink_frame(frame, output, now);
+            if let Some((frame, len)) = next_frame(
+                &self.inbound_buf[self.inbound_start..],
+                &self.session,
+                DIR_LANDING_TO_LINE,
+            )
+            .map_err(XudpSessionError::NxrCarrier)?
+            {
+                self.inbound_start += len;
+                encode_downlink_frame(&mut self.seq_in, frame, output)?;
+                self.downlink_datagrams = self.downlink_datagrams.saturating_add(1);
+                self.last_activity = now;
+                return Ok(output.len());
             }
-            while self.inbound_buf.len() >= 4 {
-                let frames =
-                    drain_frames(&mut self.inbound_buf, &self.session, DIR_LANDING_TO_LINE)
-                        .map_err(XudpSessionError::NxrCarrier)?;
-                if frames.is_empty() {
-                    break;
-                }
-                self.pending_downlink.extend(frames);
-                if let Some(frame) = self.pending_downlink.pop_front() {
-                    return self.finish_downlink_frame(frame, output, now);
-                }
-            }
+            self.inbound_buf.drain(..self.inbound_start);
+            self.inbound_start = 0;
             let n = self
                 .stream
                 .read_buf(&mut self.inbound_buf)
@@ -847,37 +850,6 @@ impl<'a> XudpNxrAssociation<'a> {
                 return Err(XudpSessionError::NxrCarrier(NxrUdpError::Length));
             }
         }
-    }
-
-    fn finish_downlink_frame(
-        &mut self,
-        frame: crate::protocol::nxr_udp::NxrUdpFrame,
-        output: &mut Vec<u8>,
-        now: Instant,
-    ) -> Result<usize, XudpSessionError> {
-        self.seq_in
-            .accept_in(frame.seq)
-            .map_err(XudpSessionError::NxrCarrier)?;
-        if frame.frame_type == FRAME_TYPE_CLOSE {
-            return Err(XudpSessionError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "NXR UDP association closed by LANDING",
-            )));
-        }
-        if frame.frame_type != FRAME_TYPE_DATAGRAM {
-            return Err(XudpSessionError::NxrCarrier(NxrUdpError::FrameType));
-        }
-        // LANDING must identify the actual UDP source. Inferring it from an
-        // uplink target mislabels delayed replies after a destination rewrite.
-        let dest = frame
-            .destination
-            .as_ref()
-            .ok_or(XudpSessionError::NxrCarrier(NxrUdpError::Address))?;
-        output.clear();
-        encode_xudp_packet(dest, &frame.payload, false, None, true, output)?;
-        self.downlink_datagrams = self.downlink_datagrams.saturating_add(1);
-        self.last_activity = now;
-        Ok(output.len())
     }
 
     pub async fn close(mut self, now: Instant) {
@@ -900,6 +872,35 @@ impl<'a> XudpNxrAssociation<'a> {
             lease.release(now);
         }
     }
+}
+
+/// Checks one LANDING frame and encodes it as an XUDP Keep frame.
+fn encode_downlink_frame(
+    seq_in: &mut NxrUdpSeq,
+    frame: NxrUdpFrame<'_>,
+    output: &mut Vec<u8>,
+) -> Result<(), XudpSessionError> {
+    seq_in
+        .accept_in(frame.seq)
+        .map_err(XudpSessionError::NxrCarrier)?;
+    if frame.frame_type == FRAME_TYPE_CLOSE {
+        return Err(XudpSessionError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "NXR UDP association closed by LANDING",
+        )));
+    }
+    if frame.frame_type != FRAME_TYPE_DATAGRAM {
+        return Err(XudpSessionError::NxrCarrier(NxrUdpError::FrameType));
+    }
+    // LANDING must identify the actual UDP source. Inferring it from an
+    // uplink target mislabels delayed replies after a destination rewrite.
+    let dest = frame
+        .destination
+        .as_ref()
+        .ok_or(XudpSessionError::NxrCarrier(NxrUdpError::Address))?;
+    output.clear();
+    encode_xudp_packet(dest, frame.payload, false, None, true, output)?;
+    Ok(())
 }
 
 /// Decode and drain complete XUDP frames from a Vision plaintext buffer.
@@ -1469,7 +1470,7 @@ mod tests {
             last_uplink_destination: source.clone(),
             uplink_wire: Vec::new(),
             inbound_buf: Vec::new(),
-            pending_downlink: VecDeque::new(),
+            inbound_start: 0,
             global_lease: None,
             last_activity: Instant::now(),
             uplink_datagrams: 0,
@@ -1548,7 +1549,7 @@ mod tests {
             ))),
             uplink_wire: Vec::new(),
             inbound_buf: Vec::new(),
-            pending_downlink: VecDeque::new(),
+            inbound_start: 0,
             global_lease: None,
             last_activity: Instant::now(),
             uplink_datagrams: 0,
@@ -1584,5 +1585,92 @@ mod tests {
         );
         drop(association);
         drain.abort();
+    }
+
+    #[test]
+    fn nxr_downlink_borrows_frames_from_the_receive_buffer() {
+        use crate::protocol::{
+            nxr::NxrKey,
+            nxr_udp::{DIR_LANDING_TO_LINE, FRAME_TYPE_DATAGRAM, NxrUdpSessionKey, encode_frame},
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (line, mut landing) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let (line, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            (line.unwrap(), accepted.unwrap().0)
+        });
+        let key = NxrKey::new([0x44; 32]);
+        let session = NxrUdpSessionKey::derive(&key, b"downlink-storage");
+        let source = Destination::from(SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)));
+        let warmup = 10_usize;
+        let rounds = 1_000_usize;
+        let mut burst = Vec::new();
+        let mut wire = Vec::new();
+        for seq in 0..warmup + rounds {
+            encode_frame(
+                &session,
+                DIR_LANDING_TO_LINE,
+                FRAME_TYPE_DATAGRAM,
+                u32::try_from(seq).unwrap(),
+                Some(&source),
+                &[0x5a; 1200],
+                &mut wire,
+            )
+            .unwrap();
+            burst.extend_from_slice(&wire);
+        }
+        let budget = crate::transport::FdBudget::new(4);
+        let mut association = XudpNxrAssociation {
+            stream: line,
+            _permit: OutboundPermit::for_test(budget.try_acquire(1).unwrap()),
+            session,
+            seq_out: NxrUdpSeq::new(),
+            seq_in: NxrUdpSeq::new(),
+            last_uplink_destination: source.clone(),
+            uplink_wire: Vec::new(),
+            inbound_buf: Vec::new(),
+            inbound_start: 0,
+            global_lease: None,
+            last_activity: Instant::now(),
+            uplink_datagrams: 0,
+            downlink_datagrams: 0,
+        };
+        let writer = rt.spawn(async move {
+            landing.write_all(&burst).await.unwrap();
+            landing
+        });
+        let mut output = Vec::with_capacity(2048);
+        let mut receive = |count: usize| {
+            rt.block_on(async {
+                for _ in 0..count {
+                    association
+                        .recv_downlink_frame(&mut [], &mut output, Instant::now())
+                        .await
+                        .unwrap();
+                    assert_eq!(&output[output.len() - 1200..], &[0x5a; 1200]);
+                }
+            });
+        };
+        receive(warmup);
+        let measured = allocation_counter::measure(|| receive(rounds));
+        // An owned frame (payload copy plus the per-drain frame Vec) would be
+        // at least `rounds` allocations; the margin only absorbs runtime
+        // bookkeeping, not per-datagram storage.
+        assert!(
+            measured.count_total < (rounds / 10) as u64,
+            "{} allocations ({} bytes) for {rounds} downlink datagrams",
+            measured.count_total,
+            measured.bytes_total
+        );
+        assert_eq!(association.downlink_datagrams(), (warmup + rounds) as u64);
+        drop(rt.block_on(writer).unwrap());
     }
 }

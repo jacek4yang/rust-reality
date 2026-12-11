@@ -19,12 +19,15 @@ use super::layout::{
 };
 
 /// One decoded datagram/close frame (MAC already verified).
+///
+/// The payload borrows the receive buffer it was decoded from, so relaying a
+/// frame needs no per-datagram allocation or copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NxrUdpFrame {
+pub struct NxrUdpFrame<'a> {
     pub frame_type: u8,
     pub seq: u32,
     pub destination: Option<Destination>,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
 }
 
 /// Encodes one length-prefixed, MAC'd frame.
@@ -135,11 +138,11 @@ pub fn frame_wire_len_from_prefix(prefix: &[u8]) -> Result<usize, NxrUdpError> {
 /// # Errors
 ///
 /// Truncation, bad MAC, or malformed body.
-pub fn decode_frame(
-    input: &[u8],
+pub fn decode_frame<'a>(
+    input: &'a [u8],
     session: &NxrUdpSessionKey,
     direction: u8,
-) -> Result<(NxrUdpFrame, usize), NxrUdpError> {
+) -> Result<(NxrUdpFrame<'a>, usize), NxrUdpError> {
     let wire_len = frame_wire_len_from_prefix(input)?;
     if input.len() < wire_len {
         return Err(NxrUdpError::Truncated);
@@ -153,40 +156,34 @@ pub fn decode_frame(
     Ok((parse_frame_body(body)?, wire_len))
 }
 
-/// Drains complete frames from a stream buffer (split/coalesce safe).
+/// Verifies and decodes the first complete frame of a stream buffer.
 ///
-/// Incomplete trailing bytes remain. On a hard decode error after a complete
-/// length prefix, returns the error (caller must tear down).
+/// Returns `Ok(None)` while the leading frame is still incomplete (split
+/// safe). Otherwise returns the frame, borrowed from `buffer`, and its wire
+/// length; the caller advances past it and compacts its buffer once per read
+/// instead of once per frame. A hard decode error after a complete length
+/// prefix is returned (caller must tear down).
 ///
 /// # Errors
 ///
 /// Propagates decode failures for a fully buffered frame.
-pub fn drain_frames(
-    buffer: &mut Vec<u8>,
+pub fn next_frame<'a>(
+    buffer: &'a [u8],
     session: &NxrUdpSessionKey,
     direction: u8,
-) -> Result<Vec<NxrUdpFrame>, NxrUdpError> {
-    let mut frames = Vec::new();
-    loop {
-        if buffer.len() < FRAME_LEN_SIZE {
-            break;
-        }
-        let wire_len = match frame_wire_len_from_prefix(buffer) {
-            Ok(len) => len,
-            Err(NxrUdpError::Truncated) => break,
-            Err(error) => return Err(error),
-        };
-        if buffer.len() < wire_len {
-            break;
-        }
-        let (frame, consumed) = decode_frame(&buffer[..wire_len], session, direction)?;
-        buffer.drain(..consumed);
-        frames.push(frame);
+) -> Result<Option<(NxrUdpFrame<'a>, usize)>, NxrUdpError> {
+    let wire_len = match frame_wire_len_from_prefix(buffer) {
+        Ok(len) => len,
+        Err(NxrUdpError::Truncated) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if buffer.len() < wire_len {
+        return Ok(None);
     }
-    Ok(frames)
+    decode_frame(&buffer[..wire_len], session, direction).map(Some)
 }
 
-fn parse_frame_body(body: &[u8]) -> Result<NxrUdpFrame, NxrUdpError> {
+fn parse_frame_body(body: &[u8]) -> Result<NxrUdpFrame<'_>, NxrUdpError> {
     if body.len() < 8 {
         return Err(NxrUdpError::Length);
     }
@@ -220,7 +217,7 @@ fn parse_frame_body(body: &[u8]) -> Result<NxrUdpFrame, NxrUdpError> {
         frame_type,
         seq,
         destination,
-        payload: body[offset..end].to_vec(),
+        payload: &body[offset..end],
     })
 }
 
@@ -233,7 +230,10 @@ pub fn fuzz_decode_frame(input: &[u8]) -> Result<(), NxrUdpError> {
     let _ = parse_frame_body(input);
     let key = NxrKey::new([0x11; 32]);
     let session = NxrUdpSessionKey::derive(&key, b"fuzz-open-prefix");
-    let _ = drain_frames(&mut input.to_vec(), &session, DIR_LINE_TO_LANDING)?;
+    let mut consumed = 0;
+    while let Some((_, len)) = next_frame(&input[consumed..], &session, DIR_LINE_TO_LANDING)? {
+        consumed += len;
+    }
     Ok(())
 }
 

@@ -12,8 +12,7 @@ use crate::{
         nxr::NxrKey,
         nxr_udp::{
             DIR_LANDING_TO_LINE, DIR_LINE_TO_LANDING, FRAME_TYPE_DATAGRAM, NxrUdpSeq,
-            NxrUdpSessionKey, drain_frames, encode_frame, encode_udp_open,
-            open_authenticated_prefix,
+            NxrUdpSessionKey, encode_frame, encode_udp_open, next_frame, open_authenticated_prefix,
         },
         vless::{Address, Destination},
     },
@@ -102,14 +101,13 @@ async fn nxr_udp_landing_echo_round_trip() {
             .unwrap();
         assert!(n > 0);
         reply_buf.extend_from_slice(&scratch[..n]);
-        let frames = drain_frames(&mut reply_buf, &session, DIR_LANDING_TO_LINE).unwrap();
-        if let Some(frame) = frames.into_iter().next() {
+        if let Some((frame, _)) = next_frame(&reply_buf, &session, DIR_LANDING_TO_LINE).unwrap() {
             seq_in.accept_in(frame.seq).unwrap();
-            break frame;
+            break (frame.payload.to_vec(), frame.destination);
         }
     };
-    assert_eq!(reply.payload, b"echo-ok");
-    assert_eq!(reply.destination, Some(dest));
+    assert_eq!(reply.0, b"echo-ok");
+    assert_eq!(reply.1, Some(dest));
 
     // An oversized UDP reply must not become a valid truncated datagram.
     echo.send_to(

@@ -12,8 +12,8 @@ use crate::{
     protocol::{
         nxr_udp::{
             DIR_LANDING_TO_LINE, DIR_LINE_TO_LANDING, FRAME_TYPE_CLOSE, FRAME_TYPE_DATAGRAM,
-            NXR_UDP_MAX_PAYLOAD, NxrUdpError, NxrUdpSeq, NxrUdpSessionKey, drain_frames,
-            encode_frame,
+            NXR_UDP_MAX_PAYLOAD, NxrUdpError, NxrUdpSeq, NxrUdpSessionKey, encode_frame,
+            next_frame,
         },
         vless::{Address, Destination},
     },
@@ -70,13 +70,17 @@ impl NxrLandingHandler {
                     if inbound_buf.len() > MAX_FRAME_BUFFER {
                         return Err(NxrLandingError::UdpProtocol(NxrUdpError::Length));
                     }
-                    let frames = drain_frames(
-                        &mut inbound_buf,
+                    // Frames borrow `inbound_buf`; consumed bytes are
+                    // compacted once per read, not once per frame.
+                    let mut consumed = 0;
+                    while let Some((frame, len)) = next_frame(
+                        &inbound_buf[consumed..],
                         &session,
                         DIR_LINE_TO_LANDING,
                     )
-                    .map_err(NxrLandingError::UdpProtocol)?;
-                    for frame in frames {
+                    .map_err(NxrLandingError::UdpProtocol)?
+                    {
+                        consumed += len;
                         seq_in.accept_in(frame.seq).map_err(NxrLandingError::UdpProtocol)?;
                         if frame.frame_type == FRAME_TYPE_CLOSE {
                             return Ok(RelayStats::new(uplink, downlink));
@@ -91,12 +95,13 @@ impl NxrLandingHandler {
                             return Err(NxrLandingError::UdpProtocol(NxrUdpError::Payload));
                         }
                         if !frame.payload.is_empty() {
-                            udp.send_to(&frame.payload, current)
+                            udp.send_to(frame.payload, current)
                                 .await
                                 .map_err(NxrLandingError::UdpIo)?;
                             uplink = uplink.saturating_add(frame.payload.len() as u64);
                         }
                     }
+                    inbound_buf.drain(..consumed);
                 }
                 recv = udp.recv_from(&mut udp_buf) => {
                     let (n, from) = recv.map_err(NxrLandingError::UdpIo)?;
