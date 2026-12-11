@@ -148,17 +148,12 @@ fn product_logs(
                 ack_completed,
                 contract.clock_guard_ms(),
             )?;
-            // NXR's fast relay can observe EPIPE inside the cross-guest clock
-            // uncertainty interval. Its LINE-A ACK completion and product log
-            // use the same guest clock; retain the verified peer, remote kill,
-            // intact prefix and one-shot accounting (ADR 0068).
-            let start = if stage == "session_relay" {
-                ingress_ack_completed
-            } else {
-                ack_completed
-                    .checked_add(contract.clock_guard_ms())
-                    .ok_or("restart clock guard overflow")?
-            };
+            // Either relay can observe EPIPE inside the cross-guest clock
+            // uncertainty interval. LINE-A's ACK completion and its product log
+            // use the same guest clock, so that completion is the lower bound;
+            // retain the verified peer, remote kill, intact prefix and one-shot
+            // accounting (ADR 0068 for NXR, ADR 0073 for Handoff).
+            let start = ingress_ack_completed;
             if end < start {
                 return Err("prefix failure predates landing kill".to_owned());
             }

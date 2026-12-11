@@ -2048,6 +2048,108 @@ fn captured_nxr_restart_requires_matching_ack_kill_and_intact_prefix() {
     assert!(verify(&wrong_boot).is_err());
 }
 
+/// Copies a small fixture tree so a test can rewrite one evidence object.
+fn copy_fixture(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_fixture(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn captured_handoff_restart_binds_to_line_a_ack_completion() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/stability/handoff-restart");
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(root.join("case.json")).unwrap()).unwrap();
+    let cell: schema::Cell = serde_json::from_value(fixture["cell"].clone()).unwrap();
+    let contract: schema::Contract = serde_json::from_str(schema::CONTRACT).unwrap();
+    let verify = |root: &std::path::Path, cell: &schema::Cell| {
+        let role = cell
+            .roles
+            .iter()
+            .find(|role| role.name == "line-a")
+            .unwrap();
+        super::product_logs(root, cell, role, &contract)
+    };
+    assert_eq!(verify(&root, &cell).unwrap().rejections, 0);
+    // Exact-main Frozen 48511406156 failed on this event: LINE-A logged the
+    // injected EPIPE 1 ms after its own ACK exchange, inside the cross-guest
+    // clock guard after LANDING's ACK. The fixture never replaces that FAIL.
+    assert_eq!(cell.unexpected_rejections, 1);
+
+    let line_a_action: Value = serde_json::from_slice(
+        &std::fs::read(root.join("handoff-ordinary/line-a/action-landing-restart-begin.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let ack_completed = line_a_action["completed_unix_ms"].as_u64().unwrap();
+    let prefix_end = cell.started_unix_ms
+        + cell.faults[0].affected_prefix.completed_ms
+        + contract.clock_guard_ms();
+    let log_path = "handoff-ordinary/line-a/server.log";
+    let original = std::fs::read_to_string(root.join(log_path)).unwrap();
+    let mut event: Value = serde_json::from_str(original.trim_end()).unwrap();
+    // The lower bound is LINE-A's ACK completion, inclusive; the upper bound
+    // stays the intact prefix's failure plus the clock guard, inclusive.
+    for (timestamp, rejections) in [
+        (ack_completed - 1, 1),
+        (ack_completed, 0),
+        (prefix_end, 0),
+        (prefix_end + 1, 1),
+    ] {
+        let workspace = Workspace::create("handoff-restart-boundary").unwrap();
+        copy_fixture(&root, workspace.path());
+        event["timestampUnixMs"] = json!(timestamp);
+        let bytes = format!("{event}\n");
+        std::fs::write(workspace.path().join(log_path), &bytes).unwrap();
+        let mut changed = cell.clone();
+        let line_a = changed
+            .roles
+            .iter_mut()
+            .find(|role| role.name == "line-a")
+            .unwrap();
+        line_a.server_logs[0].sha256 = hash::sha256_hex(bytes.as_bytes());
+        assert_eq!(
+            verify(workspace.path(), &changed).unwrap().rejections,
+            rejections,
+            "timestamp {timestamp}"
+        );
+    }
+
+    let mut wrong_topology = cell.clone();
+    wrong_topology.name = "nxr/ordinary".to_owned();
+    assert_eq!(verify(&root, &wrong_topology).unwrap().rejections, 1);
+    for missing in ["line-a", "landing"] {
+        let mut changed = cell.clone();
+        changed.faults[0]
+            .actions
+            .retain(|reference| !reference.path.contains(&format!("/{missing}/")));
+        assert!(verify(&root, &changed).is_err(), "missing {missing} proof");
+    }
+    let mut no_disconnect = cell.clone();
+    no_disconnect.faults[0].expected_failures.clear();
+    assert!(verify(&root, &no_disconnect).is_err());
+    let mut corrupt_prefix = cell.clone();
+    corrupt_prefix.faults[0].affected_prefix.received_sha256 = "0".repeat(64);
+    assert!(verify(&root, &corrupt_prefix).is_err());
+    let mut wrong_boot = cell.clone();
+    wrong_boot
+        .roles
+        .iter_mut()
+        .find(|role| role.name == "line-a")
+        .unwrap()
+        .process
+        .boot_id = "wrong-boot".to_owned();
+    assert!(verify(&root, &wrong_boot).is_err());
+}
+
 #[test]
 fn duplicate_restart_failure_fields_are_invalid_not_expected() {
     let bytes = br#"{"event":"connection_rejected","level":"warn","timestampUnixMs":105,"peer":"127.0.0.1:43028","reason":"outbound","failure":{"stage":"handoff_relay","cause":"io","errno":104,"errno":32}}

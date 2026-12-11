@@ -1,0 +1,377 @@
+{
+  "provenance": {
+    "source": "360f7b96978d20601278ada12109059a210445b9",
+    "run": 48511406156,
+    "attempt": 1,
+    "artifactId": 16399155523,
+    "artifactSha256": "72f51bdbe5ef6624ee78321103ebb23926afab961b975fe18367b11f9e16d726",
+    "originalLineLogSha256": "9db242ac7de3f9e70836769979d8a5ae87bd7fe79de687802b81289f761857ec",
+    "transformation": "Retain restart attribution inputs only. LINE log contains its single original rejection; unrelated samples and transfers omitted. This unit fixture is not a complete qualification bundle."
+  },
+  "cell": {
+    "name": "handoff/ordinary",
+    "started_unix_ms": 1796895069465,
+    "started": true,
+    "completed": true,
+    "roles": [
+      {
+        "name": "line-a",
+        "process": {
+          "pid": 2433,
+          "start_ticks": 5275,
+          "boot_id": "a59ec5a9-37ea-4399-9439-88ca1b061b56",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        },
+        "vcpus": 1,
+        "memory_limit_bytes": 1073741824,
+        "swap_limit_bytes": 0,
+        "policy": {
+          "runtime_unix_sockets": 3,
+          "fixed_fds": 7,
+          "fixed_descriptor_targets": [
+            "/dev/null",
+            "/home/rrtest/rr-stability/output/server.log",
+            "/home/rrtest/rr-stability/output/server.log",
+            "anon_inode:[eventpoll]",
+            "anon_inode:[eventfd]",
+            "anon_inode:[eventpoll]",
+            "/dev/null"
+          ],
+          "listener_sockets": 1,
+          "idle_inbound_capacity": 128,
+          "dynamic_fd_budget": 7626,
+          "pipe_pair_capacity": 60,
+          "warm_socket_capacity": 80,
+          "active_socket_capacity": 7626,
+          "relay_fd_capacity": 7626,
+          "soft_fd_limit": 8192,
+          "replay_capacity": 14772,
+          "replay_expiry_ms": 120000,
+          "retirement_deadline_ms": 120000
+        },
+        "startup": {
+          "path": "handoff-ordinary/line-a/startup-server.json",
+          "sha256": "6291608deacd4a44130e998151ac0b5f23bb1242667e0e412a2fcb3f4ecb3f11"
+        },
+        "environment": [
+          {
+            "path": "handoff-ordinary/line-a/environment-before.json",
+            "sha256": "05c556cd30e2003b02fd8cbd319ad0e28038f989364641297979842707b3608a"
+          },
+          {
+            "path": "handoff-ordinary/line-a/environment-after.json",
+            "sha256": "d998e2669db10635c60231b92ae8b9237eb8771e73663c41e79f239480eee1cd"
+          }
+        ],
+        "clocks": [
+          {
+            "path": "handoff-ordinary/line-a-clock-before.json",
+            "sha256": "13bf112b84b046540b4b9857a18c21230e2070c95aa11ac8994aa56d3fb85e18"
+          },
+          {
+            "path": "handoff-ordinary/line-a-clock-after.json",
+            "sha256": "182243ff0bdf815846dcc10dcf8d9497535f5b053f4d6ddf47053860232ed0c9"
+          }
+        ],
+        "terminal_status": {
+          "path": "handoff-ordinary/line-a/terminal-status.json",
+          "sha256": "b5b6cb077f699c99f869c766ba82ebe1a0b42e0462a20766df29eb1092abc00a"
+        },
+        "server_logs": [
+          {
+            "path": "handoff-ordinary/line-a/server.log",
+            "sha256": "e35664c261711c4a8c67637a01473bc7417770eaef1315f78837509653ee3756"
+          }
+        ]
+      },
+      {
+        "name": "line-b",
+        "process": {
+          "pid": 2625,
+          "start_ticks": 3768,
+          "boot_id": "771ce496-5d45-45be-a4af-0dc981817c8a",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        },
+        "vcpus": 1,
+        "memory_limit_bytes": 1073741824,
+        "swap_limit_bytes": 0,
+        "policy": {
+          "runtime_unix_sockets": 3,
+          "fixed_fds": 7,
+          "fixed_descriptor_targets": [
+            "/dev/null",
+            "/home/rrtest/rr-stability/output/server.log",
+            "/home/rrtest/rr-stability/output/server.log",
+            "anon_inode:[eventpoll]",
+            "anon_inode:[eventfd]",
+            "anon_inode:[eventpoll]",
+            "/dev/null"
+          ],
+          "listener_sockets": 1,
+          "idle_inbound_capacity": 128,
+          "dynamic_fd_budget": 7626,
+          "pipe_pair_capacity": 60,
+          "warm_socket_capacity": 80,
+          "active_socket_capacity": 7626,
+          "relay_fd_capacity": 7626,
+          "soft_fd_limit": 8192,
+          "replay_capacity": 14772,
+          "replay_expiry_ms": 120000,
+          "retirement_deadline_ms": 120000
+        },
+        "startup": {
+          "path": "handoff-ordinary/line-b/startup-server.json",
+          "sha256": "5691c337cdc7a9542a281752f161547ea1d679a0ff652e2db8e1ddd9474e00fc"
+        },
+        "environment": [
+          {
+            "path": "handoff-ordinary/line-b/environment-before.json",
+            "sha256": "2d41c64fa127560d323aa4b769a1b79dc4310e2abafce6b4743c6ca94d1c51ad"
+          },
+          {
+            "path": "handoff-ordinary/line-b/environment-after.json",
+            "sha256": "7b76709759cdc031acdc48eb66cdc32a865f961dc95a4c135a379d5f857347cb"
+          }
+        ],
+        "clocks": [
+          {
+            "path": "handoff-ordinary/line-b-clock-before.json",
+            "sha256": "e340bcd118e83ebda33207ec05fc0d6da54eec55975eb5408cefdf241a53e7f0"
+          },
+          {
+            "path": "handoff-ordinary/line-b-clock-after.json",
+            "sha256": "470979924f91e7a77471be7491fa24297a7e580b74d0a363530e369e35befe22"
+          }
+        ],
+        "terminal_status": {
+          "path": "handoff-ordinary/line-b/terminal-status.json",
+          "sha256": "81870b8a9a66d163034eab841fbe13f267e4baa01ec6f02ebb589c349804795e"
+        },
+        "server_logs": [
+          {
+            "path": "handoff-ordinary/line-b/server.log",
+            "sha256": "0e5c42510e4587451567c540f7cda6a1727876f56e1984d060743f088ee212b9"
+          }
+        ]
+      },
+      {
+        "name": "landing",
+        "process": {
+          "pid": 2453,
+          "start_ticks": 6722,
+          "boot_id": "835a44cb-b05d-484b-a132-b30f8d580763",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        },
+        "vcpus": 2,
+        "memory_limit_bytes": 2147483648,
+        "swap_limit_bytes": 0,
+        "policy": {
+          "runtime_unix_sockets": 3,
+          "fixed_fds": 7,
+          "fixed_descriptor_targets": [
+            "/dev/null",
+            "/home/rrtest/rr-stability/output/server.log",
+            "/home/rrtest/rr-stability/output/server.log",
+            "anon_inode:[eventpoll]",
+            "anon_inode:[eventfd]",
+            "anon_inode:[eventpoll]",
+            "/dev/null"
+          ],
+          "listener_sockets": 1,
+          "udp_listener_sockets": 1,
+          "idle_inbound_capacity": 256,
+          "dynamic_fd_budget": 7626,
+          "pipe_pair_capacity": 122,
+          "warm_socket_capacity": 0,
+          "active_socket_capacity": 7626,
+          "relay_fd_capacity": 7626,
+          "soft_fd_limit": 8192,
+          "replay_capacity": 79812,
+          "replay_expiry_ms": 120000,
+          "retirement_deadline_ms": 120000
+        },
+        "startup": {
+          "path": "handoff-ordinary/landing/startup-server.json",
+          "sha256": "973af193a62669d3daa236731ac423435b1e5950e455ba3a4798e4359a381c8c"
+        },
+        "environment": [
+          {
+            "path": "handoff-ordinary/landing/environment-before.json",
+            "sha256": "894ad5c01a4eed3af4682972cece124cb592abc779b3ae64c8ec6bf28b198144"
+          },
+          {
+            "path": "handoff-ordinary/landing/environment-after.json",
+            "sha256": "3f6b847cdc5621a85b455619bb5f65a8208c5fded5d293cfcf122b6406ca6422"
+          }
+        ],
+        "clocks": [
+          {
+            "path": "handoff-ordinary/landing-clock-before.json",
+            "sha256": "da99fb8d85f691ab7d410ded0a1c4ac800aef4ae2549630b4d882e7c3defb1b2"
+          },
+          {
+            "path": "handoff-ordinary/landing-clock-after.json",
+            "sha256": "3a1cf030f8703e6ebbc360b6cc0bfa6d437e28ddabc397e1be3e46603f2ad919"
+          }
+        ],
+        "terminal_status": {
+          "path": "handoff-ordinary/landing/terminal-status.json",
+          "sha256": "7d603b27fad260d86ef5c7dde490985b3c085ecc02a841290d40ea9677c311ef"
+        },
+        "server_logs": [
+          {
+            "path": "handoff-ordinary/landing/server-before-restart.log",
+            "sha256": "2ba8e63c4b7231479c3b29eb095f01a50e705184e99eca3580c9b707c4c43cba"
+          },
+          {
+            "path": "handoff-ordinary/landing/server.log",
+            "sha256": "ce17b260ba18bc2c4a003a1abcd0b108c14a25481cddce4a93ef8f210f435f0c"
+          }
+        ]
+      }
+    ],
+    "final_processes": [
+      {
+        "role": "line-a",
+        "identity": {
+          "pid": 2433,
+          "start_ticks": 5275,
+          "boot_id": "a59ec5a9-37ea-4399-9439-88ca1b061b56",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        }
+      },
+      {
+        "role": "line-b",
+        "identity": {
+          "pid": 2625,
+          "start_ticks": 3768,
+          "boot_id": "771ce496-5d45-45be-a4af-0dc981817c8a",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        }
+      },
+      {
+        "role": "landing",
+        "identity": {
+          "pid": 12704,
+          "start_ticks": 257068,
+          "boot_id": "835a44cb-b05d-484b-a132-b30f8d580763",
+          "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+        }
+      }
+    ],
+    "cycles": [],
+    "faults": [
+      {
+        "name": "landing-restart",
+        "actions": [
+          {
+            "path": "handoff-ordinary/line-a/action-landing-restart-begin.json",
+            "sha256": "f8f59b423b5cc6e72b971076d15bb80f0e6029a8b669d9b76d08b6c58c5312f0"
+          },
+          {
+            "path": "handoff-ordinary/landing/action-landing-restart-begin.json",
+            "sha256": "27c0c0f63ed9883e6cee048160172e67eebe0e40c4e8363c0729623ea2f8b934"
+          }
+        ],
+        "started_ms": 2464000,
+        "restored_ms": 2474000,
+        "first_admission_ms": 2481989,
+        "before_processes": [
+          {
+            "role": "line-a",
+            "identity": {
+              "pid": 2433,
+              "start_ticks": 5275,
+              "boot_id": "a59ec5a9-37ea-4399-9439-88ca1b061b56",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          },
+          {
+            "role": "line-b",
+            "identity": {
+              "pid": 2625,
+              "start_ticks": 3768,
+              "boot_id": "771ce496-5d45-45be-a4af-0dc981817c8a",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          },
+          {
+            "role": "landing",
+            "identity": {
+              "pid": 2453,
+              "start_ticks": 6722,
+              "boot_id": "835a44cb-b05d-484b-a132-b30f8d580763",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          }
+        ],
+        "after_processes": [
+          {
+            "role": "line-a",
+            "identity": {
+              "pid": 2433,
+              "start_ticks": 5275,
+              "boot_id": "a59ec5a9-37ea-4399-9439-88ca1b061b56",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          },
+          {
+            "role": "line-b",
+            "identity": {
+              "pid": 2625,
+              "start_ticks": 3768,
+              "boot_id": "771ce496-5d45-45be-a4af-0dc981817c8a",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          },
+          {
+            "role": "landing",
+            "identity": {
+              "pid": 12704,
+              "start_ticks": 257068,
+              "boot_id": "835a44cb-b05d-484b-a132-b30f8d580763",
+              "executable_sha256": "70b1d74a498b4761d37509fc7cec8efd46530f8811eb0c89ed909ef62dbdb6c6"
+            }
+          }
+        ],
+        "checkpoints": [],
+        "during_transfers": [],
+        "recovery_transfers": [],
+        "affected_prefix": {
+          "id": "handoff-ordinary-landing-restart-prefix",
+          "line": "line-a",
+          "direction": "download",
+          "started_ms": 2463001,
+          "completed_ms": 2465366,
+          "expected_bytes": 36864,
+          "received_bytes": 36864,
+          "expected_sha256": "955b09b417674600246d1b21a1ab6ef5f7e98758b8ecc884246581e31faae744",
+          "received_sha256": "955b09b417674600246d1b21a1ab6ef5f7e98758b8ecc884246581e31faae744",
+          "source": {
+            "path": "handoff-ordinary/traffic/handoff-ordinary-landing-restart-prefix-expected-prefix.bin",
+            "sha256": "955b09b417674600246d1b21a1ab6ef5f7e98758b8ecc884246581e31faae744"
+          },
+          "download": {
+            "path": "handoff-ordinary/traffic/handoff-ordinary-landing-restart-prefix-received-prefix.bin",
+            "sha256": "955b09b417674600246d1b21a1ab6ef5f7e98758b8ecc884246581e31faae744"
+          },
+          "upload": null
+        },
+        "expected_failures": [
+          2465366
+        ],
+        "unexpected_failures": 0
+      }
+    ],
+    "integrity": [],
+    "integrity_checkpoints": [],
+    "unexpected_exits": 0,
+    "panics": 0,
+    "oom_kills": 0,
+    "unexpected_rejections": 1,
+    "terminal": {
+      "path": "handoff-ordinary/cell-terminal.json",
+      "sha256": "e13669fe243f8b8beda44b04b16062d7d63ed7b1f2ed1a2eb7560e759a7927f3"
+    }
+  }
+}
