@@ -27,8 +27,7 @@ use rustix::{
 /// exposes it. Sourcing it from the reviewed `libc` bindings keeps the GNU and
 /// musl builds behaving exactly as they did; inventing one universal number
 /// here would silently change the backlog on one of the two release targets.
-/// This is the crate's only use of `libc`, it is resolved at compile time, and
-/// it mediates no syscall.
+/// This constant is resolved at compile time.
 const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 
 /// Shuts down only the write side of a socket.

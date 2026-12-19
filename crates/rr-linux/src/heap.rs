@@ -7,7 +7,7 @@
 //! walks every arena and hands whole free pages back with `MADV_DONTNEED`, so
 //! resident memory follows live memory again.
 //!
-//! This is the one libc function this crate calls. It is a C library policy,
+//! Heap trimming is a C library policy,
 //! not a kernel mechanism, so neither rustix nor linux-raw-sys can provide it.
 //! Other C libraries (musl) already return memory eagerly and need nothing.
 

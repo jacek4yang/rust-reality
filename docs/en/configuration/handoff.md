@@ -187,6 +187,12 @@ UDP to the landing. Handoff XUDP needs direct egress on the landing. A landing
 whose egress is a SOCKS5 or NXR outbound refuses the channel, and UDP through it
 fails closed.
 
+**Multiple local addresses.** With a wildcard listener, LANDING replies to
+each LINE from the local IP that received its authenticated OPEN. This works
+when several LINE nodes reach different addresses on one VPS. The route to
+the UDP destination still selects the public egress address. An explicitly
+bound listener keeps its configured same-family egress address.
+
 **Upgrading.** A line node and landing must both run a build with the native
 channel. Against an older landing, Handoff UDP fails closed after
 `connectTimeoutMs`. An older line node's XUDP transfer is rejected by a newer

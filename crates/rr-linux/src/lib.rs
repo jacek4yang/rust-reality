@@ -8,7 +8,7 @@
 //! # Shape of the boundary
 //!
 //! * **No `std`.** The crate is `#![no_std]` and every mechanism compiles
-//!   against `core` alone. Kernel work goes through [`rustix`], which on Linux
+//!   against `core` alone. Kernel work normally goes through [`rustix`], which on Linux
 //!   resolves its `linux_raw` backend and issues syscalls directly instead of
 //!   routing them through a C library.
 //! * **Kernel errors stay kernel errors.** Mechanisms return [`Errno`]. The
@@ -16,12 +16,9 @@
 //!   needs an `std` error, and no diagnostic string is invented down here.
 //! * **Descriptors are owned, never raw.** Creation returns [`OwnedFd`];
 //!   observation takes `impl `[`AsFd`]. Nothing in the public API accepts or
-//!   hands out a bare descriptor number, and no kernel mechanism here needs
-//!   `unsafe`: the reviewed `rustix` API covers every one of them. This crate
-//!   remains the place raw-syscall `unsafe` would live if a future mechanism
-//!   needed it (ADR 0008). Besides the stale-descriptor `AbortMark` (ADR
-//!   0015), the only `unsafe` call is the C library policy in [`heap`],
-//!   glibc's `malloc_trim`, which no syscall wrapper can provide.
+//!   hands out a bare descriptor number. The exceptions requiring unsafe
+//!   operations here are the stale-descriptor abort mark (ADR 0015), glibc
+//!   heap release (ADR 0072), and UDP packet information (ADR 0074).
 //!
 //! # The `std` feature
 //!
@@ -54,6 +51,8 @@ pub mod pipe;
 pub mod rlimit;
 #[cfg(target_os = "linux")]
 pub mod socket;
+#[cfg(target_os = "linux")]
+pub mod udp;
 
 /// Descriptor ownership types, re-exported so callers name one boundary.
 ///

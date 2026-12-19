@@ -4,7 +4,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,8 @@ const MAX_SEND_ATTEMPTS: usize = 4;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
     Connected,
-    To(SocketAddr),
+    /// For a wildcard listener, send from the OPEN's local address.
+    To(SocketAddr, Option<IpAddr>),
 }
 
 /// One received, authenticated packet's meaning for the owner.
@@ -91,7 +92,7 @@ fn kernel_limit(socket: &UdpSocket, target: Target, ipv6: bool) -> Option<usize>
         Target::Connected => rr_linux::socket::udp_path_mtu(socket, ipv6)
             .ok()
             .map(|mtu| plpmtu_from_ip_mtu(mtu as usize, ipv6)),
-        Target::To(_) => None,
+        Target::To(..) => None,
     }
 }
 
@@ -102,7 +103,14 @@ fn is_too_big(error: &io::Error) -> bool {
 async fn send(socket: &UdpSocket, target: Target, bytes: &[u8]) -> io::Result<()> {
     let written = match target {
         Target::Connected => socket.send(bytes).await?,
-        Target::To(address) => socket.send_to(bytes, address).await?,
+        Target::To(address, None) => socket.send_to(bytes, address).await?,
+        Target::To(address, Some(local)) => {
+            socket
+                .async_io(tokio::io::Interest::WRITABLE, || {
+                    rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)
+                })
+                .await?
+        }
     };
     if written == bytes.len() {
         Ok(())

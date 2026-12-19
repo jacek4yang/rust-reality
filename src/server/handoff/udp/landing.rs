@@ -33,9 +33,7 @@ use tokio::{
     time,
 };
 
-use super::endpoint::{
-    ChannelEndpoint, Received, Target, bind_dont_fragment, prober_for, production_timers,
-};
+use super::endpoint::{ChannelEndpoint, Received, Target, prober_for, production_timers};
 use crate::logging::{HandoffUdpEndReason, LogEvent, Logger};
 use crate::protocol::handoff::{
     HandoffLandingKeys, HandoffReplayCache,
@@ -84,7 +82,11 @@ struct Session {
     open_packet: Vec<u8>,
     egress_v4: Mutex<Option<Egress>>,
     egress_v6: Mutex<Option<Egress>>,
+    // Public egress uses the configured bind policy. Replies on the channel
+    // use the local destination of the authenticated OPEN, even after LINE
+    // changes its remote address through NAT rebinding.
     bind_ip: IpAddr,
+    reply_ip: Option<IpAddr>,
     last_activity: AtomicU64,
     epoch: Instant,
     uplink: AtomicU64,
@@ -146,7 +148,27 @@ pub struct LandingUdpStats {
 ///
 /// Returns the bind or socket-option error.
 pub fn bind_landing_udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    bind_dont_fragment(address)
+    let fd = rr_linux::udp::bind_listener(address)?;
+    rr_linux::socket::set_udp_dont_fragment(&fd, address.is_ipv6())?;
+    UdpSocket::from_std(fd.into())
+}
+
+async fn receive_channel(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    receiver: Option<&rr_linux::udp::Receiver<'_>>,
+) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    if let Some(receiver) = receiver {
+        let (length, peer, local) = socket
+            .async_io(tokio::io::Interest::READABLE, || {
+                receiver.recv(buffer).map_err(io::Error::from)
+            })
+            .await?;
+        Ok((length, peer, Some(local)))
+    } else {
+        let (length, peer) = socket.recv_from(buffer).await?;
+        Ok((length, peer, None))
+    }
 }
 
 fn unix_now() -> u64 {
@@ -186,9 +208,18 @@ pub async fn run_landing_udp<P>(
     P: Fn() -> Option<LandingUdpPolicy> + Send + Sync,
 {
     let socket = Arc::new(socket);
-    let bind_ip = socket
-        .local_addr()
-        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |address| address.ip());
+    let Ok(address) = socket.local_addr() else {
+        return;
+    };
+    let bind_ip = address.ip();
+    let receiver = if bind_ip.is_unspecified() {
+        let Ok(receiver) = rr_linux::udp::Receiver::new(socket.as_ref()) else {
+            return;
+        };
+        Some(receiver)
+    } else {
+        None
+    };
     let Ok(replay) = HandoffReplayCache::new(OPEN_REPLAY_CAPACITY, OPEN_REPLAY_RETENTION) else {
         return;
     };
@@ -204,15 +235,15 @@ pub async fn run_landing_udp<P>(
                     break;
                 }
             }
-            received = socket.recv_from(&mut buffer) => {
-                let Ok((length, source)) = received else {
+            received = receive_channel(&socket, &mut buffer, receiver.as_ref()) => {
+                let Ok((length, source, reply_ip)) = received else {
                     // ICMP errors from a previous send surface here; the
                     // socket stays usable.
                     continue;
                 };
                 let packet = &buffer[..length];
                 handle_packet(
-                    packet, source, &socket, bind_ip, &policy, &replay, &sessions,
+                    packet, source, &socket, bind_ip, reply_ip, &policy, &replay, &sessions,
                     &fd_budget, &stats, &logger,
                 ).await;
             }
@@ -232,7 +263,11 @@ pub async fn run_landing_udp<P>(
             .endpoint
             .lock()
             .await
-            .send_control(&socket, Target::To(peer), PacketType::Close)
+            .send_control(
+                &socket,
+                Target::To(peer, session.reply_ip),
+                PacketType::Close,
+            )
             .await;
     }
 }
@@ -271,7 +306,9 @@ async fn sweep_sessions(
             .next_deadline(now)
             .is_some_and(|deadline| deadline <= now)
         {
-            let _ = endpoint.poll_probe(socket, Target::To(peer), now).await;
+            let _ = endpoint
+                .poll_probe(socket, Target::To(peer, session.reply_ip), now)
+                .await;
         }
     }
 }
@@ -285,6 +322,7 @@ async fn handle_packet<P>(
     source: SocketAddr,
     socket: &Arc<UdpSocket>,
     bind_ip: IpAddr,
+    reply_ip: Option<IpAddr>,
     policy: &P,
     replay: &HandoffReplayCache,
     sessions: &Sessions,
@@ -299,6 +337,13 @@ async fn handle_packet<P>(
         return;
     };
     let existing = lock(sessions).get(&session_id).cloned();
+    if existing
+        .as_ref()
+        .is_some_and(|session| session.reply_ip != reply_ip)
+    {
+        stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if packet_type == PacketType::Open {
         if let Some(session) = existing {
             // A retransmitted OPEN is byte-identical; re-acknowledge it to the
@@ -309,7 +354,11 @@ async fn handle_packet<P>(
                     .endpoint
                     .lock()
                     .await
-                    .send_control(socket, Target::To(peer), PacketType::OpenAck)
+                    .send_control(
+                        socket,
+                        Target::To(peer, session.reply_ip),
+                        PacketType::OpenAck,
+                    )
                     .await;
             } else {
                 stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
@@ -317,7 +366,7 @@ async fn handle_packet<P>(
             return;
         }
         open_session(
-            packet, source, socket, bind_ip, policy, replay, sessions, stats,
+            packet, source, socket, bind_ip, reply_ip, policy, replay, sessions, stats,
         )
         .await;
         return;
@@ -333,7 +382,7 @@ async fn handle_packet<P>(
         // Replies to probes go to the authenticated sender's address.
         // Own the datagram: egress must not hold the endpoint lock.
         let received = endpoint
-            .receive(socket, Target::To(source), packet, now)
+            .receive(socket, Target::To(source, session.reply_ip), packet, now)
             .await
             .map(Received::into_owned);
         if received.is_err() {
@@ -385,6 +434,7 @@ async fn open_session<P>(
     source: SocketAddr,
     socket: &Arc<UdpSocket>,
     bind_ip: IpAddr,
+    reply_ip: Option<IpAddr>,
     policy: &P,
     replay: &HandoffReplayCache,
     sessions: &Sessions,
@@ -429,6 +479,7 @@ async fn open_session<P>(
         egress_v4: Mutex::new(None),
         egress_v6: Mutex::new(None),
         bind_ip,
+        reply_ip,
         last_activity: AtomicU64::new(0),
         epoch: now,
         uplink: AtomicU64::new(0),
@@ -447,7 +498,11 @@ async fn open_session<P>(
         .endpoint
         .lock()
         .await
-        .send_control(socket, Target::To(source), PacketType::OpenAck)
+        .send_control(
+            socket,
+            Target::To(source, session.reply_ip),
+            PacketType::OpenAck,
+        )
         .await;
 }
 
@@ -519,7 +574,12 @@ async fn pump_downlink(
             .endpoint
             .lock()
             .await
-            .send_datagram(&channel, Target::To(peer), source, &buffer[..length])
+            .send_datagram(
+                &channel,
+                Target::To(peer, session.reply_ip),
+                source,
+                &buffer[..length],
+            )
             .await;
         if sent.is_ok() {
             session.touch(now);

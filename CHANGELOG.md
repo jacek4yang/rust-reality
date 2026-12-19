@@ -2,6 +2,12 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+- Fix Handoff XUDP on multihomed LANDING nodes. Wildcard listeners reply
+  from the address LINE contacted and can bind IPv4 and IPv6 on the same
+  port with Linux's default dual-stack socket behavior.
+
 ## [2.4.1] - 2026-11-04
 
 - Fix Direct XUDP (SOCKS5 UDP through a LINE `direct` route) losing every

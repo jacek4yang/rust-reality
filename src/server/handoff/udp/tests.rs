@@ -49,7 +49,7 @@ fn policy(fixed_mtu: Option<u16>, direct_egress: bool) -> LandingUdpPolicy {
 struct Landing {
     address: SocketAddr,
     stats: Arc<LandingUdpStats>,
-    _shutdown: watch::Sender<bool>,
+    shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -79,7 +79,7 @@ fn start_landing_on(address: SocketAddr, policy: LandingUdpPolicy) -> Landing {
     Landing {
         address,
         stats,
-        _shutdown: shutdown,
+        shutdown,
         task,
     }
 }
@@ -225,6 +225,105 @@ async fn multi_destination_and_large_datagrams_round_trip_natively() {
     );
     association.close(Instant::now()).await;
     wait_for(|| landing.stats.sessions_closed.load(Ordering::Relaxed) == 1).await;
+}
+
+#[tokio::test]
+async fn wildcard_landing_binds_both_families_on_one_port() {
+    let wildcard6 = SocketAddr::from(([0_u16; 8], 0));
+    // A v6-only ephemeral port might already belong to another IPv4 test.
+    // Retry only port selection, never the socket-option assertion.
+    for _ in 0..16 {
+        let v6 = bind_landing_udp(wildcard6).expect("bind IPv6 wildcard");
+        assert!(rr_linux::socket::ipv6_only(&v6).expect("IPV6_V6ONLY"));
+        let port = v6.local_addr().expect("IPv6 address").port();
+        match bind_landing_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
+            Ok(v4) => {
+                assert_eq!(v4.local_addr().expect("IPv4 address").port(), port);
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("IPv4 wildcard bind failed: {error}"),
+        }
+    }
+    panic!("could not reserve a wildcard pair within 16 attempts");
+}
+
+#[tokio::test]
+async fn wildcard_landing_keeps_the_reply_address_per_session() {
+    let landing = start_landing_on(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        policy(Some(576), true),
+    );
+    let globals = XudpGlobalMap::new();
+    let (target, _, _echo) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+    let mut sessions = Vec::new();
+    // Linux normally selects 127.0.0.1 when replying to LINE. Each connected
+    // LINE socket will only accept the specific peer it opened the channel to.
+    for suffix in [2, 3] {
+        let peer = SocketAddr::from(([127, 0, 0, suffix], landing.address.port()));
+        let session = XudpHandoffUdpAssociation::open(
+            &line(peer, Some(576), 1_000),
+            &Destination::from(target),
+            USER,
+            None,
+            &globals,
+            Instant::now(),
+        )
+        .await
+        .expect("open");
+        sessions.push((suffix, session));
+    }
+    wait_for(|| landing.stats.sessions_opened.load(Ordering::Relaxed) == 2).await;
+    for size in [32, 4_000] {
+        for (tag, session) in &mut sessions {
+            let sent = payload(*tag, size);
+            let echoed = round_trip(session, target, sent.clone()).await;
+            assert_eq!(echoed, (target, sent));
+        }
+    }
+    for (_, session) in sessions {
+        assert_eq!(session.channel_stats().reassembled_datagrams, 1);
+        session.close(Instant::now()).await;
+    }
+    wait_for(|| landing.stats.sessions_closed.load(Ordering::Relaxed) == 2).await;
+}
+
+#[tokio::test]
+async fn wildcard_landing_replies_from_the_open_address_for_control_packets() {
+    let landing = start_landing_on(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        policy(None, true),
+    );
+    let peer = SocketAddr::from(([127, 0, 0, 2], landing.address.port()));
+    let line = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    line.connect(peer).await.expect("connect LINE");
+    let public = StaticX25519Key::new(&SECRET).public_key();
+    let mut wire = Vec::new();
+    let mut channel =
+        seal_open(&HandoffPsk::new(PSK), &public, USER, unix(), &mut wire).expect("seal");
+    line.send(&wire).await.expect("send OPEN");
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "first ACK").await;
+    recv_kind(&line, &mut channel, PacketType::Probe, "LANDING probe").await;
+    line.send(&wire).await.expect("repeat OPEN");
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "second ACK").await;
+    assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 1);
+    // A fresh authenticated packet after NAT rebinding changes the peer
+    // port, but replies must still come from the original local address.
+    let rebound = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind second LINE port");
+    rebound.connect(peer).await.expect("connect rebound LINE");
+    channel
+        .seal_padded(PacketType::Probe, &7_u32.to_be_bytes(), 1_200, &mut wire)
+        .expect("seal probe");
+    rebound.send(&wire).await.expect("send probe");
+    let ack = recv_kind(&rebound, &mut channel, PacketType::ProbeAck, "probe ACK").await;
+    assert_eq!(ack[..4], 7_u32.to_be_bytes());
+    assert_eq!(ack[4..], 1_200_u16.to_be_bytes());
+    landing.shutdown.send(true).expect("request shutdown");
+    recv_kind(&rebound, &mut channel, PacketType::Close, "shutdown CLOSE").await;
 }
 
 #[tokio::test]
