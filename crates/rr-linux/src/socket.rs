@@ -40,6 +40,22 @@ pub fn shutdown_write(fd: impl AsFd) -> Result<(), Errno> {
     rustix::net::shutdown(fd.as_fd(), Shutdown::Write)
 }
 
+/// Checks for an idle TCP peer without waiting or consuming queued input.
+///
+/// Only an empty receive queue on a still-open connection is reusable.
+/// EOF, unsolicited data and socket errors all retire the transport.
+#[must_use]
+#[inline]
+pub fn tcp_idle_healthy(fd: impl AsFd) -> bool {
+    use rustix::net::RecvFlags;
+
+    let mut byte = [0_u8; 1];
+    matches!(
+        rustix::net::recv(fd, &mut byte[..], RecvFlags::DONTWAIT | RecvFlags::PEEK),
+        Err(Errno::AGAIN)
+    )
+}
+
 /// Creates, configures, binds, and listens on a nonblocking IPv6 TCP socket
 /// with `IPV6_V6ONLY=1` set before `bind(2)`, returning the owned descriptor.
 ///

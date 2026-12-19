@@ -11,6 +11,8 @@ All notable user-facing changes to this project are documented in this file.
   association when a destination selects a different outbound tag, including
   another LANDING using the same protocol. Open a separate association for
   that route.
+- Discard preconnected TCP sockets with a queued peer close or unsolicited
+  bytes even if the runtime has yet to deliver the readiness notification.
 
 ## [2.4.1] - 2026-11-04
 
