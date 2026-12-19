@@ -3,7 +3,7 @@
 //! Kept in a dedicated file so production orchestration stays readable.
 
 use crate::runtime::policy::{DirectBarrierPolicy, ResourceGovernorPolicy};
-use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,7 +16,11 @@ use super::{
     VisionSessionError, is_benign_teardown, length_u64, run_directional,
 };
 use crate::{
-    config::node::{routing::RoutingConfig, user::UserConfig},
+    config::node::{
+        outbound::OutboundConfig,
+        routing::{RouteRule, RoutingConfig},
+        user::UserConfig,
+    },
     protocol::{
         reality::tls13::{
             CipherSuite, ContentType, EstablishedTls, Tls13RecordLayer, TlsApplicationIo,
@@ -2003,71 +2007,30 @@ fn tls_states() -> (EstablishedTls, Tls13RecordLayer, Tls13RecordLayer) {
 }
 
 fn direct_handler(governor: &ResourceGovernorPolicy) -> VisionHandler {
-    let barrier = DirectBarrierPolicy {
-        max_concurrent: 8,
-        max_per_second: 8,
-    };
-    let outbounds = OutboundRegistry::new(
-        &std::collections::BTreeMap::new(),
-        &barrier,
-        Duration::from_millis(governor.connect_timeout_ms),
-        crate::transport::FdBudget::new(4_096),
-    );
-    let routing = RoutingTable::compile(
-        &RoutingConfig {
-            default: "direct".to_owned(),
-            strategy: None,
-            rules: None,
-            policies: None,
-        },
-        &[UserConfig {
-            id: "33333333-3333-3333-3333-333333333333".to_owned(),
-            short_ids: vec!["0123456789abcdef".to_owned()],
-            label: None,
-            policy: None,
-        }],
-        Arc::new(EmptyAssetMatcher),
-        crate::runtime::ResourceGovernor::new(
-            &crate::runtime::policy::ResourceGovernorPolicy::default(),
-        ),
-    )
-    .expect("test routing must compile");
-    let relay = crate::transport::TcpRelay::new(
-        crate::transport::TcpRelayConfig {
-            buffer_bytes: 32 * 1024,
-            max_pooled_buffers: 8,
-            max_splice_relays: 0,
-            splice: false,
-            pipe_pool: true,
-            max_pooled_pipes: 8,
-        },
-        crate::transport::FdBudget::new(4_096),
-    )
-    .expect("test relay policy must compile");
-    VisionHandler::new(outbounds, routing, relay, governor)
+    handler_with_routes(governor, &BTreeMap::new(), "direct", None)
 }
 
-fn handler_with_block_cidr(governor: &ResourceGovernorPolicy, blocked_cidr: &str) -> VisionHandler {
+fn handler_with_routes(
+    governor: &ResourceGovernorPolicy,
+    declared: &BTreeMap<String, OutboundConfig>,
+    default: &str,
+    rules: Option<Vec<RouteRule>>,
+) -> VisionHandler {
     let barrier = DirectBarrierPolicy {
         max_concurrent: 8,
         max_per_second: 8,
     };
     let outbounds = OutboundRegistry::new(
-        &std::collections::BTreeMap::new(),
+        declared,
         &barrier,
         Duration::from_millis(governor.connect_timeout_ms),
         crate::transport::FdBudget::new(4_096),
     );
     let routing = RoutingTable::compile(
         &RoutingConfig {
-            default: "direct".to_owned(),
+            default: default.to_owned(),
             strategy: None,
-            rules: Some(vec![crate::config::node::routing::RouteRule {
-                name: Some("xudp-keep-block".to_owned()),
-                outbound: "block".to_owned(),
-                ip: Some(vec![blocked_cidr.to_owned()]),
-                ..crate::config::node::routing::RouteRule::default()
-            }]),
+            rules,
             policies: None,
         },
         &[UserConfig {
@@ -2104,7 +2067,17 @@ async fn xudp_keep_rewrite_direct_then_block_fails_closed() {
 
     let governor = ResourceGovernorPolicy::default();
     // Block 10.0.0.0/8; default remains Direct.
-    let handler = handler_with_block_cidr(&governor, "10.0.0.0/8");
+    let handler = handler_with_routes(
+        &governor,
+        &BTreeMap::new(),
+        "direct",
+        Some(vec![RouteRule {
+            name: Some("xudp-keep-block".to_owned()),
+            outbound: "block".to_owned(),
+            ip: Some(vec!["10.0.0.0/8".to_owned()]),
+            ..RouteRule::default()
+        }]),
+    );
     let green = Destination::new(Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)), 9);
     let red = Destination::new(Address::Ipv4(Ipv4Addr::new(10, 1, 2, 3)), 9);
 
@@ -2125,6 +2098,106 @@ async fn xudp_keep_rewrite_direct_then_block_fails_closed() {
             XudpOutboundUnsupported::Block,
         )) => {}
         other => panic!("expected Block outbound rejection, got {other}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn xudp_keep_rejects_a_different_handoff_tag_in_the_opening_or_a_later_record() {
+    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+    use tokio::net::UdpSocket;
+
+    use crate::{
+        config::{SecretString, node::outbound::HandoffOutboundConfig},
+        crypto::StaticX25519Key,
+        protocol::{
+            handoff::udp::{PacketType, parse_header},
+            vless::{Address, Destination, encode_vision_xudp_request, encode_xudp_packet},
+        },
+        server::xudp::XudpSessionError,
+    };
+
+    // Identical peers still have distinct routing authority. A single socket
+    // observes every OPEN, forwarded packet and CLOSE from either outbound.
+    let landing = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let peer = OutboundConfig::Handoff(HandoffOutboundConfig {
+        address: Ipv4Addr::LOCALHOST.to_string(),
+        port: landing.local_addr().unwrap().port(),
+        psk: SecretString::new(BASE64_URL_SAFE_NO_PAD.encode([0x31; 32])),
+        landing_public_key: BASE64_URL_SAFE_NO_PAD
+            .encode(StaticX25519Key::new(&[0x52; 32]).public_key()),
+        connect_timeout_ms: None,
+        first_byte_timeout_ms: None,
+        warm_tcp: Some(false),
+        udp_port: None,
+        udp_mtu: Some(1280),
+    });
+    let handler = handler_with_routes(
+        &ResourceGovernorPolicy::default(),
+        &BTreeMap::from([("a".to_owned(), peer.clone()), ("b".to_owned(), peer)]),
+        "a",
+        Some(vec![RouteRule {
+            outbound: "b".to_owned(),
+            port: Some(vec!["54".to_owned()]),
+            ..RouteRule::default()
+        }]),
+    );
+    let dest = |port| Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), port);
+    for split in [false, true] {
+        let (mut client, server) = tcp_pair().await;
+        let (tls, mut writer, _) = tls_states();
+        let established =
+            RealityEstablished::from_test_parts(TlsApplicationIo::new(server, tls), USER);
+        let mut request = vec![0; 64];
+        let len = encode_vision_xudp_request(USER, &mut request).unwrap();
+        request.truncate(len);
+        let mut encoder = VisionEncoder::with_padding_seed(USER, &[0x5a; 44]);
+        let mut batch = Vec::new();
+        for (port, new) in [(53, true), (54, false)] {
+            encode_xudp_packet(&dest(port), b"udp", new, None, !new, &mut batch).unwrap();
+            if new && !split {
+                continue;
+            }
+            let mut frame = Vec::new();
+            encoder
+                .encode(&batch, VisionCommand::Continue, false, &mut frame)
+                .unwrap();
+            request.extend_from_slice(&frame);
+            let mut record = Vec::new();
+            writer
+                .seal_into(ContentType::ApplicationData, &request, 0, &mut record)
+                .unwrap();
+            client.write_all(&record).await.unwrap();
+            batch.clear();
+            request.clear();
+        }
+        let result = timeout(TEST_TIMEOUT, handler.handle(established))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(VisionSessionError::Xudp(
+                    XudpSessionError::UnauthorizedRewrite
+                ))
+            ),
+            "split={split}, result={result:?}"
+        );
+        let budget = handler.relay.fd_budget();
+        assert_eq!(budget.peak_in_use(), 1);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+        let mut wire = [0; 256];
+        for expected in [PacketType::Open, PacketType::Data, PacketType::Close] {
+            let n = timeout(TEST_TIMEOUT, landing.recv(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parse_header(&wire[..n]).unwrap().0,
+                expected,
+                "split={split}"
+            );
+        }
     }
 }
 

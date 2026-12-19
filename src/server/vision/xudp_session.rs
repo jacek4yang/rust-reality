@@ -1,10 +1,6 @@
-//! Vision XUDP session path (authorize + handle_xudp).
-//!
-//! Internal to [`crate::server::vision`]: owns XUDP destination authorization
-//! and the Vision-framed XUDP association loop. Behavior-preserving
-//! modularization only — no wire, crypto, or trust changes.
+//! LINE authorizes each XUDP destination and owns the Vision-framed association.
 
-use std::{net::IpAddr, ops::Range, sync::Arc};
+use std::{net::IpAddr, ops::Range, sync::Arc, time::Instant};
 
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -13,21 +9,20 @@ use crate::protocol::reality::tls13::{
     TlsApplicationIoError, TlsApplicationReader, TlsApplicationWriter,
 };
 use crate::protocol::vless::{
-    UserId, VERSION, VisionCommand, VisionDecoder, VisionEncoder, VisionMode, VisionPayload,
+    Address, Destination, UserId, VERSION, VisionCommand, VisionDecoder, VisionEncoder, VisionMode,
+    XudpPacket,
 };
+use crate::server::handoff::udp::XudpHandoffUdpAssociation;
 use crate::server::outbound::SessionOutboundOutcome;
 use crate::server::xudp::{
     XUDP_ASSOCIATION_IDLE, XudpDirectAssociation, XudpEgressCapability, XudpNxrAssociation,
     XudpSessionError, authorize_xudp_egress, drain_xudp_frames, process_xudp_global_map,
-    require_direct_xudp_landward, require_handoff_xudp_landward, require_nxr_xudp_landward,
     require_xudp_packet_capability,
 };
 
 use super::VisionHandler;
 use super::error::VisionSessionError;
-use super::handoff_resume::XudpLandwardAssociation;
 use super::stats::VisionRelayStats;
-use crate::server::handoff::udp::XudpHandoffUdpAssociation;
 
 /// Picks the address XUDP egress uses for a resolved domain.
 ///
@@ -75,15 +70,8 @@ impl VisionHandler {
         &self,
         user_id: UserId,
         inbound_tag: &str,
-        dest: &crate::protocol::vless::Destination,
-    ) -> Result<
-        (
-            XudpEgressCapability,
-            crate::protocol::vless::Destination,
-            String,
-        ),
-        VisionSessionError,
-    > {
+        dest: &Destination,
+    ) -> Result<(XudpEgressCapability, Destination, String), VisionSessionError> {
         let route = self
             .routing
             .select_with_dns(
@@ -99,33 +87,23 @@ impl VisionHandler {
         let capability = authorize_xudp_egress(self.outbounds.xudp_route_class(&outbound_tag))
             .map_err(|error| VisionSessionError::Xudp(XudpSessionError::Outbound(error)))?;
         let late_resolved;
-        let resolved_ips = if route.resolved_ips().is_empty()
-            && matches!(dest.address(), crate::protocol::vless::Address::Domain(_))
-        {
-            late_resolved = self
-                .routing
-                .resolve_udp_egress(dest, self.dns_timeout)
-                .await
-                .map_err(VisionSessionError::Route)?;
-            late_resolved.as_slice()
-        } else {
-            route.resolved_ips()
-        };
+        let resolved_ips =
+            if route.resolved_ips().is_empty() && matches!(dest.address(), Address::Domain(_)) {
+                late_resolved = self
+                    .routing
+                    .resolve_udp_egress(dest, self.dns_timeout)
+                    .await
+                    .map_err(VisionSessionError::Route)?;
+                late_resolved.as_slice()
+            } else {
+                route.resolved_ips()
+            };
         let resolved = if let Some(ip) = preferred_udp_egress_ip(
             capability,
             resolved_ips,
             crate::server::xudp::udp_route_available,
         ) {
-            match ip {
-                IpAddr::V4(v4) => crate::protocol::vless::Destination::new(
-                    crate::protocol::vless::Address::Ipv4(v4),
-                    dest.port(),
-                ),
-                IpAddr::V6(v6) => crate::protocol::vless::Destination::new(
-                    crate::protocol::vless::Address::Ipv6(v6),
-                    dest.port(),
-                ),
-            }
+            Destination::from(std::net::SocketAddr::new(ip, dest.port()))
         } else {
             dest.clone()
         };
@@ -160,11 +138,6 @@ impl VisionHandler {
         let mut decoder = VisionDecoder::new(user_id);
         let mut encoder = VisionEncoder::new(user_id).map_err(VisionSessionError::VisionEncode)?;
 
-        // Delay the Vision response until egress is authorized and opened, so a
-        // Block or failed open never shows the client a success.
-        let response_header = [VERSION, 0];
-        let mut response_sent = false;
-
         let mut vision_plaintext = Vec::new();
         if let Some(initial) = request_buffer.get(prefetched)
             && !initial.is_empty()
@@ -180,141 +153,148 @@ impl VisionHandler {
         }
         drop(request_buffer);
 
-        let mut packets =
-            drain_xudp_frames(&mut vision_plaintext).map_err(VisionSessionError::Xudp)?;
+        let mut packets = loop {
+            let batch =
+                drain_xudp_frames(&mut vision_plaintext).map_err(VisionSessionError::Xudp)?;
+            if !batch.is_empty() {
+                break batch;
+            }
+            let record = client_reader
+                .read_application(self.request_timeout)
+                .await
+                .map_err(VisionSessionError::Tls)?;
+            if record.is_empty() {
+                continue;
+            }
+            let mode = decoder
+                .decode_append(record.plaintext(), &mut vision_plaintext)
+                .map_err(VisionSessionError::VisionDecode)?;
+            if mode == VisionMode::Direct {
+                return Err(VisionSessionError::Xudp(
+                    XudpSessionError::UnexpectedVisionDirect,
+                ));
+            }
+        };
+        let packet = &packets[0];
+        let dest = packet.destination.as_ref().ok_or(VisionSessionError::Xudp(
+            XudpSessionError::MissingNewDestination,
+        ))?;
+        let (capability, bind_dest, outbound_tag) = self
+            .authorize_xudp_destination(user_id, inbound_tag, dest)
+            .await?;
 
-        let mut association = None::<(String, XudpLandwardAssociation<'_>)>;
+        // The Vision preamble follows authorization and precedes the landward open.
+        let response_header = [VERSION, 0];
+        let preamble = encoder
+            .plan(0, VisionCommand::Continue, true)
+            .map_err(VisionSessionError::VisionEncode)?;
+        let preamble_len = response_header
+            .len()
+            .checked_add(preamble.wire_len())
+            .ok_or(VisionSessionError::AllocationFailed)?;
+        client_writer
+            .write_assembled(
+                preamble_len,
+                |destination| {
+                    let Some((header, frame)) =
+                        destination.split_at_mut_checked(response_header.len())
+                    else {
+                        return;
+                    };
+                    header.copy_from_slice(&response_header);
+                    encoder.assemble(&preamble, &[], frame);
+                },
+                self.io_timeout,
+            )
+            .await
+            .map_err(VisionSessionError::Tls)?;
+        encoder.commit(&preamble);
         let globals = process_xudp_global_map();
+        let now = Instant::now();
+        let mut assoc = match capability {
+            XudpEgressCapability::Direct => XudpLandwardAssociation::Direct(
+                XudpDirectAssociation::open(
+                    &bind_dest,
+                    packet.global_id,
+                    *user_id.as_bytes(),
+                    globals,
+                    now,
+                    None,
+                )
+                .await
+                .map_err(VisionSessionError::Xudp)?,
+                vec![0_u8; 64 * 1024],
+            ),
+            XudpEgressCapability::Nxr => XudpLandwardAssociation::Nxr(
+                XudpNxrAssociation::open(
+                    &self.outbounds,
+                    &outbound_tag,
+                    &bind_dest,
+                    *user_id.as_bytes(),
+                    packet.global_id,
+                    globals,
+                    now,
+                )
+                .await
+                .map_err(VisionSessionError::Xudp)?,
+            ),
+            XudpEgressCapability::Handoff => {
+                let outcome = self
+                    .outbounds
+                    .connect_session_resolved(&outbound_tag, &bind_dest, &[])
+                    .await
+                    .map_err(VisionSessionError::Outbound)?;
+                let SessionOutboundOutcome::Handoff(line) = outcome else {
+                    return Err(VisionSessionError::Xudp(XudpSessionError::Outbound(
+                        crate::server::xudp::XudpOutboundUnsupported::Handoff,
+                    )));
+                };
+                XudpLandwardAssociation::Handoff(Box::new(
+                    XudpHandoffUdpAssociation::open(
+                        &line,
+                        self.relay.fd_budget(),
+                        &bind_dest,
+                        *user_id.as_bytes(),
+                        packet.global_id,
+                        globals,
+                        now,
+                    )
+                    .await
+                    .map_err(VisionSessionError::Xudp)?,
+                ))
+            }
+        };
+
+        // Only the opening packet has already been authorized. Every later
+        // destination, even in that same batch, must match the bound outbound.
+        let mut first_destination = Some(bind_dest);
         let mut uplink_bytes = 0_u64;
         let mut downlink_bytes = 0_u64;
+        let mut downlink_frame = Vec::new();
+        let mut vision_frame = Vec::new();
+        let idle = XUDP_ASSOCIATION_IDLE;
 
-        // A later packet of the opening batch may still be refused (Block,
-        // capability change); release an already-opened association then.
-        let opening: Result<(), VisionSessionError> = async {
+        // Keep one close path for both opening-batch and later errors.
+        let outcome: Result<(), VisionSessionError> = async {
             loop {
-                for packet in packets.drain(..) {
-                    let authorized = if let Some(dest) = packet.destination.as_ref() {
-                        let (capability, resolved, outbound_tag) = self
-                            .authorize_xudp_destination(user_id, inbound_tag, dest)
-                            .await?;
-                        Some((capability, resolved, outbound_tag))
-                    } else {
-                        None
-                    };
-                    if association.is_none() {
-                        let (capability, bind_dest, outbound_tag) = authorized.clone().ok_or(
-                            VisionSessionError::Xudp(XudpSessionError::MissingNewDestination),
-                        )?;
-                        if !response_sent {
-                            let preamble = encoder
-                                .plan(0, VisionCommand::Continue, true)
-                                .map_err(VisionSessionError::VisionEncode)?;
-                            let preamble_len = response_header
-                                .len()
-                                .checked_add(preamble.wire_len())
-                                .ok_or(VisionSessionError::AllocationFailed)?;
-                            client_writer
-                                .write_assembled(
-                                    preamble_len,
-                                    |destination| {
-                                        let Some((header, frame)) =
-                                            destination.split_at_mut_checked(response_header.len())
-                                        else {
-                                            return;
-                                        };
-                                        header.copy_from_slice(&response_header);
-                                        encoder.assemble(&preamble, &[], frame);
-                                    },
-                                    self.io_timeout,
-                                )
-                                .await
-                                .map_err(VisionSessionError::Tls)?;
-                            encoder.commit(&preamble);
-                            response_sent = true;
-                        }
-                        let now = std::time::Instant::now();
-                        let assoc = match capability {
-                            XudpEgressCapability::Direct => {
-                                require_direct_xudp_landward(capability).map_err(|error| {
-                                    VisionSessionError::Xudp(XudpSessionError::Outbound(error))
-                                })?;
-                                XudpLandwardAssociation::Direct(
-                                    XudpDirectAssociation::open(
-                                        &bind_dest,
-                                        packet.global_id,
-                                        *user_id.as_bytes(),
-                                        globals,
-                                        now,
-                                        None,
-                                    )
-                                    .await
-                                    .map_err(VisionSessionError::Xudp)?,
-                                )
-                            }
-                            XudpEgressCapability::Nxr => {
-                                require_nxr_xudp_landward(capability).map_err(|error| {
-                                    VisionSessionError::Xudp(XudpSessionError::Outbound(error))
-                                })?;
-                                XudpLandwardAssociation::Nxr(
-                                    XudpNxrAssociation::open(
-                                        &self.outbounds,
-                                        &outbound_tag,
-                                        &bind_dest,
-                                        *user_id.as_bytes(),
-                                        packet.global_id,
-                                        globals,
-                                        now,
-                                    )
-                                    .await
-                                    .map_err(VisionSessionError::Xudp)?,
-                                )
-                            }
-                            XudpEgressCapability::Handoff => {
-                                require_handoff_xudp_landward(capability).map_err(|error| {
-                                    VisionSessionError::Xudp(XudpSessionError::Outbound(error))
-                                })?;
-                                let outcome = self
-                                    .outbounds
-                                    .connect_session_resolved(&outbound_tag, &bind_dest, &[])
-                                    .await
-                                    .map_err(VisionSessionError::Outbound)?;
-                                let SessionOutboundOutcome::Handoff(line) = outcome else {
-                                    return Err(VisionSessionError::Xudp(
-                                        XudpSessionError::Outbound(
-                                            crate::server::xudp::XudpOutboundUnsupported::Handoff,
-                                        ),
-                                    ));
-                                };
-                                XudpLandwardAssociation::Handoff(Box::new(
-                                    XudpHandoffUdpAssociation::open(
-                                        &line,
-                                        self.relay.fd_budget(),
-                                        &bind_dest,
-                                        *user_id.as_bytes(),
-                                        packet.global_id,
-                                        globals,
-                                        now,
-                                    )
-                                    .await
-                                    .map_err(VisionSessionError::Xudp)?,
-                                ))
-                            }
+                if !packets.is_empty() {
+                    let now = Instant::now();
+                    for packet in std::mem::take(&mut packets) {
+                        let resolved = if let Some(first) = first_destination.take() {
+                            Some(first)
+                        } else if let Some(dest) = packet.destination.as_ref() {
+                            let (capability, resolved, tag) = self
+                                .authorize_xudp_destination(user_id, inbound_tag, dest)
+                                .await?;
+                            require_xudp_packet_capability(
+                                (capability, &tag),
+                                (assoc.capability(), &outbound_tag),
+                            )
+                            .map_err(VisionSessionError::Xudp)?;
+                            Some(resolved)
+                        } else {
+                            None
                         };
-                        association = Some((outbound_tag, assoc));
-                    }
-                    if let Some((bound_tag, assoc)) = association.as_mut() {
-                        let now = std::time::Instant::now();
-                        let resolved =
-                            if let Some((capability, resolved, tag)) = authorized.as_ref() {
-                                require_xudp_packet_capability(
-                                    (*capability, tag),
-                                    (assoc.capability(), bound_tag),
-                                )
-                                .map_err(VisionSessionError::Xudp)?;
-                                Some(resolved.clone())
-                            } else {
-                                None
-                            };
                         assoc
                             .handle_uplink_packet(&packet, resolved.as_ref(), now)
                             .await
@@ -322,131 +302,57 @@ impl VisionHandler {
                         uplink_bytes = uplink_bytes.saturating_add(packet.payload.len() as u64);
                     }
                 }
-
-                if association.is_some() {
-                    break;
+                // Handoff receives OPEN_ACK and drives timers on downlink.
+                // A continuously readable uplink must give that branch a turn.
+                tokio::select! {
+                    record = client_reader.read_application(self.io_timeout) => {
+                        match record {
+                            Ok(record) => {
+                                if record.is_empty() {
+                                    continue;
+                                }
+                                let mode = decoder
+                                    .decode_append(record.plaintext(), &mut vision_plaintext)
+                                    .map_err(VisionSessionError::VisionDecode)?;
+                                if mode == VisionMode::Direct {
+                                    break;
+                                }
+                                packets = drain_xudp_frames(&mut vision_plaintext)
+                                    .map_err(VisionSessionError::Xudp)?;
+                                activity.progress();
+                            }
+                            Err(TlsApplicationIoError::PeerAlert { description: 0, .. }) => break,
+                            Err(error) => return Err(VisionSessionError::Tls(error)),
+                        }
+                    }
+                    recv = assoc.recv_downlink_frame(&mut downlink_frame, Instant::now()) => {
+                        recv.map_err(VisionSessionError::Xudp)?;
+                        encoder
+                            .encode(
+                                &downlink_frame,
+                                VisionCommand::Continue,
+                                false,
+                                &mut vision_frame,
+                            )
+                            .map_err(VisionSessionError::VisionEncode)?;
+                        client_writer
+                            .write_application(&vision_frame, self.io_timeout)
+                            .await
+                            .map_err(VisionSessionError::Tls)?;
+                        downlink_bytes =
+                            downlink_bytes.saturating_add(downlink_frame.len() as u64);
+                        activity.progress();
+                    }
+                    () = activity.expired(idle) => {
+                        break;
+                    }
                 }
-
-                let record = client_reader
-                    .read_application(self.request_timeout)
-                    .await
-                    .map_err(VisionSessionError::Tls)?;
-                if record.is_empty() {
-                    continue;
-                }
-                let (mode, payload) = decoder
-                    .decode_borrowed_append(record.plaintext(), &mut vision_plaintext)
-                    .map_err(VisionSessionError::VisionDecode)?;
-                if let VisionPayload::Borrowed(content) = payload {
-                    vision_plaintext.extend_from_slice(content);
-                }
-                if mode == VisionMode::Direct {
-                    return Err(VisionSessionError::Xudp(
-                        XudpSessionError::UnexpectedVisionDirect,
-                    ));
-                }
-                packets =
-                    drain_xudp_frames(&mut vision_plaintext).map_err(VisionSessionError::Xudp)?;
             }
             Ok(())
         }
         .await;
-        if let Err(error) = opening {
-            if let Some((_, assoc)) = association.take() {
-                assoc.close(std::time::Instant::now()).await;
-            }
-            return Err(error);
-        }
 
-        let (bound_tag, mut assoc) = association.expect("opened above");
-        let mut udp_buf = vec![0_u8; 64 * 1024];
-        let mut downlink_frame = Vec::new();
-        let mut vision_frame = Vec::new();
-        let idle = XUDP_ASSOCIATION_IDLE;
-
-        // Every exit, including a Block or capability change on a later
-        // destination, releases the association (Handoff: CLOSE to LANDING).
-        let outcome: Result<(), VisionSessionError> = async {
-        loop {
-            tokio::select! {
-                biased;
-                record = client_reader.read_application(self.io_timeout) => {
-                    match record {
-                        Ok(record) => {
-                            if record.is_empty() {
-                                continue;
-                            }
-                            let (mode, payload) = decoder
-                                .decode_borrowed_append(record.plaintext(), &mut vision_plaintext)
-                                .map_err(VisionSessionError::VisionDecode)?;
-                            if let VisionPayload::Borrowed(content) = payload {
-                                vision_plaintext.extend_from_slice(content);
-                            }
-                            if mode == VisionMode::Direct {
-                                break;
-                            }
-                            let more = drain_xudp_frames(&mut vision_plaintext)
-                                .map_err(VisionSessionError::Xudp)?;
-                            let now = std::time::Instant::now();
-                            for packet in more {
-                                let resolved = if let Some(dest) = packet.destination.as_ref() {
-                                    let (capability, resolved, tag) = self
-                                        .authorize_xudp_destination(
-                                            user_id,
-                                            inbound_tag,
-                                            dest,
-                                        )
-                                        .await?;
-                                    require_xudp_packet_capability(
-                                        (capability, &tag),
-                                        (assoc.capability(), &bound_tag),
-                                    )
-                                    .map_err(VisionSessionError::Xudp)?;
-                                    Some(resolved)
-                                } else {
-                                    None
-                                };
-                                assoc
-                                    .handle_uplink_packet(&packet, resolved.as_ref(), now)
-                                    .await
-                                    .map_err(VisionSessionError::Xudp)?;
-                                uplink_bytes =
-                                    uplink_bytes.saturating_add(packet.payload.len() as u64);
-                            }
-                            activity.progress();
-                        }
-                        Err(TlsApplicationIoError::PeerAlert { description: 0, .. }) => break,
-                        Err(error) => return Err(VisionSessionError::Tls(error)),
-                    }
-                }
-                recv = assoc.recv_downlink_frame(&mut udp_buf, &mut downlink_frame, std::time::Instant::now()) => {
-                    let _ = recv.map_err(VisionSessionError::Xudp)?;
-                    encoder
-                        .encode(
-                            &downlink_frame,
-                            VisionCommand::Continue,
-                            false,
-                            &mut vision_frame,
-                        )
-                        .map_err(VisionSessionError::VisionEncode)?;
-                    client_writer
-                        .write_application(&vision_frame, self.io_timeout)
-                        .await
-                        .map_err(VisionSessionError::Tls)?;
-                    downlink_bytes =
-                        downlink_bytes.saturating_add(downlink_frame.len() as u64);
-                    activity.progress();
-                }
-                () = activity.expired(idle) => {
-                    break;
-                }
-            }
-        }
-        Ok(())
-        }
-        .await;
-
-        assoc.close(std::time::Instant::now()).await;
+        assoc.close(Instant::now()).await;
         outcome?;
         let _ = client_writer.shutdown(self.io_timeout).await;
         Ok(VisionRelayStats {
@@ -454,5 +360,69 @@ impl VisionHandler {
             downlink_bytes,
             ..VisionRelayStats::default()
         })
+    }
+}
+
+/// Landward owner for one XUDP association: Direct local UDP, the NXR
+/// framed TCP carrier, or the native Handoff UDP channel.
+enum XudpLandwardAssociation<'a> {
+    Direct(XudpDirectAssociation<'a>, Vec<u8>),
+    Nxr(XudpNxrAssociation<'a>),
+    /// Boxed: the channel endpoint (keys, prober, reassembly) is large.
+    Handoff(Box<XudpHandoffUdpAssociation<'a>>),
+}
+
+impl XudpLandwardAssociation<'_> {
+    const fn capability(&self) -> XudpEgressCapability {
+        match self {
+            Self::Direct(..) => XudpEgressCapability::Direct,
+            Self::Nxr(_) => XudpEgressCapability::Nxr,
+            Self::Handoff(_) => XudpEgressCapability::Handoff,
+        }
+    }
+
+    async fn handle_uplink_packet(
+        &mut self,
+        packet: &XudpPacket,
+        authorized_destination: Option<&Destination>,
+        now: Instant,
+    ) -> Result<(), XudpSessionError> {
+        match self {
+            Self::Direct(assoc, _) => {
+                assoc
+                    .handle_uplink_packet(packet, authorized_destination, now)
+                    .await
+            }
+            Self::Nxr(assoc) => {
+                assoc
+                    .handle_uplink_packet(packet, authorized_destination, now)
+                    .await
+            }
+            Self::Handoff(assoc) => {
+                assoc
+                    .handle_uplink_packet(packet, authorized_destination, now)
+                    .await
+            }
+        }
+    }
+
+    async fn recv_downlink_frame(
+        &mut self,
+        output: &mut Vec<u8>,
+        now: Instant,
+    ) -> Result<usize, XudpSessionError> {
+        match self {
+            Self::Direct(assoc, buf) => assoc.recv_downlink_frame(buf, output, now).await,
+            Self::Nxr(assoc) => assoc.recv_downlink_frame(output, now).await,
+            Self::Handoff(assoc) => assoc.recv_downlink_frame(output).await,
+        }
+    }
+
+    async fn close(self, now: Instant) {
+        match self {
+            Self::Direct(assoc, _) => assoc.close(now),
+            Self::Nxr(assoc) => assoc.close(now).await,
+            Self::Handoff(assoc) => (*assoc).close(now).await,
+        }
     }
 }

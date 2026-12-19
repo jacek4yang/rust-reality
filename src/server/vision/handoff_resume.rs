@@ -1,9 +1,4 @@
-//! Handoff resume and landward XUDP association helpers.
-//!
-//! Internal to [`crate::server::vision`]: owns the landing-side TCP resume
-//! entry point and the Direct/NXR/Handoff landward association enum used by
-//! Vision XUDP sessions on LINE.
-//! Behavior-preserving modularization only — no wire, crypto, or trust changes.
+//! Resume the transferred TCP stream on LANDING.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,10 +10,6 @@ use crate::io_activity::SessionActivity;
 use crate::protocol::reality::tls13::{TlsApplicationReader, TlsApplicationWriter};
 use crate::protocol::vless::UserId;
 use crate::server::handoff::HandoffLineError;
-use crate::server::handoff::udp::XudpHandoffUdpAssociation;
-use crate::server::xudp::{
-    XudpDirectAssociation, XudpEgressCapability, XudpNxrAssociation, XudpSessionError,
-};
 use crate::transport::TcpRelay;
 
 use super::abort::SocketAbortGuard;
@@ -98,69 +89,4 @@ pub(crate) async fn run_resumed_session(
     );
     let (uplink, downlink) = join_directions(uplink, downlink, &activity).await?;
     Ok(session_stats(uplink, downlink))
-}
-
-/// Landward owner for one XUDP association: Direct local UDP, the NXR
-/// framed TCP carrier, or the native Handoff UDP channel.
-pub(super) enum XudpLandwardAssociation<'a> {
-    Direct(XudpDirectAssociation<'a>),
-    Nxr(XudpNxrAssociation<'a>),
-    /// Boxed: the channel endpoint (keys, prober, reassembly) is large.
-    Handoff(Box<XudpHandoffUdpAssociation<'a>>),
-}
-
-impl XudpLandwardAssociation<'_> {
-    pub(super) const fn capability(&self) -> XudpEgressCapability {
-        match self {
-            Self::Direct(_) => XudpEgressCapability::Direct,
-            Self::Nxr(_) => XudpEgressCapability::Nxr,
-            Self::Handoff(_) => XudpEgressCapability::Handoff,
-        }
-    }
-
-    pub(super) async fn handle_uplink_packet(
-        &mut self,
-        packet: &crate::protocol::vless::XudpPacket,
-        authorized_destination: Option<&crate::protocol::vless::Destination>,
-        now: std::time::Instant,
-    ) -> Result<(), XudpSessionError> {
-        match self {
-            Self::Direct(assoc) => {
-                assoc
-                    .handle_uplink_packet(packet, authorized_destination, now)
-                    .await
-            }
-            Self::Nxr(assoc) => {
-                assoc
-                    .handle_uplink_packet(packet, authorized_destination, now)
-                    .await
-            }
-            Self::Handoff(assoc) => {
-                assoc
-                    .handle_uplink_packet(packet, authorized_destination, now)
-                    .await
-            }
-        }
-    }
-
-    pub(super) async fn recv_downlink_frame(
-        &mut self,
-        buf: &mut [u8],
-        output: &mut Vec<u8>,
-        now: std::time::Instant,
-    ) -> Result<usize, XudpSessionError> {
-        match self {
-            Self::Direct(assoc) => assoc.recv_downlink_frame(buf, output, now).await,
-            Self::Nxr(assoc) => assoc.recv_downlink_frame(buf, output, now).await,
-            Self::Handoff(assoc) => assoc.recv_downlink_frame(buf, output, now).await,
-        }
-    }
-
-    pub(super) async fn close(self, now: std::time::Instant) {
-        match self {
-            Self::Direct(assoc) => assoc.close(now),
-            Self::Nxr(assoc) => assoc.close(now).await,
-            Self::Handoff(assoc) => (*assoc).close(now).await,
-        }
-    }
 }

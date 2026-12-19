@@ -230,9 +230,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     /// OPEN retransmission and PMTU probing while waiting.
     pub async fn recv_downlink_frame(
         &mut self,
-        _buf: &mut [u8],
         output: &mut Vec<u8>,
-        _now: Instant,
     ) -> Result<usize, XudpSessionError> {
         loop {
             let deadline = self.next_timer(Instant::now());

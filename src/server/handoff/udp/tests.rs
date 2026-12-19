@@ -145,7 +145,7 @@ async fn round_trip(
     let mut frame = Vec::new();
     timeout(
         Duration::from_secs(5),
-        association.recv_downlink_frame(&mut [], &mut frame, Instant::now()),
+        association.recv_downlink_frame(&mut frame),
     )
     .await
     .expect("downlink within deadline")
@@ -464,7 +464,7 @@ async fn lost_open_is_retransmitted_until_landing_answers() {
     let mut frame = Vec::new();
     let _ = timeout(
         Duration::from_secs(3),
-        association.recv_downlink_frame(&mut [], &mut frame, Instant::now()),
+        association.recv_downlink_frame(&mut frame),
     )
     .await;
     assert!(association.confirmed(), "retransmitted OPEN acknowledged");
@@ -509,7 +509,7 @@ async fn silent_or_refusing_landing_fails_closed_with_open_timeout() {
         let mut frame = Vec::new();
         let error = timeout(
             Duration::from_secs(5),
-            association.recv_downlink_frame(&mut [], &mut frame, Instant::now()),
+            association.recv_downlink_frame(&mut frame),
         )
         .await
         .expect("bounded")
@@ -780,7 +780,7 @@ async fn deliver_eventually(
         let mut frame = Vec::new();
         if let Ok(Ok(_)) = timeout(
             Duration::from_millis(300),
-            association.recv_downlink_frame(&mut [], &mut frame, Instant::now()),
+            association.recv_downlink_frame(&mut frame),
         )
         .await
         {
@@ -795,11 +795,7 @@ async fn deliver_eventually(
 /// Lets timers run (probes, confirmations) while idle.
 async fn idle(association: &mut XudpHandoffUdpAssociation<'_>, period: Duration) {
     let mut frame = Vec::new();
-    let _ = timeout(
-        period,
-        association.recv_downlink_frame(&mut [], &mut frame, Instant::now()),
-    )
-    .await;
+    let _ = timeout(period, association.recv_downlink_frame(&mut frame)).await;
 }
 
 #[tokio::test]

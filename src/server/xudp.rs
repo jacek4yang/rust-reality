@@ -94,14 +94,14 @@ pub enum XudpRouteClass {
 /// Distinct variants are intentional: NXR/Handoff MUST NOT be collapsed into
 /// [`Self::Direct`]. Callers that only speak Direct UDP sockets must call
 /// [`require_direct_xudp_landward`]. NXR landward uses [`XudpNxrAssociation`].
-/// Handoff landward UDP is never opened on LINE (transfer to LANDING instead).
+/// Handoff keeps XUDP on LINE and sends datagrams over its native UDP channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XudpEgressCapability {
     /// Local Direct UDP sockets on the entry / LINE process.
     Direct,
     /// LINE→LANDING NXR UDP (framed TCP carrier per ADR 0060 Option A).
     Nxr,
-    /// LINE→LANDING Handoff UDP (TLS ownership on LANDING; policy snapshot).
+    /// LINE→LANDING Handoff UDP, authorized on LINE (ADR 0069).
     Handoff,
 }
 
@@ -185,8 +185,7 @@ pub fn require_handoff_xudp_landward(
 /// # Errors
 ///
 /// Returns [`XudpSessionError::EgressCapabilityChanged`] for a class change,
-/// [`XudpSessionError::UnauthorizedRewrite`] for a different outbound tag, or
-/// [`XudpSessionError::Outbound`] if the landward gate refuses.
+/// [`XudpSessionError::UnauthorizedRewrite`] for a different outbound tag.
 pub fn require_xudp_packet_capability(
     (packet, packet_tag): (XudpEgressCapability, &str),
     (association, bound_tag): (XudpEgressCapability, &str),
@@ -197,12 +196,7 @@ pub fn require_xudp_packet_capability(
     if packet_tag != bound_tag {
         return Err(XudpSessionError::UnauthorizedRewrite);
     }
-    match packet {
-        XudpEgressCapability::Direct => require_direct_xudp_landward(packet),
-        XudpEgressCapability::Nxr => require_nxr_xudp_landward(packet),
-        XudpEgressCapability::Handoff => require_handoff_xudp_landward(packet),
-    }
-    .map_err(XudpSessionError::Outbound)
+    Ok(())
 }
 
 /// Errors from server XUDP association handling.
@@ -817,7 +811,6 @@ impl<'a> XudpNxrAssociation<'a> {
     /// Receive one downlink NXR datagram frame and encode an XUDP Keep frame.
     pub async fn recv_downlink_frame(
         &mut self,
-        _buf: &mut [u8],
         output: &mut Vec<u8>,
         now: Instant,
     ) -> Result<usize, XudpSessionError> {
@@ -1501,15 +1494,12 @@ mod tests {
         landing.write_all(&burst).await.unwrap();
 
         let mut out = Vec::new();
-        let mut scratch = [0_u8; 16];
         assoc
-            .recv_downlink_frame(&mut scratch, &mut out, Instant::now())
+            .recv_downlink_frame(&mut out, Instant::now())
             .await
             .expect("sequence 0 is accepted");
         assert!(matches!(
-            assoc
-                .recv_downlink_frame(&mut scratch, &mut out, Instant::now())
-                .await,
+            assoc.recv_downlink_frame(&mut out, Instant::now()).await,
             Err(XudpSessionError::NxrCarrier(NxrUdpError::Sequence))
         ));
         assert_eq!(assoc.downlink_datagrams(), 1);
@@ -1658,7 +1648,7 @@ mod tests {
             rt.block_on(async {
                 for _ in 0..count {
                     association
-                        .recv_downlink_frame(&mut [], &mut output, Instant::now())
+                        .recv_downlink_frame(&mut output, Instant::now())
                         .await
                         .unwrap();
                     assert_eq!(&output[output.len() - 1200..], &[0x5a; 1200]);
