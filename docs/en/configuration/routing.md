@@ -118,8 +118,8 @@ A plain address, a CIDR block, or a `geoip:` label:
 { "ip": ["10.0.0.0/8", "192.168.0.0/16", "203.0.113.7", "geoip:private"] }
 ```
 
-`geoip:private` is built in and needs no downloaded data. Every other
-`geoip:` label needs a geo file.
+`geoip:private` matches the private label in the configured GeoIP file.
+Literal addresses and CIDRs need no data file.
 
 ### Port matchers
 
@@ -274,8 +274,9 @@ the data.
 
 ## Geo data
 
-Rules naming `geoip:` or `geosite:` labels other than `geoip:private` need
-data files. Point at them and they are downloaded and cached:
+Rules naming `geoip:` or `geosite:` labels use downloaded and cached data.
+The [asset defaults](reference.md#assets) apply unless you specify a source.
+The example below selects explicit URLs.
 
 ```json
 {
@@ -329,9 +330,10 @@ Sources must be `https://`, and a URL carrying embedded credentials is
 refused. A failed refresh keeps the last good snapshot serving; it does not
 take the node down.
 
-`check` never fetches them — it is offline. `doctor` does, which makes it the
-command that tells you whether the labels your rules name actually exist in
-the data you are pointing at.
+`check` runs offline. `doctor` checks that the required labels can be loaded.
+It can succeed using cached files when a download fails. Changing the URL
+alone can leave files from the previous source available for fallback. Use
+a separate `cacheDirectory` to isolate sources.
 
 ## Reload
 

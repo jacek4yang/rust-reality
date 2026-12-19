@@ -12,12 +12,44 @@ use std::{
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::{Regex, RegexBuilder};
+use sha2::{Digest, Sha256};
 
 use super::AssetLoadError;
+
+pub(super) type Labels<T> = HashMap<String, Arc<Label<T>>>;
+
+/// A live connection owns its routing generation. Share only an unchanged
+/// label with the next generation, never the entire predecessor snapshot.
+pub(super) struct Label<T> {
+    digest: [u8; 32],
+    pub(super) matcher: T,
+}
+
+fn compile_label<T>(
+    previous: Option<&Labels<T>>,
+    code: &str,
+    message: &[u8],
+    compile: impl FnOnce() -> Result<T, AssetLoadError>,
+) -> Result<Arc<Label<T>>, AssetLoadError> {
+    // Hash the entire label, including GeoIP's reverse flag. Unrelated
+    // changes elsewhere in the file do not invalidate this index.
+    let digest = Sha256::digest(message).into();
+    if let Some(label) = previous.and_then(|labels| labels.get(code))
+        && label.digest == digest
+    {
+        return Ok(Arc::clone(label));
+    }
+    Ok(Arc::new(Label {
+        digest,
+        matcher: compile()?,
+    }))
+}
+
 pub(super) fn parse_geosite_list(
     input: &[u8],
     required: &HashSet<String>,
-) -> Result<HashMap<String, DomainSet>, AssetLoadError> {
+    previous: Option<&Labels<DomainSet>>,
+) -> Result<Labels<DomainSet>, AssetLoadError> {
     let mut labels = HashMap::new();
     let mut reader = ProtoReader::new(input);
     while let Some(field) = reader.next()? {
@@ -26,7 +58,7 @@ pub(super) fn parse_geosite_list(
         {
             let (code, entries) = scan_geosite(message)?;
             if required.contains(&code) {
-                let set = DomainSet::compile(&entries)?;
+                let set = compile_label(previous, &code, message, || DomainSet::compile(&entries))?;
                 if labels.insert(code.clone(), set).is_some() {
                     return Err(AssetLoadError::DuplicateLabel(code));
                 }
@@ -74,7 +106,8 @@ pub(super) fn parse_domain(input: &[u8]) -> Result<(u64, &str), AssetLoadError> 
 pub(super) fn parse_geoip_list(
     input: &[u8],
     required: &HashSet<String>,
-) -> Result<HashMap<String, IpSet>, AssetLoadError> {
+    previous: Option<&Labels<IpSet>>,
+) -> Result<Labels<IpSet>, AssetLoadError> {
     let mut labels = HashMap::new();
     let mut reader = ProtoReader::new(input);
     while let Some(field) = reader.next()? {
@@ -83,7 +116,9 @@ pub(super) fn parse_geoip_list(
         {
             let (code, networks, reverse) = scan_geoip(message)?;
             if required.contains(&code) {
-                let set = IpSet::compile(&networks, reverse)?;
+                let set = compile_label(previous, &code, message, || {
+                    IpSet::compile(&networks, reverse)
+                })?;
                 if labels.insert(code.clone(), set).is_some() {
                     return Err(AssetLoadError::DuplicateLabel(code));
                 }

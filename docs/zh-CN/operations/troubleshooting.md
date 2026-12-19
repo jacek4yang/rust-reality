@@ -156,10 +156,10 @@ rust-reality doctor -c /etc/rust-reality/config.json
 { "assets": { "domainLabels": 0, "domainSources": 0, "ipLabels": 0, "ipSources": 0 } }
 ```
 
-标签数为零意味着什么都没加载。要么 `assets` 根本没写，要么下载失败了——翻 journal 找
-资产相关事件，确认 URL 是 `https://` 且从服务器可达，确认服务账号拥有 `cacheDirectory`。
-
-`geoip:private` 是内置的，完全不需要数据文件。
+没有规则引用数据文件时，标签数为零是正常现象。如果规则引用了
+`geoip:private` 等标签，请在 journal 中查看数据加载错误。核对
+[配置或默认的 URL](../configuration/reference.md#assets) 是否可达、文件里是否
+包含该标签，以及服务账号是否能写入 `cacheDirectory`。
 
 ## 线路与落地节点的问题
 
@@ -267,6 +267,25 @@ rust-reality explain -c /etc/rust-reality/config.json
 然后看 `profile`。在这个进程独占的机器上，`dedicated` 会抬高描述符上限、按真实 CPU
 视图给线程池定尺寸，并启用内存压力监控。没有 cgroup 边界可观察时，`auto` 判断不出
 一台 VPS 是独占的。
+
+### 服务内存峰值高
+
+在 cgroup v2 系统上，分别在内存升高时和流量回落后采样。按实际安装情况替换服务名。
+
+```shell
+unit=rust-reality.service
+group=$(systemctl show "$unit" -p ControlGroup --value)
+if [ -n "$group" ] && [ "$group" != / ]; then
+    dir=/sys/fs/cgroup$group
+    grep -H . "$dir/memory.current" "$dir/memory.peak" "$dir/memory.events"
+    grep -E '^(anon|file|sock|kernel) ' "$dir/memory.stat"
+fi
+```
+
+服务峰值记录历史最高用量。当前分项无法还原当时的构成。如果 `sock` 很高且在客户端
+恢复读取后回落，可能是网络数据排队。如果 `anon` 随 Geo 刷新持续增长，检查跨刷新
+存活的会话和发生变化的标签。长连接保留各自的路由快照，相邻快照共享未变化的索引。
+查看 `memory.events` 中的 `high`、`oom` 和 `oom_kill`，判断是否出现过内存压力。
 
 ## 读日志
 

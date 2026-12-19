@@ -36,7 +36,7 @@ use ureq::{
 
 use crate::config::node::entry::EntryConfig;
 
-use dat::{DomainSet, IpSet, parse_geoip_list, parse_geosite_list};
+use dat::{DomainSet, IpSet, Labels, parse_geoip_list, parse_geosite_list};
 
 /// Absolute deadline for one asset request including its response body.
 ///
@@ -78,8 +78,8 @@ impl AssetMatcher for EmptyAssetMatcher {
     }
 }
 
-type DomainSets = HashMap<AssetSource, HashMap<String, DomainSet>>;
-type IpSets = HashMap<AssetSource, HashMap<String, IpSet>>;
+type DomainSets = HashMap<AssetSource, Labels<DomainSet>>;
+type IpSets = HashMap<AssetSource, Labels<IpSet>>;
 
 /// One complete parsed asset generation retained by active routing snapshots.
 pub struct AssetSnapshot {
@@ -98,7 +98,7 @@ impl AssetSnapshot {
     ///
     /// Returns an I/O, size, protobuf, UTF-8, regex, or network error.
     pub fn load(config: &EntryConfig) -> Result<Self, AssetLoadError> {
-        Self::load_generation(config, 0)
+        Self::load_generation(config, 0, None)
     }
 
     /// Returns the monotonically increasing publication generation.
@@ -122,6 +122,7 @@ impl AssetSnapshot {
     pub(crate) fn load_generation(
         config: &EntryConfig,
         generation: u64,
+        previous: Option<&Self>,
     ) -> Result<Self, AssetLoadError> {
         let requirements = AssetRequirements::from_config(config);
         let assets = config.assets.clone().unwrap_or_default();
@@ -135,7 +136,11 @@ impl AssetSnapshot {
         if !requirements.geosite.is_empty() {
             let candidate = fetcher.fetch("geosite.dat", assets.geosite(), maximum)?;
             let (parsed, update) = parse_candidate(candidate, maximum, |input| {
-                parse_geosite_list(input, &requirements.geosite)
+                parse_geosite_list(
+                    input,
+                    &requirements.geosite,
+                    previous.and_then(|old| old.domains.get(&AssetSource::GeoSite)),
+                )
             })?;
             domains.insert(AssetSource::GeoSite, parsed);
             cache_updates.extend(update);
@@ -143,7 +148,11 @@ impl AssetSnapshot {
         if !requirements.geoip.is_empty() {
             let candidate = fetcher.fetch("geoip.dat", assets.geoip(), maximum)?;
             let (parsed, update) = parse_candidate(candidate, maximum, |input| {
-                parse_geoip_list(input, &requirements.geoip)
+                parse_geoip_list(
+                    input,
+                    &requirements.geoip,
+                    previous.and_then(|old| old.ips.get(&AssetSource::GeoIp)),
+                )
             })?;
             ips.insert(AssetSource::GeoIp, parsed);
             cache_updates.extend(update);
@@ -151,18 +160,16 @@ impl AssetSnapshot {
         for (file, labels) in requirements.external_domains {
             let path = resolve_external(&assets.cache_directory(), &file)?;
             let bytes = read_bounded(&path, maximum)?;
-            domains.insert(
-                AssetSource::External(Arc::from(file)),
-                parse_geosite_list(&bytes, &labels)?,
-            );
+            let source = AssetSource::External(Arc::from(file));
+            let old = previous.and_then(|old| old.domains.get(&source));
+            domains.insert(source, parse_geosite_list(&bytes, &labels, old)?);
         }
         for (file, labels) in requirements.external_ips {
             let path = resolve_external(&assets.cache_directory(), &file)?;
             let bytes = read_bounded(&path, maximum)?;
-            ips.insert(
-                AssetSource::External(Arc::from(file)),
-                parse_geoip_list(&bytes, &labels)?,
-            );
+            let source = AssetSource::External(Arc::from(file));
+            let old = previous.and_then(|old| old.ips.get(&source));
+            ips.insert(source, parse_geoip_list(&bytes, &labels, old)?);
         }
 
         for update in cache_updates {
@@ -193,14 +200,14 @@ impl AssetMatcher for AssetSnapshot {
         self.domains
             .get(source)
             .and_then(|labels| labels.get(label))
-            .is_some_and(|set| set.matches(domain))
+            .is_some_and(|set| set.matcher.matches(domain))
     }
 
     fn matches_ip(&self, source: &AssetSource, label: &str, address: IpAddr) -> bool {
         self.ips
             .get(source)
             .and_then(|labels| labels.get(label))
-            .is_some_and(|set| set.matches(address))
+            .is_some_and(|set| set.matcher.matches(address))
     }
 }
 
@@ -232,7 +239,7 @@ impl AssetStore {
     /// Returns an asset load error without constructing a partial store.
     pub fn new(config: &EntryConfig) -> Result<Self, AssetLoadError> {
         Ok(Self {
-            current: ArcSwap::from_pointee(AssetSnapshot::load_generation(config, 0)?),
+            current: ArcSwap::from_pointee(AssetSnapshot::load(config)?),
             generation: AtomicU64::new(0),
             update: Mutex::new(()),
         })
@@ -262,7 +269,8 @@ impl AssetStore {
             .load(Ordering::Acquire)
             .checked_add(1)
             .ok_or(AssetUpdateError::GenerationExhausted)?;
-        let snapshot = AssetSnapshot::load_generation(config, generation)?;
+        let current = self.load();
+        let snapshot = AssetSnapshot::load_generation(config, generation, Some(&current))?;
         self.generation.store(generation, Ordering::Release);
         self.current.store(Arc::new(snapshot));
         Ok(generation)

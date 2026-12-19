@@ -118,3 +118,4 @@ of the law is what it is.
 | [0074](0074-handoff-udp-local-reply-address.md) | Preserve the Handoff UDP local reply address | Accepted |
 | [0075](0075-handoff-udp-channel-recovery.md) | Recover Handoff UDP inside the authorized XUDP association | Accepted |
 | [0076](0076-batch-ready-handoff-replies.md) | Batch ready Handoff replies after reassembly | Accepted |
+| [0077](0077-share-unchanged-geo-labels.md) | Share unchanged Geo indexes across routing snapshots | Accepted |

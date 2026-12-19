@@ -235,7 +235,7 @@ must all match.
 | `ext:file.dat:tag` | a tag from an external data file |
 
 **IP matchers** — a literal address, a CIDR block, or `geoip:label`.
-`geoip:private` is built in and needs no data file.
+`geoip:private` requires the private label in the GeoIP file.
 
 **Port matchers** — a single port, or an inclusive `from-to` range.
 
@@ -280,13 +280,15 @@ performed one node at a time. Drop them promptly — see
 
 ## Assets
 
-Hot. Entry nodes only. Consulted only when a routing rule names a `geoip:` or
-`geosite:` condition other than the built-in `geoip:private`.
+Hot. Entry nodes load each data file only when a routing rule references
+its labels. This includes `geoip:private`. External files use the cache
+directory. Refreshes share unchanged label indexes with the preceding
+generation. Established connections keep their original routing rules.
 
 | field | type | required | absent means |
 | --- | --- | --- | --- |
-| `geoip` | HTTPS URL | no | no GeoIP data |
-| `geosite` | HTTPS URL | no | no GeoSite data |
+| `geoip` | HTTPS URL | no | Loyalsoldier `geoip.dat` via jsDelivr |
+| `geosite` | HTTPS URL | no | Loyalsoldier `geosite.dat` via jsDelivr |
 | `cacheDirectory` | path | no | `/var/lib/rust-reality/assets` |
 | `reloadIntervalSeconds` | integer | no | one day |
 

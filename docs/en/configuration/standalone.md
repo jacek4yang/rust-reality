@@ -232,9 +232,8 @@ explicit logging:
 }
 ```
 
-`geoip:private` needs no downloaded data — it is built in. Rules that name
-other `geoip:` or `geosite:` labels need geo files; see
-[routing](routing.md#geo-data).
+This rule reads the `private` label from `geoip.dat`. The first start needs
+a working download or a valid cached file. See [routing](routing.md#geo-data).
 
 ## What you did not have to write
 
