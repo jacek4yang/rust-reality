@@ -27,8 +27,7 @@ use rustix::{
 /// exposes it. Sourcing it from the reviewed `libc` bindings keeps the GNU and
 /// musl builds behaving exactly as they did; inventing one universal number
 /// here would silently change the backlog on one of the two release targets.
-/// This is the crate's only use of `libc`, it is resolved at compile time, and
-/// it mediates no syscall.
+/// This constant is resolved at compile time.
 const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 
 /// Shuts down only the write side of a socket.
@@ -39,6 +38,22 @@ const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 #[inline]
 pub fn shutdown_write(fd: impl AsFd) -> Result<(), Errno> {
     rustix::net::shutdown(fd.as_fd(), Shutdown::Write)
+}
+
+/// Checks for an idle TCP peer without waiting or consuming queued input.
+///
+/// Only an empty receive queue on a still-open connection is reusable.
+/// EOF, unsolicited data and socket errors all retire the transport.
+#[must_use]
+#[inline]
+pub fn tcp_idle_healthy(fd: impl AsFd) -> bool {
+    use rustix::net::RecvFlags;
+
+    let mut byte = [0_u8; 1];
+    matches!(
+        rustix::net::recv(fd, &mut byte[..], RecvFlags::DONTWAIT | RecvFlags::PEEK),
+        Err(Errno::AGAIN)
+    )
 }
 
 /// Creates, configures, binds, and listens on a nonblocking IPv6 TCP socket

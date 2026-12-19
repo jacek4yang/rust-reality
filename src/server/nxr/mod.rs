@@ -44,6 +44,7 @@ mod udp_tests;
 pub use auth::NxrAuthenticator;
 pub use replay::NxrReplayCache;
 pub(crate) use replay::{REPLAY_NONCE_CAPACITY, replay_retention_seconds};
+pub(crate) use udp::write_nxr_udp_frame;
 
 pub use error::{NxrAuthenticationError, NxrLandingConfigError, NxrLandingError, NxrReplayError};
 

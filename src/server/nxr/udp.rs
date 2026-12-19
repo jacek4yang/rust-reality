@@ -1,10 +1,10 @@
 //! LANDING side of an authenticated NXR UDP association: framed datagrams
 //! on the NXR TCP stream, one UDP socket owned for the association life.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
 };
 
@@ -21,6 +21,36 @@ use crate::{
 };
 
 use super::{NxrLandingError, NxrLandingHandler};
+
+/// A TCP write or an atomic UDP send. Poll I/O first and construct the
+/// stack-pinned timer only when the socket actually blocks.
+async fn nxr_udp_write_step(
+    operation: impl Future<Output = io::Result<usize>>,
+    stall: Duration,
+) -> io::Result<usize> {
+    tokio::select! {
+        biased;
+        result = operation => result,
+        () = async { tokio::time::sleep(stall).await } => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// Each successful partial write renews the stall bound (ADR 0030).
+/// An error or cancellation invalidates the carrier, even mid-frame.
+pub(crate) async fn write_nxr_udp_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    mut frame: &[u8],
+    stall: Duration,
+) -> io::Result<()> {
+    while !frame.is_empty() {
+        let written = nxr_udp_write_step(stream.write(frame), stall).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        frame = &frame[written..];
+    }
+    Ok(())
+}
 
 impl NxrLandingHandler {
     /// Authenticated NXR UDP association: framed datagrams on `inbound`, UDP
@@ -40,15 +70,16 @@ impl NxrLandingHandler {
             .local_addr()
             .map(|addr| std::net::SocketAddr::new(addr.ip(), 0))
             .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-        let udp = UdpSocket::bind(bind)
-            .await
-            .map_err(NxrLandingError::UdpIo)?;
-        // Charge one outbound FD unit for the UDP socket for the association life.
+        // Reserve before bind and drop the socket before its permit, including
+        // when a stalled carrier write aborts the association.
         let _udp_permit = self
             .relay
             .fd_budget()
             .try_acquire(crate::transport::UNITS_OUTBOUND_SOCKET)
             .ok_or(NxrLandingError::DescriptorBudget)?;
+        let udp = UdpSocket::bind(bind)
+            .await
+            .map_err(NxrLandingError::UdpIo)?;
 
         let mut inbound_buf = Vec::new();
         let mut udp_buf = vec![0_u8; 64 * 1024];
@@ -95,7 +126,7 @@ impl NxrLandingHandler {
                             return Err(NxrLandingError::UdpProtocol(NxrUdpError::Payload));
                         }
                         if !frame.payload.is_empty() {
-                            udp.send_to(frame.payload, current)
+                            nxr_udp_write_step(udp.send_to(frame.payload, current), self.write_stall)
                                 .await
                                 .map_err(NxrLandingError::UdpIo)?;
                             uplink = uplink.saturating_add(frame.payload.len() as u64);
@@ -121,8 +152,7 @@ impl NxrLandingHandler {
                         &mut frame_out,
                     )
                     .map_err(NxrLandingError::UdpProtocol)?;
-                    inbound
-                        .write_all(&frame_out)
+                    write_nxr_udp_frame(&mut inbound, &frame_out, self.write_stall)
                         .await
                         .map_err(NxrLandingError::UdpIo)?;
                     downlink = downlink.saturating_add(payload.len() as u64);
@@ -144,5 +174,66 @@ fn socket_addr_for_udp(destination: &Destination) -> Result<std::net::SocketAddr
         Address::Ipv4(addr) => Ok(std::net::SocketAddr::from((*addr, destination.port()))),
         Address::Ipv6(addr) => Ok(std::net::SocketAddr::from((*addr, destination.port()))),
         Address::Domain(_) => Err(NxrLandingError::UdpProtocol(NxrUdpError::Address)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::duplex, time};
+
+    #[test]
+    fn nxr_udp_ready_write_requires_no_timer_or_allocation() {
+        use futures_util::FutureExt;
+
+        // No Tokio runtime is installed here. Constructing a timer would panic.
+        let mut sink = tokio::io::sink();
+        let measured = allocation_counter::measure(|| {
+            write_nxr_udp_frame(&mut sink, b"ready", Duration::from_secs(5))
+                .now_or_never()
+                .expect("ready write")
+                .unwrap();
+        });
+        assert_eq!(measured.count_total, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nxr_udp_partial_progress_renews_the_stall_deadline_without_replay() {
+        let stall = Duration::from_secs(5);
+        let (mut sender, mut receiver) = duplex(1);
+        let started = time::Instant::now();
+        tokio::try_join!(write_nxr_udp_frame(&mut sender, b"abcd", stall), async {
+            for &byte in b"abcd" {
+                time::sleep(Duration::from_secs(4)).await;
+                assert_eq!(receiver.read_u8().await?, byte);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(started.elapsed() > stall);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nxr_udp_stalled_partial_frame_and_atomic_send_are_bounded() {
+        let stall = Duration::from_secs(5);
+        let (mut sender, mut receiver) = duplex(1);
+        let started = time::Instant::now();
+        let error = time::timeout(stall * 2, write_nxr_udp_frame(&mut sender, b"ab", stall))
+            .await
+            .expect("stalled TCP write")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= stall);
+        drop(sender);
+        let mut received = Vec::new();
+        receiver.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"a");
+
+        let error = time::timeout(stall * 2, nxr_udp_write_step(std::future::pending(), stall))
+            .await
+            .expect("stalled UDP send")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= stall * 2);
     }
 }

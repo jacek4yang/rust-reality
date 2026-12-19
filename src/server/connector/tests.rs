@@ -24,6 +24,36 @@ use crate::{
     transport::FdBudget,
 };
 
+#[tokio::test(flavor = "current_thread")]
+async fn warm_checkout_sees_queued_fin_and_data_before_reactor_notification() {
+    use std::{io::Write, net::Shutdown};
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let budget = FdBudget::new(1);
+    for payload in [&b""[..], b"x"] {
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(payload).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        // Prove the kernel has the FIN or data before registering with Tokio.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(socket.peek(&mut [0]).unwrap(), payload.len());
+        socket.set_nonblocking(true).unwrap();
+        let stream = super::AccountedTcpStream::from_parts(
+            tokio::net::TcpStream::from_std(socket).unwrap(),
+            budget.try_acquire(1).unwrap(),
+        );
+        // No yield to the reactor between registration and checkout.
+        assert!(
+            !stream.idle_healthy(),
+            "queued payload length {}",
+            payload.len()
+        );
+    }
+}
+
 #[test]
 fn classifies_numeric_literals_without_resolver() {
     assert_eq!(

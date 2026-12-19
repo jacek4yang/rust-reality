@@ -207,6 +207,15 @@ struct HandoffStack {
 }
 
 fn start_handoff_line_landing(root: &Path, allow_udp_443: bool, fingerprint: &str) -> HandoffStack {
+    start_handoff_stack(root, allow_udp_443, fingerprint, None)
+}
+
+fn start_handoff_stack(
+    root: &Path,
+    allow_udp_443: bool,
+    fingerprint: &str,
+    second_landing: Option<serde_json::Value>,
+) -> HandoffStack {
     fs::create_dir_all(root).unwrap();
     let (cover_port, cover) = start_openssl_cover(root);
     let (reality_private, reality_public) = generate_x25519();
@@ -318,6 +327,20 @@ fn start_handoff_line_landing(root: &Path, allow_udp_443: bool, fingerprint: &st
     );
     wait_tcp(LANDING_IP, landing_port, Duration::from_secs(20));
     let landing_pid = landing.0.id();
+
+    if let Some(outbound) = second_landing {
+        let path = root.join("entry.json");
+        let mut entry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        entry["outbounds"]["landing-2"] = outbound;
+        entry["routing"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "other-handoff", "ip": ["127.0.0.5/32"], "outbound": "landing-2"
+            }));
+        write(&path, &entry.to_string());
+    }
 
     let entry = spawn_logged(
         "entry",
@@ -612,6 +635,61 @@ fn browser_udp_echo(fingerprint: &str) {
         *echo.peers.lock().unwrap(),
         echo.hits.load(Ordering::SeqCst)
     );
+}
+
+#[test]
+fn handoff_rewrite_cannot_switch_outbound_tags_on_one_association() {
+    let root = std::env::temp_dir().join(format!("rr-handoff-tags-{}", free_port()));
+    let _guard = DirGuard(root.clone());
+    fs::create_dir_all(&root).unwrap();
+    let peer = Ipv4Addr::new(127, 0, 0, 3);
+    let port = free_port();
+    let psk = generate("psk");
+    let (private, public) = generate_x25519();
+    let path = root.join("other.json");
+    write(
+        &path,
+        &serde_json::json!({
+            "role": "landing",
+            "listeners": [{"port": port, "ip": "ipv4Only", "ipv4": peer}],
+            "landing": {"protocol": "handoff", "psk": psk, "privateKey": private}
+        })
+        .to_string(),
+    );
+    let mut cmd = Command::new(bin());
+    cmd.args(["run", "--config"]).arg(path);
+    let _landing = spawn_logged("other", cmd, &root.join("other.log"));
+    wait_tcp(peer, port, Duration::from_secs(20));
+    let outbound = serde_json::json!({
+        "type": "handoff", "address": peer, "port": port, "psk": psk,
+        "landingPublicKey": public, "warmTcp": false
+    });
+    let stack = start_handoff_stack(&root, false, "chrome", Some(outbound));
+    let other = Ipv4Addr::new(127, 0, 0, 5);
+    let a = spawn_udp_echo_on(SocketAddr::from((LINE_IP, 0)));
+    let b = spawn_udp_echo_on(SocketAddr::from((other, 0)));
+    let first = Target::Ip(SocketAddr::from((LINE_IP, a.port)));
+    let second = Target::Ip(SocketAddr::from((other, b.port)));
+    let assoc = SocksUdp::associate(stack.socks_port);
+    let wait = Duration::from_secs(3);
+    assert_eq!(
+        assoc.exchange(&first, b"first", wait).as_deref(),
+        Some(&b"first"[..])
+    );
+    assert_eq!(a.peers.lock().unwrap()[0].ip(), LANDING_IP);
+    assert!(
+        assoc
+            .exchange(&second, b"wrong-route", Duration::from_secs(1))
+            .is_none()
+    );
+    assert_eq!(b.hits.load(Ordering::SeqCst), 0);
+    let fresh = SocksUdp::associate(stack.socks_port);
+    assert_eq!(
+        fresh.exchange(&second, b"second", wait).as_deref(),
+        Some(&b"second"[..])
+    );
+    assert_eq!(b.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(b.peers.lock().unwrap()[0].ip(), peer);
 }
 
 #[test]

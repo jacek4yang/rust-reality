@@ -7,6 +7,7 @@
 //! is sent; nothing ever falls back to Direct.
 
 use std::{
+    io,
     net::SocketAddr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,8 +16,9 @@ use tokio::{net::UdpSocket, time};
 
 use super::endpoint::{
     ChannelEndpoint, MAX_TIMER_SLEEP, Received, Target, bind_dont_fragment, prober_for,
-    production_timers,
+    production_timers, transient,
 };
+use crate::protocol::handoff::HandoffPsk;
 use crate::protocol::handoff::udp::{PacketType, UdpPacketError, seal_open};
 use crate::protocol::vless::{
     Destination, XudpGlobalId, XudpPacket, XudpSessionStatus, encode_xudp_packet,
@@ -25,21 +27,110 @@ use crate::server::handoff::HandoffLine;
 use crate::server::xudp::{
     XudpGlobalLease, XudpGlobalMap, XudpSessionError, destination_to_socket_addr,
 };
+use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
 
 /// First OPEN retransmission delay; doubles up to [`MAX_OPEN_BACKOFF`].
 const OPEN_RETRANSMIT: Duration = Duration::from_millis(250);
 const MAX_OPEN_BACKOFF: Duration = Duration::from_secs(2);
 
-/// One XUDP association whose UDP egress lives on a Handoff LANDING and is
-/// carried over the native UDP channel.
+// Only unanswered uplink traffic arms a check. A quiet destination is
+// legitimate, so require several missed authenticated channel probes.
+const CHECK_AFTER: Duration = Duration::from_secs(1);
+const CHECK_RETRIES: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+enum State {
+    Opening {
+        open: Vec<u8>,
+        first: Vec<Vec<u8>>,
+        deadline: Instant,
+        retry: Instant,
+        backoff: Duration,
+    },
+    Active {
+        check: Option<Instant>,
+        probes: usize,
+    },
+}
+
+impl State {
+    fn authenticated(&mut self) {
+        if !matches!(self, Self::Active { check: None, .. }) {
+            *self = Self::Active {
+                check: None,
+                probes: 0,
+            };
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Opening {
+                deadline, retry, ..
+            } => Some((*deadline).min(*retry)),
+            Self::Active { check, .. } => *check,
+        }
+    }
+}
+
+// Keep the original credentials and authorized endpoint across a reopen.
+// No new descriptor, DNS lookup, route choice or GlobalID lease.
+struct ChannelConfig {
+    psk: HandoffPsk,
+    public: [u8; 32],
+    user: [u8; 16],
+    mtu: Option<u16>,
+    ipv6: bool,
+    timeout: Duration,
+}
+
+impl ChannelConfig {
+    fn start(
+        &self,
+        socket: &UdpSocket,
+        now: Instant,
+    ) -> Result<(ChannelEndpoint, State), XudpSessionError> {
+        let mut open = Vec::new();
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| XudpSessionError::HandoffUdp(UdpPacketError::TimeWindow))?
+            .as_secs();
+        let channel = seal_open(&self.psk, &self.public, self.user, unix, &mut open)
+            .map_err(XudpSessionError::HandoffUdp)?;
+        let kernel_mtu = rr_linux::socket::udp_path_mtu(socket, self.ipv6).ok();
+        let prober = prober_for(self.mtu, kernel_mtu, self.ipv6, production_timers(), now);
+        Ok((
+            ChannelEndpoint::new(channel, prober, self.ipv6),
+            State::Opening {
+                open,
+                first: Vec::new(),
+                deadline: now + self.timeout,
+                retry: now,
+                backoff: OPEN_RETRANSMIT,
+            },
+        ))
+    }
+}
+
+fn sent<T>(result: io::Result<T>) -> Result<(), XudpSessionError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if transient(&error) => Ok(()),
+        Err(error) => Err(XudpSessionError::Io(error)),
+    }
+}
+
+/// One XUDP association whose UDP egress lives on a Handoff LANDING.
 pub struct XudpHandoffUdpAssociation<'a> {
     socket: UdpSocket,
+    // Field drop order closes the channel before returning its descriptor unit.
+    _socket_permit: FdPermit,
     endpoint: ChannelEndpoint,
-    open_packet: Vec<u8>,
-    confirmed: bool,
-    open_deadline: Instant,
-    next_open: Instant,
-    open_backoff: Duration,
+    config: ChannelConfig,
+    state: State,
     destination: SocketAddr,
     global_lease: Option<XudpGlobalLease<'a>>,
     last_activity: Instant,
@@ -48,14 +139,27 @@ pub struct XudpHandoffUdpAssociation<'a> {
     recv_buf: Vec<u8>,
 }
 
-async fn resolve_landing(host: &str, port: u16) -> Result<SocketAddr, XudpSessionError> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+/// Try only local bind/connect failures. Once any packet could have reached
+/// a peer, an association stays on that same address for its entire lifetime.
+async fn connect_landing(
+    candidates: impl Iterator<Item = SocketAddr>,
+) -> Result<(UdpSocket, SocketAddr), XudpSessionError> {
+    let mut failure = XudpSessionError::ResolveFailed;
+    for landing in candidates {
+        let bind = if landing.is_ipv6() {
+            SocketAddr::from(([0_u16; 8], 0))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        };
+        match bind_dont_fragment(bind) {
+            Ok(socket) => match socket.connect(landing).await {
+                Ok(()) => return Ok((socket, landing)),
+                Err(error) => failure = XudpSessionError::Io(error),
+            },
+            Err(error) => failure = XudpSessionError::Io(error),
+        }
     }
-    let mut addresses = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(XudpSessionError::Io)?;
-    addresses.next().ok_or(XudpSessionError::ResolveFailed)
+    Err(failure)
 }
 
 impl<'a> XudpHandoffUdpAssociation<'a> {
@@ -63,6 +167,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     /// destination and registers GlobalID affinity.
     pub async fn open(
         line: &HandoffLine,
+        fd_budget: &FdBudget,
         destination: &Destination,
         user_id: [u8; 16],
         global_id: Option<XudpGlobalId>,
@@ -73,53 +178,47 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         let global_lease = global_id
             .map(|id| globals.acquire(id, user_id, now))
             .transpose()?;
-        let (host, port) = line.udp_endpoint();
-        let landing = resolve_landing(host, port).await?;
-        let bind = if landing.is_ipv6() {
-            SocketAddr::from(([0_u16; 8], 0))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 0))
+        let deadline = (now + line.connect_timeout()).into();
+        let candidates = line
+            .udp_candidates(deadline)
+            .await
+            .map_err(|error| match error {
+                crate::server::connector::DestinationConnectError::TimedOut { .. } => {
+                    XudpSessionError::HandoffUdpOpenTimeout
+                }
+                other => XudpSessionError::Io(other.into_io()),
+            })?;
+        let socket_permit = fd_budget
+            .try_acquire(UNITS_OUTBOUND_SOCKET)
+            .ok_or(XudpSessionError::FdBudgetExhausted)?;
+        let (socket, landing) = time::timeout_at(deadline, connect_landing(candidates))
+            .await
+            .map_err(|_| XudpSessionError::HandoffUdpOpenTimeout)??;
+        let (psk, public) = line.udp_keys();
+        let config = ChannelConfig {
+            psk: psk.clone(),
+            public: *public,
+            user: user_id,
+            mtu: line.udp_mtu(),
+            ipv6: landing.is_ipv6(),
+            timeout: line.connect_timeout(),
         };
-        let socket = bind_dont_fragment(bind).map_err(XudpSessionError::Io)?;
-        socket
-            .connect(landing)
-            .await
-            .map_err(XudpSessionError::Io)?;
-        let kernel_mtu = rr_linux::socket::udp_path_mtu(&socket, landing.is_ipv6()).ok();
-        let (psk, landing_public) = line.udp_keys();
-        let mut open_packet = Vec::new();
-        let unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| XudpSessionError::HandoffUdp(UdpPacketError::TimeWindow))?
-            .as_secs();
-        let channel = seal_open(psk, landing_public, user_id, unix, &mut open_packet)
-            .map_err(XudpSessionError::HandoffUdp)?;
-        let prober = prober_for(
-            line.udp_mtu(),
-            kernel_mtu,
-            landing.is_ipv6(),
-            production_timers(),
-            now,
-        );
-        socket
-            .send(&open_packet)
-            .await
-            .map_err(XudpSessionError::Io)?;
-        Ok(Self {
+        let (endpoint, state) = config.start(&socket, now)?;
+        let mut association = Self {
             socket,
-            endpoint: ChannelEndpoint::new(channel, prober, landing.is_ipv6()),
-            open_packet,
-            confirmed: false,
-            open_deadline: now + line.connect_timeout(),
-            next_open: now + OPEN_RETRANSMIT,
-            open_backoff: OPEN_RETRANSMIT,
+            _socket_permit: socket_permit,
+            endpoint,
+            config,
+            state,
             destination,
             global_lease,
             last_activity: now,
             uplink_datagrams: 0,
             downlink_datagrams: 0,
             recv_buf: vec![0_u8; 65_536],
-        })
+        };
+        association.drive_channel(Instant::now()).await?;
+        Ok(association)
     }
 
     pub fn last_activity(&self) -> Instant {
@@ -147,23 +246,47 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
 
     /// Whether LANDING acknowledged the open.
     pub fn confirmed(&self) -> bool {
-        self.confirmed
+        matches!(self.state, State::Active { .. })
     }
 
-    async fn retransmit_open(&mut self, now: Instant) -> Result<(), XudpSessionError> {
-        if self.confirmed {
-            return Ok(());
+    async fn drive_channel(&mut self, now: Instant) -> Result<(), XudpSessionError> {
+        if let State::Active { check, probes } = &mut self.state {
+            if check.is_none_or(|due| now < due) {
+                return Ok(());
+            }
+            if let Some(wait) = CHECK_RETRIES.get(*probes) {
+                *check = Some(now + *wait);
+                *probes += 1;
+                return sent(self.endpoint.check_peer(&self.socket).await);
+            }
+            // Retire this channel before opening a fresh one. Never transfer
+            // its datagrams, keys, counters or fragments to the replacement.
+            let _ = self
+                .endpoint
+                .send_control(&self.socket, Target::Connected, PacketType::Close)
+                .await;
+            (self.endpoint, self.state) = self.config.start(&self.socket, now)?;
         }
-        if now >= self.open_deadline {
-            return Err(XudpSessionError::HandoffUdpOpenTimeout);
-        }
-        if now >= self.next_open {
-            self.socket
-                .send(&self.open_packet)
-                .await
-                .map_err(XudpSessionError::Io)?;
-            self.open_backoff = (self.open_backoff * 2).min(MAX_OPEN_BACKOFF);
-            self.next_open = now + self.open_backoff;
+        if let State::Opening {
+            open,
+            first,
+            deadline,
+            retry,
+            backoff,
+        } = &mut self.state
+        {
+            if now >= *deadline {
+                return Err(XudpSessionError::HandoffUdpOpenTimeout);
+            }
+            if now >= *retry {
+                *retry = now + *backoff;
+                *backoff = (*backoff * 2).min(MAX_OPEN_BACKOFF);
+                sent(self.socket.send(open).await)?;
+                self.endpoint
+                    .retry_first(&self.socket, first)
+                    .await
+                    .map_err(XudpSessionError::Io)?;
+            }
         }
         Ok(())
     }
@@ -176,6 +299,13 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         authorized_destination: Option<&Destination>,
         now: Instant,
     ) -> Result<(), XudpSessionError> {
+        // The batch timestamp can precede asynchronous route authorization.
+        // A busy uplink must respect the same bound as the receive timer.
+        if let State::Opening { deadline, .. } = self.state
+            && now.max(Instant::now()) >= deadline
+        {
+            return Err(XudpSessionError::HandoffUdpOpenTimeout);
+        }
         match packet.status {
             XudpSessionStatus::End | XudpSessionStatus::KeepAlive => {
                 self.last_activity = now;
@@ -190,17 +320,26 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         } else if packet.status == XudpSessionStatus::New {
             return Err(XudpSessionError::MissingNewDestination);
         }
-        self.retransmit_open(now).await?;
         if !packet.payload.is_empty() {
-            self.endpoint
-                .send_datagram(
-                    &self.socket,
-                    Target::Connected,
-                    self.destination,
-                    &packet.payload,
-                )
-                .await
-                .map_err(XudpSessionError::Io)?;
+            let capture = match &mut self.state {
+                State::Opening { first, .. } if first.is_empty() => Some(first),
+                State::Opening { .. } => None,
+                State::Active { check, .. } => {
+                    check.get_or_insert_with(|| now + CHECK_AFTER);
+                    None
+                }
+            };
+            sent(
+                self.endpoint
+                    .send_recording(
+                        &self.socket,
+                        Target::Connected,
+                        self.destination,
+                        &packet.payload,
+                        capture,
+                    )
+                    .await,
+            )?;
             self.uplink_datagrams = self.uplink_datagrams.saturating_add(1);
         }
         self.last_activity = now;
@@ -208,10 +347,10 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     }
 
     fn next_timer(&self, now: Instant) -> Instant {
-        let mut deadline = now + MAX_TIMER_SLEEP;
-        if !self.confirmed {
-            deadline = deadline.min(self.next_open).min(self.open_deadline);
-        } else if let Some(probe) = self.endpoint.next_deadline(now) {
+        let mut deadline = self.state.deadline().unwrap_or(now + MAX_TIMER_SLEEP);
+        if self.confirmed()
+            && let Some(probe) = self.endpoint.next_deadline(now)
+        {
             deadline = deadline.min(probe);
         }
         deadline
@@ -222,9 +361,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     /// OPEN retransmission and PMTU probing while waiting.
     pub async fn recv_downlink_frame(
         &mut self,
-        _buf: &mut [u8],
         output: &mut Vec<u8>,
-        _now: Instant,
     ) -> Result<usize, XudpSessionError> {
         loop {
             let deadline = self.next_timer(Instant::now());
@@ -234,21 +371,20 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             };
             let now = Instant::now();
             let Some(received) = received else {
-                self.retransmit_open(now).await?;
-                if self.confirmed {
-                    self.endpoint
-                        .poll_probe(&self.socket, Target::Connected, now)
-                        .await
-                        .map_err(XudpSessionError::Io)?;
+                self.drive_channel(now).await?;
+                if self.confirmed() {
+                    sent(
+                        self.endpoint
+                            .poll_probe(&self.socket, Target::Connected, now)
+                            .await,
+                    )?;
                 }
                 self.endpoint.expire(now);
                 continue;
             };
             let length = match received {
                 Ok(length) => length,
-                // ICMP port unreachable surfaces as ECONNREFUSED on a
-                // connected socket; keep waiting until the open deadline.
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+                Err(error) if transient(&error) => continue,
                 Err(error) => return Err(XudpSessionError::Io(error)),
             };
             match self
@@ -263,7 +399,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             {
                 Ok(Received::Data(source, payload)) => {
                     // Any authenticated packet proves the open landed.
-                    self.confirmed = true;
+                    self.state.authenticated();
                     output.clear();
                     encode_xudp_packet(
                         &Destination::from(source),
@@ -278,7 +414,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                     return Ok(output.len());
                 }
                 Ok(Received::OpenAck | Received::Handled) => {
-                    self.confirmed = true;
+                    self.state.authenticated();
                 }
                 Ok(Received::Close) => return Err(XudpSessionError::HandoffUdpClosed),
                 Err(_) => self.endpoint.note_rejected(),
@@ -295,5 +431,22 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         if let Some(lease) = self.global_lease.take() {
             lease.release(now);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_connect_failure_can_try_the_next_resolved_peer_before_open() {
+        // An IPv6 link-local address cannot be connected without a zone.
+        let unusable = "[fe80::1]:12345".parse::<SocketAddr>().unwrap();
+        let usable = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let (socket, peer) = connect_landing([unusable, usable].into_iter())
+            .await
+            .unwrap();
+        assert_eq!(peer, usable);
+        assert_eq!(socket.peer_addr().unwrap(), usable);
     }
 }

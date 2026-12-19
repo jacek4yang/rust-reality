@@ -170,12 +170,23 @@ periodically). Datagrams larger than the path allows are fragmented and
 reassembled inside the channel, never IP-fragmented. Clients need no
 configuration.
 
-Optional fields, normally left unset:
+**Channel recovery.** LINE sends the first datagram immediately. Until
+LANDING confirms the channel, an OPEN retry includes the first datagram's
+original sealed packets. Once confirmed, unanswered uplink traffic triggers
+small authenticated checks. After three unanswered checks, LINE tries a
+fresh channel to the same address using the existing client connection.
+This normally starts about 4.5 seconds after the first unanswered uplink.
+The new OPEN must succeed within `connectTimeoutMs`. A peer CLOSE ends the
+association. The public UDP source port may change. Applications must
+tolerate loss, delay and duplication, especially across a process restart.
+See [ADR 0075](../../adr/0075-handoff-udp-channel-recovery.md).
+
+The following fields are optional.
 
 | where | field | default | meaning |
 | --- | --- | --- | --- |
 | line node, Handoff outbound | `udpPort` | `port` | landing UDP port of the channel |
-| line node, Handoff outbound | `udpMtu` | automatic | fix the IP MTU toward the landing (576–9000) and disable probing |
+| line node, Handoff outbound | `udpMtu` | automatic | fix the IP MTU toward the landing (576–9000) and disable MTU discovery |
 | landing, `landing` block | `udpPort` | each listener's port | UDP port the landing binds |
 | landing, `landing` block | `udpMtu` | automatic | fix the IP MTU toward the line node |
 
@@ -186,6 +197,18 @@ Allow the landing's outbound UDP to the Internet, and the line node's outbound
 UDP to the landing. Handoff XUDP needs direct egress on the landing. A landing
 whose egress is a SOCKS5 or NXR outbound refuses the channel, and UDP through it
 fails closed.
+
+**Multiple local addresses.** With a wildcard listener, LANDING replies to
+each LINE from the local IP that received its authenticated OPEN. This works
+when several LINE nodes reach different addresses on one VPS. The route to
+the UDP destination still selects the public egress address. An explicitly
+bound listener keeps its configured same-family egress address.
+
+**Multiple LANDINGs.** Each LINE can route independent XUDP associations to
+different LANDINGs. One association can reach multiple destinations through
+the same outbound tag. If a new destination selects a different tag, LINE
+closes the association before forwarding that datagram. Open a new association
+for the other route.
 
 **Upgrading.** A line node and landing must both run a build with the native
 channel. Against an older landing, Handoff UDP fails closed after

@@ -2,6 +2,24 @@
 
 All notable user-facing changes to this project are documented in this file.
 
+## [Unreleased]
+
+- Recover a Handoff UDP channel after silent LANDING state loss without
+  waiting for Xray to reconnect. Retry the first sealed datagram with an
+  unconfirmed OPEN. A replacement channel can change the UDP source port.
+- Keep failed TCP refills and outage misses out of warm pool demand estimates.
+- Reserve a descriptor for each Direct and NXR UDP egress socket before bind.
+  End stalled NXR UDP writes at the write-stall deadline.
+- Fix Handoff XUDP on multihomed LANDING nodes. Wildcard listeners reply
+  from the address LINE contacted and can bind IPv4 and IPv6 on the same
+  port with Linux's default dual-stack socket behavior.
+- Account for the LINE UDP channel in the descriptor budget. Close an XUDP
+  association when a destination selects a different outbound tag, including
+  another LANDING using the same protocol. Open a separate association for
+  that route.
+- Discard preconnected TCP sockets with a queued peer close or unsolicited
+  bytes even if the runtime has yet to deliver the readiness notification.
+
 ## [2.4.1] - 2026-11-04
 
 - Fix Direct XUDP (SOCKS5 UDP through a LINE `direct` route) losing every

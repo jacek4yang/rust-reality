@@ -4,7 +4,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,8 @@ const MAX_SEND_ATTEMPTS: usize = 4;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
     Connected,
-    To(SocketAddr),
+    /// For a wildcard listener, send from the OPEN's local address.
+    To(SocketAddr, Option<IpAddr>),
 }
 
 /// One received, authenticated packet's meaning for the owner.
@@ -91,8 +92,19 @@ fn kernel_limit(socket: &UdpSocket, target: Target, ipv6: bool) -> Option<usize>
         Target::Connected => rr_linux::socket::udp_path_mtu(socket, ipv6)
             .ok()
             .map(|mtu| plpmtu_from_ip_mtu(mtu as usize, ipv6)),
-        Target::To(_) => None,
+        Target::To(..) => None,
     }
+}
+
+// Asynchronous ICMP errors may refer to a previous datagram.
+pub(super) fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
 }
 
 fn is_too_big(error: &io::Error) -> bool {
@@ -102,7 +114,14 @@ fn is_too_big(error: &io::Error) -> bool {
 async fn send(socket: &UdpSocket, target: Target, bytes: &[u8]) -> io::Result<()> {
     let written = match target {
         Target::Connected => socket.send(bytes).await?,
-        Target::To(address) => socket.send_to(bytes, address).await?,
+        Target::To(address, None) => socket.send_to(bytes, address).await?,
+        Target::To(address, Some(local)) => {
+            socket
+                .async_io(tokio::io::Interest::WRITABLE, || {
+                    rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)
+                })
+                .await?
+        }
     };
     if written == bytes.len() {
         Ok(())
@@ -171,9 +190,23 @@ impl ChannelEndpoint {
         address: SocketAddr,
         payload: &[u8],
     ) -> io::Result<()> {
+        self.send_recording(socket, target, address, payload, None)
+            .await
+    }
+
+    /// Only the opening datagram can be retained. Its original ciphertext
+    /// and counters allow the live peer to reject a duplicate after ACK loss.
+    pub(crate) async fn send_recording(
+        &mut self,
+        socket: &UdpSocket,
+        target: Target,
+        address: SocketAddr,
+        payload: &[u8],
+        initial: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<()> {
         let mut plain = std::mem::take(&mut self.plain);
         let result = self
-            .send_datagram_inner(socket, target, address, payload, &mut plain)
+            .send_datagram_inner(socket, target, address, payload, &mut plain, initial)
             .await;
         self.plain = plain;
         result
@@ -186,6 +219,7 @@ impl ChannelEndpoint {
         address: SocketAddr,
         payload: &[u8],
         plain: &mut Vec<u8>,
+        mut initial: Option<&mut Vec<Vec<u8>>>,
     ) -> io::Result<()> {
         encode_data_plaintext(address, payload, plain).map_err(invalid)?;
         for _ in 0..MAX_SEND_ATTEMPTS {
@@ -194,18 +228,23 @@ impl ChannelEndpoint {
                 self.channel
                     .seal(PacketType::Data, plain, &mut self.wire)
                     .map_err(invalid)?;
+                if let Some(packets) = &mut initial {
+                    packets.push(self.wire.clone());
+                }
                 send(socket, target, &self.wire)
                     .await
                     .map_err(|error| (error, self.wire.len()))
             } else {
-                self.send_fragments(socket, target, plain, limit).await
+                self.send_fragments(socket, target, plain, limit, initial.as_deref_mut())
+                    .await
             };
             match outcome {
                 Ok(()) => return Ok(()),
                 Err((error, attempted)) if is_too_big(&error) => {
-                    self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
-                    let kernel = kernel_limit(socket, target, self.ipv6);
-                    self.pmtu.on_send_too_big(attempted, kernel);
+                    if let Some(packets) = &mut initial {
+                        packets.clear();
+                    }
+                    self.send_too_big(socket, target, attempted);
                 }
                 Err((error, _)) => return Err(error),
             }
@@ -216,12 +255,40 @@ impl ChannelEndpoint {
         ))
     }
 
+    fn send_too_big(&mut self, socket: &UdpSocket, target: Target, attempted: usize) {
+        self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
+        let kernel = kernel_limit(socket, target, self.ipv6);
+        self.pmtu.on_send_too_big(attempted, kernel);
+    }
+
+    /// An earlier copy may already have arrived. Never reseal a retry with
+    /// fresh counters, even if its original packetization no longer fits.
+    pub(super) async fn retry_first(
+        &mut self,
+        socket: &UdpSocket,
+        first: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        for packet in first.iter() {
+            match send(socket, Target::Connected, packet).await {
+                Err(error) if is_too_big(&error) => {
+                    self.send_too_big(socket, Target::Connected, packet.len());
+                    first.clear();
+                    break;
+                }
+                Err(error) if !transient(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn send_fragments(
         &mut self,
         socket: &UdpSocket,
         target: Target,
         plain: &[u8],
         limit: usize,
+        mut initial: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<(), (io::Error, usize)> {
         let chunk = limit.saturating_sub(HEADER_LEN + TAG_LEN + FRAG_HEADER_LEN);
         let id = self.next_fragment_id;
@@ -232,12 +299,29 @@ impl ChannelEndpoint {
             self.channel
                 .seal(PacketType::Frag, fragment, &mut self.wire)
                 .map_err(|error| (invalid(error), 0))?;
-            send(socket, target, &self.wire)
-                .await
-                .map_err(|error| (error, self.wire.len()))?;
+            if let Some(packets) = &mut initial {
+                packets.push(self.wire.clone());
+            }
+            if let Err(error) = send(socket, target, &self.wire).await {
+                // Keep sealing the entire opening datagram even when one
+                // send reports a previous ICMP error. A prefix cannot reassemble.
+                if initial.is_some() && transient(&error) {
+                    continue;
+                }
+                return Err((error, self.wire.len()));
+            }
             self.stats.fragments_sent = self.stats.fragments_sent.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// A minimal authenticated round trip independent of MTU discovery.
+    /// Probe id zero is outside PmtuProber's sequence, even after wrap.
+    pub(crate) async fn check_peer(&mut self, socket: &UdpSocket) -> io::Result<()> {
+        self.channel
+            .seal(PacketType::Probe, &0_u32.to_be_bytes(), &mut self.wire)
+            .map_err(invalid)?;
+        send(socket, Target::Connected, &self.wire).await
     }
 
     /// Seals and sends one small control packet (OPEN_ACK, CLOSE).

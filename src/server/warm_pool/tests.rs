@@ -236,6 +236,94 @@ async fn burst_growth_and_idle_shrink_are_bounded() {
     pool.deactivate();
 }
 
+fn timeout_refill(pool: &AdaptiveTcpPool) {
+    let timeout = Duration::from_secs(5);
+    super::lock(&pool.inner.state).connecting = 1;
+    super::handle_dial_completion(
+        &pool.inner,
+        super::DialOutcome {
+            result: Err(super::DestinationConnectError::TimedOut { timeout }),
+            elapsed: timeout,
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_refill_preserves_successful_connect_latency() {
+    let fixture = CoverFixture::start().await;
+    let policy = policy();
+    let authority = WarmPoolAuthority::new(&policy, 1, PressureGauge::new());
+    let pool = pool(&fixture, 11, &policy, authority, FdBudget::new(64));
+    super::lock(&pool.inner.state).connect_latency_ewma_ms = 40.0;
+    timeout_refill(&pool);
+    let failed = pool.snapshot();
+    assert_eq!(failed.connect_timeout, 1);
+    assert!(failed.backoff_remaining_ms > 0);
+    assert!(
+        (failed.connect_latency_ms - 40.0).abs() < f64::EPSILON,
+        "timeout changed latency to {} ms",
+        failed.connect_latency_ms
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_refill_misses_do_not_inflate_the_recovery_target() {
+    use std::sync::atomic::Ordering;
+
+    use futures_util::StreamExt;
+
+    let fixture = CoverFixture::start().await;
+    let policy = policy();
+    let authority = WarmPoolAuthority::new(&policy, 1, PressureGauge::new());
+    let pool = pool(&fixture, 12, &policy, authority, FdBudget::new(64));
+    // Drive completions and adaptation ticks directly, with no background
+    // controller racing the outage, recovery or first healthy burst.
+    pool.inner
+        .lifecycle
+        .store(super::LIFECYCLE_ACTIVE, Ordering::Release);
+    timeout_refill(&pool);
+    for _ in 0..32 {
+        assert!(pool.checkout().is_none());
+    }
+    time::advance(super::ADAPT_INTERVAL).await;
+    super::adjust_if_due(&pool.inner, time::Instant::now());
+    let failed = pool.snapshot();
+    assert_eq!(failed.checkout_miss, 32);
+    assert_eq!(failed.target_ready, policy.min_ready);
+    assert_eq!(failed.growth, 0);
+
+    // Misses in the partial window before a retry succeeds must not be
+    // charged to the healthy interval that follows.
+    time::advance(super::BASE_BACKOFF).await;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(&pool.inner, &mut dials);
+    assert_eq!(dials.len(), policy.min_ready as usize);
+    for _ in 0..32 {
+        assert!(pool.checkout().is_none());
+    }
+    // Poll real loopback I/O without automatically advancing its timeout.
+    time::resume();
+    let recovered = dials.next().await.expect("recovery dial");
+    time::pause();
+    assert!(recovered.result.is_ok());
+    super::handle_dial_completion(&pool.inner, recovered);
+    super::adjust_if_due(&pool.inner, time::Instant::now());
+    let recovered = pool.snapshot();
+    assert_eq!(recovered.failure_streak, 0);
+    assert_eq!(recovered.checkout_miss, 64);
+    assert_eq!(recovered.target_ready, policy.min_ready);
+    assert_eq!(recovered.growth, 0);
+
+    for _ in 0..8 {
+        drop(pool.checkout());
+    }
+    time::advance(super::ADAPT_INTERVAL).await;
+    super::adjust_if_due(&pool.inner, time::Instant::now());
+    assert!(pool.snapshot().target_ready > policy.min_ready);
+    super::cancel_speculative_dials(&pool.inner, &mut dials);
+    pool.deactivate();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn low_watermark_coalesces_refill_without_waiting_for_exhaustion() {
     let fixture = CoverFixture::start().await;

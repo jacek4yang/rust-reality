@@ -32,6 +32,9 @@ and capability-aware egress authorization (`authorize_xudp_egress`) as the
 opening New frame. A destination that previously routed to Direct does **not**
 authorize a later Block or unknown outbound — the session fails closed. NXR and
 Handoff authorize as themselves and must never be silently remapped to Direct.
+The opening frame binds the association to its outbound tag. Both the opening
+batch and subsequent frames must match that tag even when two routes use the
+same protocol. A mismatch closes the association before forwarding.
 
 ## Carrier
 
