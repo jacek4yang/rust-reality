@@ -708,5 +708,144 @@
       "munmap": 34
     }
   },
-  "codegen": "Release x86_64 disassembly places SHA-256 work in parse_geosite_list and parse_geoip_list. Neither matches_domain nor matches_ip computes a digest."
+  "codegen": "Release x86_64 disassembly places SHA-256 work in parse_geosite_list and parse_geoip_list. Neither matches_domain nor matches_ip computes a digest.",
+  "one_shot_and_default_refresh": {
+    "method": [
+      "unified uses the same SHA-256 implementation via a shared one-shot function, with production file changes relative to share identified below.",
+      "Confirm both 24-round holds against the new binary. Recheck that digest code is present in both loader functions and absent from both match functions.",
+      "Measure slow downloads separately with the default one-day refresh, instead of three seconds. No refresh during these runs. Verify every byte and a marker before closing, as in the resume series.",
+      "Sum ss -nHtOm socket memory on LINE. The public listener side reports skmem w (queued writes) and the LANDING side skmem r (received). The latter includes warm connections. Snapshots of cgroup and socket counters are not atomic. All values in bytes."
+    ],
+    "binary_sha256": "f4a61b77b76095a8e5d7acfde8bb2bf179c8aabbe92506ba07993a22fc568fe8",
+    "files_sha256": {
+      "src/assets/dat.rs": "f1e34f432e9dabd74220ed2868af9e24e71795290e6622afe82a0354c9e93cc9",
+      "src/crypto/mod.rs": "b423331034f9eec64a2f4e6881d2277d4b00cf76cf040c5c72151c91e6ca8e49",
+      "src/protocol/reality/replay.rs": "c312423fe5486779429adb69c8cfebb6fdcbf9a6b441fa489c28fa731efa674a",
+      "src/server/production/connection.rs": "416467ccfe83be590c0b3198789998c97c6642af2e747313cbcf3afd31fec00b"
+    },
+    "queue_driver_sha256": "626ee68cfa52f115de066d9d80e2b73347a6d4facd707634f6dfd780c8803c10",
+    "hold_fields": [
+      "round24_current",
+      "round24_anon",
+      "peak_through_later"
+    ],
+    "holds": {
+      "tcp": [
+        53993472,
+        52174848,
+        54075392
+      ],
+      "udp": [
+        54616064,
+        53493760,
+        54886400
+      ]
+    },
+    "queue_fields": [
+      "variant",
+      "download_count",
+      "verified_payload",
+      "stalled_line_current",
+      "stalled_sock",
+      "client_side_w",
+      "landing_side_r",
+      "drained_line_current",
+      "drained_sock",
+      "line_peak_at_drain",
+      "landing_peak_at_drain"
+    ],
+    "queues": [
+      [
+        "v241",
+        16,
+        208597264,
+        135917568,
+        103862272,
+        55708360,
+        47268964,
+        32550912,
+        0,
+        136478720,
+        18849792
+      ],
+      [
+        "share",
+        16,
+        208628200,
+        138141696,
+        104873984,
+        56910138,
+        47869964,
+        33017856,
+        0,
+        138141696,
+        17686528
+      ],
+      [
+        "v241",
+        32,
+        417296808,
+        247758848,
+        213811200,
+        119250485,
+        94425460,
+        33832960,
+        0,
+        247955456,
+        45019136
+      ],
+      [
+        "share",
+        32,
+        417275352,
+        276746240,
+        242884608,
+        127277503,
+        115440622,
+        33968128,
+        0,
+        276746240,
+        35979264
+      ],
+      [
+        "v241",
+        64,
+        834632712,
+        507682816,
+        471375872,
+        242178206,
+        228887226,
+        36139008,
+        0,
+        507682816,
+        69857280
+      ],
+      [
+        "share",
+        64,
+        834637056,
+        494624768,
+        457355264,
+        233527568,
+        224021866,
+        35409920,
+        0,
+        494624768,
+        63533056
+      ],
+      [
+        "unified",
+        64,
+        834558608,
+        518332416,
+        482369536,
+        236981791,
+        245083648,
+        36118528,
+        0,
+        518582272,
+        64552960
+      ]
+    ]
+  }
 }

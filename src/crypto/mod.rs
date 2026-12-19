@@ -1,18 +1,17 @@
-//! The cryptographic boundary: entropy, key agreement, and key generation.
+//! Entropy, key agreement, key generation and one-shot SHA-256.
 //!
 //! # What lives here, and what does not
 //!
-//! This module owns the operations whose *provider* is a decision rather than
-//! a detail — today entropy, X25519 and P-256. Hashing, HMAC, HKDF, the record AEAD,
+//! This module owns entropy, X25519, P-256 and the one-shot SHA-256 digest
+//! shared by routing, replay keys and diagnostics. Transcript hashing, HMAC, HKDF, the record AEAD,
 //! Ed25519 and ML-KEM are still called directly from the protocol modules that
 //! need them, against RustCrypto, `ring`, `ed25519-dalek` and `ml-kem`. That is
 //! recorded rather than hidden: `tests/crypto_boundary.rs` lists exactly which
 //! module may name which provider crate, so the set can only shrink, and every
 //! migration step is visible as a line removed from that list.
 //!
-//! Growing this module before there is a second implementation to choose
-//! between would be a provider framework with one provider. The boundary
-//! arrives where a decision arrives.
+//! Call the selected provider directly. The shared digest takes a complete
+//! byte slice and exposes no provider state to its callers.
 //!
 //! # Layering
 //!
@@ -64,6 +63,14 @@ pub mod entropy;
 mod keygen;
 mod p256_ecdh;
 mod x25519;
+
+/// SHA-256 of the exact input bytes.
+#[inline]
+pub(crate) fn sha256(input: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(input).into()
+}
 
 pub use entropy::EntropyError;
 pub use keygen::{

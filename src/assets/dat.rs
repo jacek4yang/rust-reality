@@ -12,7 +12,6 @@ use std::{
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::{Regex, RegexBuilder};
-use sha2::{Digest, Sha256};
 
 use super::AssetLoadError;
 
@@ -33,7 +32,7 @@ fn compile_label<T>(
 ) -> Result<Arc<Label<T>>, AssetLoadError> {
     // Hash the entire label, including GeoIP's reverse flag. Unrelated
     // changes elsewhere in the file do not invalidate this index.
-    let digest = Sha256::digest(message).into();
+    let digest = crate::crypto::sha256(message);
     if let Some(label) = previous.and_then(|labels| labels.get(code))
         && label.digest == digest
     {
