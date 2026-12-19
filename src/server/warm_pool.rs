@@ -741,8 +741,15 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
     }
 
     let elapsed = now.duration_since(state.last_tick).as_secs_f64().max(0.001);
-    let arrivals = state.arrivals_window;
-    let misses = state.misses_window;
+    // A failed refill can empty the pool regardless of demand. Keep aging
+    // earlier estimates, but do not grow on misses during backoff or while
+    // the recovery dial is still in flight.
+    let refill_healthy = state.failure_streak == 0;
+    let (arrivals, misses) = if refill_healthy {
+        (state.arrivals_window, state.misses_window)
+    } else {
+        (0, 0)
+    };
     state.arrivals_window = 0;
     state.misses_window = 0;
     state.last_tick = now;
@@ -774,7 +781,7 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
         desired = desired.max(accelerated);
     }
     desired = desired.min(inner.policy.max_ready);
-    if desired > state.target_ready {
+    if refill_healthy && desired > state.target_ready {
         state.target_ready = desired;
         inner.metrics.growth.fetch_add(1, Ordering::Relaxed);
     } else if desired < state.target_ready
@@ -861,12 +868,16 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
         .metrics
         .connecting
         .store(state.connecting, Ordering::Release);
-    let elapsed_ms = outcome.elapsed.as_secs_f64() * 1_000.0;
-    state.connect_latency_ewma_ms = ewma(
-        state.connect_latency_ewma_ms,
-        elapsed_ms,
-        CONNECT_EWMA_WEIGHT,
-    );
+    // The estimator needs time to establish a socket. A timeout measures
+    // the dial deadline and would inflate the first refill after recovery.
+    if outcome.result.is_ok() {
+        let elapsed_ms = outcome.elapsed.as_secs_f64() * 1_000.0;
+        state.connect_latency_ewma_ms = ewma(
+            state.connect_latency_ewma_ms,
+            elapsed_ms,
+            CONNECT_EWMA_WEIGHT,
+        );
+    }
     match outcome.result {
         Ok(connection)
             if inner.lifecycle.load(Ordering::Acquire) == LIFECYCLE_ACTIVE
@@ -877,7 +888,13 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
             let Some(ready_permit) = inner.authority.try_ready() else {
                 return;
             };
-            state.failure_streak = 0;
+            if state.failure_streak != 0 {
+                // Recovery may precede the next adaptation tick. Discard
+                // the partial outage window before counting healthy demand.
+                state.arrivals_window = 0;
+                state.misses_window = 0;
+                state.failure_streak = 0;
+            }
             state.backoff_until = None;
             state.ready.push(ReadySocket {
                 connection,
