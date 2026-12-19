@@ -193,6 +193,12 @@ when several LINE nodes reach different addresses on one VPS. The route to
 the UDP destination still selects the public egress address. An explicitly
 bound listener keeps its configured same-family egress address.
 
+**Multiple LANDINGs.** Each LINE can route independent XUDP associations to
+different LANDINGs. One association can reach multiple destinations through
+the same outbound tag. If a new destination selects a different tag, LINE
+closes the association before forwarding that datagram. Open a new association
+for the other route.
+
 **Upgrading.** A line node and landing must both run a build with the native
 channel. Against an older landing, Handoff UDP fails closed after
 `connectTimeoutMs`. An older line node's XUDP transfer is rejected by a newer

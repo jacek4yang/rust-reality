@@ -178,21 +178,24 @@ pub fn require_handoff_xudp_landward(
 
 /// Admits one destination-bearing packet on an open association (ADR 0060).
 ///
-/// Every New/Keep destination is re-authorized before this call; the packet's
-/// capability must equal the association's, so a rewrite can never move an
-/// association to another egress class (no silent remapping, no Direct
-/// fallback). The landward gate for that capability is then re-checked.
+/// Each New/Keep destination is re-authorized before this call. Two outbounds
+/// of the same class can name different LANDINGs. The selected tag must still
+/// match the open association before any datagram reaches that carrier.
 ///
 /// # Errors
 ///
-/// [`XudpSessionError::EgressCapabilityChanged`] when the capabilities differ;
+/// Returns [`XudpSessionError::EgressCapabilityChanged`] for a class change,
+/// [`XudpSessionError::UnauthorizedRewrite`] for a different outbound tag, or
 /// [`XudpSessionError::Outbound`] if the landward gate refuses.
 pub fn require_xudp_packet_capability(
-    packet: XudpEgressCapability,
-    association: XudpEgressCapability,
+    (packet, packet_tag): (XudpEgressCapability, &str),
+    (association, bound_tag): (XudpEgressCapability, &str),
 ) -> Result<(), XudpSessionError> {
     if packet != association {
         return Err(XudpSessionError::EgressCapabilityChanged);
+    }
+    if packet_tag != bound_tag {
+        return Err(XudpSessionError::UnauthorizedRewrite);
     }
     match packet {
         XudpEgressCapability::Direct => require_direct_xudp_landward(packet),
@@ -217,8 +220,7 @@ pub enum XudpSessionError {
     AssociationLimit,
     FdBudgetExhausted,
     MissingNewDestination,
-    /// Keep/New carried a destination but the caller did not supply an
-    /// authorized rewrite (routing/DNS/outbound must run first).
+    /// Keep/New lacks an authorized destination for this association's outbound.
     UnauthorizedRewrite,
     ResolveFailed,
     IdleTimeout,
@@ -936,9 +938,13 @@ mod tests {
         ];
         for association in all {
             for packet in all {
-                let result = require_xudp_packet_capability(packet, association);
+                let result = require_xudp_packet_capability((packet, "a"), (association, "a"));
                 if packet == association {
                     assert!(result.is_ok(), "{packet:?} on {association:?} must pass");
+                    assert!(matches!(
+                        require_xudp_packet_capability((packet, "b"), (association, "a")),
+                        Err(XudpSessionError::UnauthorizedRewrite)
+                    ));
                 } else {
                     assert!(
                         matches!(result, Err(XudpSessionError::EgressCapabilityChanged)),

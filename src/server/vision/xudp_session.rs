@@ -183,7 +183,7 @@ impl VisionHandler {
         let mut packets =
             drain_xudp_frames(&mut vision_plaintext).map_err(VisionSessionError::Xudp)?;
 
-        let mut association = None::<XudpLandwardAssociation<'_>>;
+        let mut association = None::<(String, XudpLandwardAssociation<'_>)>;
         let globals = process_xudp_global_map();
         let mut uplink_bytes = 0_u64;
         let mut downlink_bytes = 0_u64;
@@ -300,18 +300,21 @@ impl VisionHandler {
                                 ))
                             }
                         };
-                        association = Some(assoc);
+                        association = Some((outbound_tag, assoc));
                     }
-                    if let Some(assoc) = association.as_mut() {
+                    if let Some((bound_tag, assoc)) = association.as_mut() {
                         let now = std::time::Instant::now();
-                        let resolved = if let Some((capability, resolved, _)) = authorized.as_ref()
-                        {
-                            require_xudp_packet_capability(*capability, assoc.capability())
+                        let resolved =
+                            if let Some((capability, resolved, tag)) = authorized.as_ref() {
+                                require_xudp_packet_capability(
+                                    (*capability, tag),
+                                    (assoc.capability(), bound_tag),
+                                )
                                 .map_err(VisionSessionError::Xudp)?;
-                            Some(resolved.clone())
-                        } else {
-                            None
-                        };
+                                Some(resolved.clone())
+                            } else {
+                                None
+                            };
                         assoc
                             .handle_uplink_packet(&packet, resolved.as_ref(), now)
                             .await
@@ -349,13 +352,13 @@ impl VisionHandler {
         }
         .await;
         if let Err(error) = opening {
-            if let Some(assoc) = association.take() {
+            if let Some((_, assoc)) = association.take() {
                 assoc.close(std::time::Instant::now()).await;
             }
             return Err(error);
         }
 
-        let mut assoc = association.expect("opened above");
+        let (bound_tag, mut assoc) = association.expect("opened above");
         let mut udp_buf = vec![0_u8; 64 * 1024];
         let mut downlink_frame = Vec::new();
         let mut vision_frame = Vec::new();
@@ -387,7 +390,7 @@ impl VisionHandler {
                             let now = std::time::Instant::now();
                             for packet in more {
                                 let resolved = if let Some(dest) = packet.destination.as_ref() {
-                                    let (capability, resolved, _) = self
+                                    let (capability, resolved, tag) = self
                                         .authorize_xudp_destination(
                                             user_id,
                                             inbound_tag,
@@ -395,8 +398,8 @@ impl VisionHandler {
                                         )
                                         .await?;
                                     require_xudp_packet_capability(
-                                        capability,
-                                        assoc.capability(),
+                                        (capability, &tag),
+                                        (assoc.capability(), &bound_tag),
                                     )
                                     .map_err(VisionSessionError::Xudp)?;
                                     Some(resolved)

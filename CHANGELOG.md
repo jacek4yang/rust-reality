@@ -7,6 +7,10 @@ All notable user-facing changes to this project are documented in this file.
 - Fix Handoff XUDP on multihomed LANDING nodes. Wildcard listeners reply
   from the address LINE contacted and can bind IPv4 and IPv6 on the same
   port with Linux's default dual-stack socket behavior.
+- Account for the LINE UDP channel in the descriptor budget. Close an XUDP
+  association when a destination selects a different outbound tag, including
+  another LANDING using the same protocol. Open a separate association for
+  that route.
 
 ## [2.4.1] - 2026-11-04
 
