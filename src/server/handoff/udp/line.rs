@@ -19,9 +19,10 @@ use super::endpoint::{
     production_timers, send, transient,
 };
 use crate::protocol::handoff::HandoffPsk;
-use crate::protocol::handoff::udp::{PacketType, UdpPacketError, seal_open};
+use crate::protocol::handoff::udp::{PacketType, UdpPacketError, parse_header, seal_open};
 use crate::protocol::vless::{
-    Destination, XudpGlobalId, XudpPacket, XudpSessionStatus, encode_xudp_packet,
+    Destination, XUDP_MAX_PAYLOAD_LEN, XudpGlobalId, XudpPacket, XudpSessionStatus,
+    encode_xudp_packet,
 };
 use crate::server::handoff::HandoffLine;
 use crate::server::xudp::{
@@ -125,6 +126,13 @@ fn sent<T>(result: io::Result<T>) -> Result<(), XudpSessionError> {
     }
 }
 
+// Lookahead uses recv_buf, which uplink sends never touch. A control
+// packet is still sealed. A complete overflow frame is already authenticated.
+enum Pending {
+    Packet(io::Result<usize>),
+    Frame(usize),
+}
+
 /// One XUDP association whose UDP egress lives on a Handoff LANDING.
 pub struct XudpHandoffUdpAssociation<'a> {
     socket: UdpSocket,
@@ -139,6 +147,7 @@ pub struct XudpHandoffUdpAssociation<'a> {
     uplink_datagrams: u64,
     downlink_datagrams: u64,
     recv_buf: Vec<u8>,
+    pending: Option<Pending>,
     plain: Vec<u8>,
 }
 
@@ -219,6 +228,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             uplink_datagrams: 0,
             downlink_datagrams: 0,
             recv_buf: vec![0_u8; 65_536],
+            pending: None,
             plain: Vec::new(),
         };
         association.drive_channel(Instant::now()).await?;
@@ -370,11 +380,68 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         &mut self,
         output: &mut Vec<u8>,
     ) -> Result<usize, XudpSessionError> {
+        self.receive_frames(output, 1).await
+    }
+
+    /// The first frame can wait. Further reads are nonblocking and bounded
+    /// even when none of the additional packets completes a datagram.
+    pub(crate) async fn recv_downlink_batch(
+        &mut self,
+        output: &mut Vec<u8>,
+    ) -> Result<usize, XudpSessionError> {
+        self.receive_frames(output, 4).await
+    }
+
+    fn try_data(&mut self) -> Option<usize> {
+        let packet = self.socket.try_recv(&mut self.recv_buf);
+        if let Ok(n) = packet
+            && let Ok((PacketType::Data | PacketType::Frag, ..)) = parse_header(&self.recv_buf[..n])
+        {
+            return Some(n);
+        }
+        // Leave control packets sealed for the normal receive path.
+        // No await can cancel a ready batch or interrupt a probe reply.
+        if !matches!(&packet, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            self.pending = Some(Pending::Packet(packet));
+        }
+        None
+    }
+
+    async fn receive_frames(
+        &mut self,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<usize, XudpSessionError> {
+        let mut frames = 0;
+        // Allow two wire packets per extra frame. A larger fragmented
+        // datagram can finish on the next turn without holding up this one.
+        let mut extra_reads = 2 * (limit - 1);
+        output.clear();
         loop {
-            let deadline = self.next_timer(Instant::now());
-            let received = tokio::select! {
-                received = self.socket.recv(&mut self.recv_buf) => Some(received),
-                () = time::sleep_until(deadline.into()) => None,
+            let received = if frames == 0 {
+                match self.pending.take() {
+                    Some(Pending::Frame(n)) => {
+                        output.extend_from_slice(&self.recv_buf[..n]);
+                        return Ok(n);
+                    }
+                    Some(Pending::Packet(packet)) => Some(packet),
+                    None => {
+                        let deadline = self.next_timer(Instant::now());
+                        tokio::select! {
+                            received = self.socket.recv(&mut self.recv_buf) => Some(received),
+                            () = time::sleep_until(deadline.into()) => None,
+                        }
+                    }
+                }
+            } else {
+                if frames == limit || extra_reads == 0 || output.len() >= XUDP_MAX_PAYLOAD_LEN {
+                    return Ok(output.len());
+                }
+                extra_reads -= 1;
+                let Some(n) = self.try_data() else {
+                    return Ok(output.len());
+                };
+                Some(Ok(n))
             };
             let now = Instant::now();
             let Some(received) = received else {
@@ -405,7 +472,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 Ok(Received::Data(source, payload)) => {
                     // Any authenticated packet proves the open landed.
                     self.state.authenticated();
-                    output.clear();
+                    let start = output.len();
                     encode_xudp_packet(
                         &Destination::from(source),
                         payload,
@@ -416,7 +483,16 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                     )?;
                     self.downlink_datagrams = self.downlink_datagrams.saturating_add(1);
                     self.last_activity = now;
-                    return Ok(output.len());
+                    // The batch budget includes frame headers. A single legal
+                    // maximum payload plus its address always travels intact.
+                    if start != 0 && output.len() > XUDP_MAX_PAYLOAD_LEN {
+                        let len = output.len() - start;
+                        self.recv_buf[..len].copy_from_slice(&output[start..]);
+                        output.truncate(start);
+                        self.pending = Some(Pending::Frame(len));
+                        return Ok(start);
+                    }
+                    frames += 1;
                 }
                 Ok(Received::OpenAck | Received::Handled) => {
                     self.state.authenticated();

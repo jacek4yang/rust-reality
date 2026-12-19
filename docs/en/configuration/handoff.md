@@ -170,9 +170,16 @@ periodically). Datagrams larger than the path allows are fragmented and
 reassembled inside the channel, never IP-fragmented. Clients need no
 configuration.
 
+LINE can send up to four complete replies from one association in a single
+Vision write. It only reads packets that are ready and never waits to fill
+a batch. Each reply retains its own source address and datagram boundary.
+See [ADR 0076](../../adr/0076-batch-ready-handoff-replies.md).
+
 **Channel recovery.** LINE sends the first datagram immediately. Until
 LANDING confirms the channel, an OPEN retry includes the first datagram's
-original sealed packets. Once confirmed, unanswered uplink traffic triggers
+original sealed packets. If a path MTU reduction prevents that retry,
+LINE discards the cached packets. Later datagrams never replace them.
+Once confirmed, unanswered uplink traffic triggers
 small authenticated checks. After three unanswered checks, LINE tries a
 fresh channel to the same address using the existing client connection.
 This normally starts about 4.5 seconds after the first unanswered uplink.

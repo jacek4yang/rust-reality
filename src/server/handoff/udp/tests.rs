@@ -1292,3 +1292,107 @@ async fn fixed_mtu_probes_keep_a_one_way_udp_flow_on_the_same_session() {
     assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 7);
     assert_eq!(landing.stats.downlink_datagrams.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn ready_downlink_preserves_frame_limits_controls_and_overflow_across_uplink() {
+    timeout(Duration::from_secs(3), exercise_downlink_batch())
+        .await
+        .expect("downlink stalled");
+}
+
+async fn exercise_downlink_batch() {
+    use crate::protocol::handoff::{
+        HandoffReplayCache,
+        udp::{OPEN_LEN, accept_open, split_fragments},
+    };
+
+    // A manual LANDING lets us queue an exact burst before LINE starts reading.
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
+    let globals = XudpGlobalMap::new();
+    let mut assoc = XudpHandoffUdpAssociation::open(
+        &line(addr, Some(1_500), 3_000),
+        &FdBudget::new(1),
+        &Destination::from(addr),
+        USER,
+        None,
+        &globals,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let mut open = [0; OPEN_LEN];
+    let (_, peer) = socket.recv_from(&mut open).await.unwrap();
+    let replay = HandoffReplayCache::new(1, Duration::from_secs(61)).unwrap();
+    let (_, mut channel) =
+        accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+    let mut wire = Vec::new();
+    let mut send = async |kind, body: &[u8]| {
+        channel.seal(kind, body, &mut wire).unwrap();
+        socket.send_to(&wire, peer).await.unwrap();
+    };
+    let mut plain = Vec::new();
+    for id in 0..5 {
+        let source = if id % 2 == 0 { addr } else { v6 };
+        encode_data_plaintext(source, &[id], &mut plain).unwrap();
+        send(PacketType::Data, &plain).await;
+    }
+    send(PacketType::Probe, &0u32.to_be_bytes()).await;
+    for (source, size) in [(v6, 1_452), (addr, MAX_UDP_PAYLOAD_LEN)] {
+        encode_data_plaintext(source, &payload(9, size), &mut plain).unwrap();
+        for frag in
+            split_fragments(u32::try_from(size).unwrap(), &plain, 2_000.min(size - 1)).unwrap()
+        {
+            send(PacketType::Frag, &frag).await;
+        }
+    }
+    send(PacketType::Close, &[]).await;
+
+    let mut out = Vec::new();
+    for ids in [0..4, 4..5] {
+        let n = assoc.recv_downlink_batch(&mut out).await.unwrap();
+        assert_eq!(n, out.len());
+        let mut rest = out.as_slice();
+        for id in ids {
+            let (packet, used) = decode_xudp_packet(rest).unwrap();
+            assert_eq!(packet.payload, [id]);
+            let source = if id % 2 == 0 { addr } else { v6 };
+            assert_eq!(packet.destination, Some(Destination::from(source)));
+            rest = &rest[used..];
+        }
+        assert!(rest.is_empty());
+    }
+
+    // Probe belongs to the next turn. The following fragments complete two
+    // frames that cannot share a Vision record. Keep the second one intact.
+    for (source, size) in [(v6, 1_452), (addr, MAX_UDP_PAYLOAD_LEN)] {
+        let n = assoc.recv_downlink_batch(&mut out).await.unwrap();
+        let (packet, used) = decode_xudp_packet(&out).unwrap();
+        assert_eq!(n, used);
+        assert_eq!(packet.destination, Some(Destination::from(source)));
+        assert_eq!(packet.payload, payload(9, size));
+        assoc
+            .handle_uplink_packet(
+                &keep(addr, vec![8]),
+                Some(&Destination::from(addr)),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut ack = [0; 128];
+    let n = timeout(Duration::from_secs(1), socket.recv(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        channel.open(&ack[..n], &mut plain),
+        Ok(PacketType::ProbeAck)
+    );
+    assert_eq!(assoc.downlink_datagrams(), 7);
+    assert!(matches!(
+        assoc.recv_downlink_batch(&mut out).await,
+        Err(XudpSessionError::HandoffUdpClosed)
+    ));
+}
