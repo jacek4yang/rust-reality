@@ -164,6 +164,48 @@ fn payload(tag: u8, length: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn line_udp_socket_holds_its_descriptor_until_close_or_drop() {
+    let landing = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let address = landing.local_addr().expect("landing address");
+    let handoff = line(address, None, 1_000);
+    let destination = Destination::from(address);
+    let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
+    let open = || {
+        XudpHandoffUdpAssociation::open(
+            &handoff,
+            &budget,
+            &destination,
+            USER,
+            None,
+            &globals,
+            Instant::now(),
+        )
+    };
+
+    let first = open().await.expect("one socket fits");
+    assert_eq!(budget.in_use(), 1);
+    assert!(matches!(
+        open().await,
+        Err(XudpSessionError::FdBudgetExhausted)
+    ));
+    assert_eq!(
+        budget.in_use(),
+        1,
+        "failed open must not return another socket's unit"
+    );
+    first.close(Instant::now()).await;
+    assert_eq!(budget.in_use(), 0);
+
+    let second = open().await.expect("closed socket freed capacity");
+    drop(second);
+    assert_eq!(budget.in_use(), 0, "abrupt teardown releases the socket");
+    assert_eq!(budget.underflows(), 0);
+}
+
+#[tokio::test]
 async fn multi_destination_and_large_datagrams_round_trip_natively() {
     let landing = start_landing(policy(None, true));
     let handoff = line(landing.address, None, 2_000);
@@ -172,6 +214,7 @@ async fn multi_destination_and_large_datagrams_round_trip_natively() {
     let (echo_b, seen_b, _b) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -263,6 +306,7 @@ async fn wildcard_landing_keeps_the_reply_address_per_session() {
         let peer = SocketAddr::from(([127, 0, 0, suffix], landing.address.port()));
         let session = XudpHandoffUdpAssociation::open(
             &line(peer, Some(576), 1_000),
+            &FdBudget::new(1),
             &Destination::from(target),
             USER,
             None,
@@ -339,6 +383,7 @@ async fn ipv6_channel_and_ipv6_destination_round_trip() {
     let (echo6, _, _e6) = echo(loopback6).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo6),
         USER,
         None,
@@ -363,6 +408,7 @@ async fn fixed_minimum_mtu_fragments_every_large_datagram_within_limits() {
     let (echo_a, _, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -393,6 +439,7 @@ async fn lost_open_is_retransmitted_until_landing_answers() {
     let (echo_a, _, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -450,6 +497,7 @@ async fn silent_or_refusing_landing_fails_closed_with_open_timeout() {
         let started = Instant::now();
         let mut association = XudpHandoffUdpAssociation::open(
             &handoff,
+            &FdBudget::new(1),
             &Destination::from(destination),
             USER,
             None,
@@ -764,6 +812,7 @@ async fn black_hole_below_base_is_discovered_and_large_datagrams_still_arrive() 
     let (echo_a, _, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -810,6 +859,7 @@ async fn path_shrinking_mid_session_recovers_and_growing_is_reused() {
     let (echo_a, _, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -883,6 +933,7 @@ async fn netns_interface_mtu_drop_mid_session_repacketizes_without_loss() {
     let (echo_a, _, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
     let mut association = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,
@@ -918,6 +969,7 @@ async fn netns_interface_mtu_drop_mid_session_repacketizes_without_loss() {
     // QUIC Initial-sized datagrams are fragmented by the channel.
     let mut fresh = XudpHandoffUdpAssociation::open(
         &handoff,
+        &FdBudget::new(1),
         &Destination::from(echo_a),
         USER,
         None,

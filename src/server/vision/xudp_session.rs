@@ -288,6 +288,7 @@ impl VisionHandler {
                                 XudpLandwardAssociation::Handoff(Box::new(
                                     XudpHandoffUdpAssociation::open(
                                         &line,
+                                        self.relay.fd_budget(),
                                         &bind_dest,
                                         *user_id.as_bytes(),
                                         packet.global_id,

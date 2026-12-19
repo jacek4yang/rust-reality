@@ -25,6 +25,7 @@ use crate::server::handoff::HandoffLine;
 use crate::server::xudp::{
     XudpGlobalLease, XudpGlobalMap, XudpSessionError, destination_to_socket_addr,
 };
+use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
 
 /// First OPEN retransmission delay; doubles up to [`MAX_OPEN_BACKOFF`].
 const OPEN_RETRANSMIT: Duration = Duration::from_millis(250);
@@ -34,6 +35,8 @@ const MAX_OPEN_BACKOFF: Duration = Duration::from_secs(2);
 /// carried over the native UDP channel.
 pub struct XudpHandoffUdpAssociation<'a> {
     socket: UdpSocket,
+    // Field drop order closes the channel before returning its descriptor unit.
+    _socket_permit: FdPermit,
     endpoint: ChannelEndpoint,
     open_packet: Vec<u8>,
     confirmed: bool,
@@ -63,6 +66,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     /// destination and registers GlobalID affinity.
     pub async fn open(
         line: &HandoffLine,
+        fd_budget: &FdBudget,
         destination: &Destination,
         user_id: [u8; 16],
         global_id: Option<XudpGlobalId>,
@@ -80,6 +84,9 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
+        let socket_permit = fd_budget
+            .try_acquire(UNITS_OUTBOUND_SOCKET)
+            .ok_or(XudpSessionError::FdBudgetExhausted)?;
         let socket = bind_dont_fragment(bind).map_err(XudpSessionError::Io)?;
         socket
             .connect(landing)
@@ -107,6 +114,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             .map_err(XudpSessionError::Io)?;
         Ok(Self {
             socket,
+            _socket_permit: socket_permit,
             endpoint: ChannelEndpoint::new(channel, prober, landing.is_ipv6()),
             open_packet,
             confirmed: false,
