@@ -39,7 +39,7 @@ use crate::protocol::handoff::{
     HandoffLandingKeys, HandoffReplayCache,
     udp::{MAX_UDP_PAYLOAD_LEN, OPEN_LEN, PacketType, SESSION_ID_LEN, accept_open, parse_header},
 };
-use crate::transport::{FdBudget, FdPermit};
+use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
 
 /// Most concurrent native UDP sessions one landing address serves.
 pub const MAX_LANDING_UDP_SESSIONS: usize = 4096;
@@ -94,8 +94,14 @@ struct Session {
 }
 
 struct Egress {
-    socket: Arc<UdpSocket>,
+    socket: Arc<EgressSocket>,
     pump: JoinHandle<()>,
+}
+
+// Aborting a pump only schedules its cancellation. Keep the charge with
+// every reference to the socket, closing the descriptor before releasing it.
+struct EgressSocket {
+    socket: UdpSocket,
     _permit: FdPermit,
 }
 
@@ -235,6 +241,15 @@ pub async fn run_landing_udp<P>(
                     break;
                 }
             }
+            // A cooperative yield restarts this biased select at the top.
+            // A continuously readable socket must not starve expiry or probes.
+            deadline = sweep.tick() => {
+                sweep_sessions(&socket, &sessions, &stats, &logger).await;
+                // Give reads a turn even if a sweep took an entire period.
+                if deadline.elapsed() >= SWEEP_INTERVAL {
+                    sweep.reset();
+                }
+            }
             received = receive_channel(&socket, &mut buffer, receiver.as_ref()) => {
                 let Ok((length, source, reply_ip)) = received else {
                     // ICMP errors from a previous send surface here; the
@@ -246,9 +261,6 @@ pub async fn run_landing_udp<P>(
                     packet, source, &socket, bind_ip, reply_ip, &policy, &replay, &sessions,
                     &fd_budget, &stats, &logger,
                 ).await;
-            }
-            _ = sweep.tick() => {
-                sweep_sessions(&socket, &sessions, &stats, &logger).await;
             }
         }
     }
@@ -410,7 +422,7 @@ async fn handle_packet<P>(
                 return;
             };
             // Egress errors (unreachable destination) never end the session.
-            if egress.send_to(&payload, destination).await.is_ok() {
+            if egress.socket.send_to(&payload, destination).await.is_ok() {
                 stats.uplink_datagrams.fetch_add(1, Ordering::Relaxed);
                 session.uplink.fetch_add(1, Ordering::Relaxed);
             }
@@ -512,7 +524,7 @@ async fn egress_for(
     channel: &Arc<UdpSocket>,
     fd_budget: &FdBudget,
     stats: &Arc<LandingUdpStats>,
-) -> Option<Arc<UdpSocket>> {
+) -> Option<Arc<EgressSocket>> {
     let slot = if destination.is_ipv6() {
         &session.egress_v6
     } else {
@@ -522,7 +534,7 @@ async fn egress_for(
     if let Some(egress) = slot.as_ref() {
         return Some(Arc::clone(&egress.socket));
     }
-    let permit = fd_budget.try_acquire(1)?;
+    let permit = fd_budget.try_acquire(UNITS_OUTBOUND_SOCKET)?;
     let bind = match (session.bind_ip, destination) {
         (IpAddr::V4(ip), SocketAddr::V4(_)) if !ip.is_unspecified() => {
             SocketAddr::new(ip.into(), 0)
@@ -533,7 +545,10 @@ async fn egress_for(
         (_, SocketAddr::V4(_)) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
         (_, SocketAddr::V6(_)) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
     };
-    let socket = Arc::new(UdpSocket::bind(bind).await.ok()?);
+    let socket = Arc::new(EgressSocket {
+        socket: UdpSocket::bind(bind).await.ok()?,
+        _permit: permit,
+    });
     let pump = tokio::spawn(pump_downlink(
         Arc::clone(&socket),
         Arc::downgrade(session),
@@ -543,7 +558,6 @@ async fn egress_for(
     *slot = Some(Egress {
         socket: Arc::clone(&socket),
         pump,
-        _permit: permit,
     });
     Some(socket)
 }
@@ -551,14 +565,14 @@ async fn egress_for(
 /// Returns every datagram an egress socket receives to LINE, naming its
 /// real source (full-cone, exactly like Direct XUDP egress on LINE).
 async fn pump_downlink(
-    egress: Arc<UdpSocket>,
+    egress: Arc<EgressSocket>,
     session: std::sync::Weak<Session>,
     channel: Arc<UdpSocket>,
     stats: Arc<LandingUdpStats>,
 ) {
     let mut buffer = vec![0_u8; 65_536];
     loop {
-        let Ok((length, source)) = egress.recv_from(&mut buffer).await else {
+        let Ok((length, source)) = egress.socket.recv_from(&mut buffer).await else {
             continue;
         };
         let Some(session) = session.upgrade() else {
@@ -586,5 +600,76 @@ async fn pump_downlink(
             session.downlink.fetch_add(1, Ordering::Relaxed);
             stats.downlink_datagrams.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto::StaticX25519Key,
+        protocol::handoff::{HandoffPsk, udp::seal_open},
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn egress_permit_outlives_abort_until_pump_drops_socket() {
+        let channel = Arc::new(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind"),
+        );
+        let address = channel.local_addr().expect("local address");
+        let secret = StaticX25519Key::new(&[0x52; 32]);
+        let psk = HandoffPsk::new([0x31; 32]);
+        let mut packet = Vec::new();
+        seal_open(
+            &psk,
+            &secret.public_key(),
+            [0x0a; 16],
+            unix_now(),
+            &mut packet,
+        )
+        .expect("seal OPEN");
+        let keys = HandoffLandingKeys::single(psk, secret);
+        let sessions = Sessions::default();
+        let stats = Arc::new(LandingUdpStats::default());
+        let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).expect("replay cache");
+        open_session(
+            &packet,
+            address,
+            &channel,
+            address.ip(),
+            None,
+            &|| {
+                Some(LandingUdpPolicy {
+                    keys: keys.clone(),
+                    maximum_time_difference: 30,
+                    fixed_mtu: None,
+                    direct_egress: true,
+                })
+            },
+            &replay,
+            &sessions,
+            &stats,
+        )
+        .await;
+        let session = lock(&sessions).drain().next().expect("accepted OPEN").1;
+        let budget = FdBudget::new(1);
+        let socket = egress_for(&session, address, &channel, &budget, &stats)
+            .await
+            .expect("egress");
+        let live = Arc::downgrade(&socket);
+        drop(socket);
+        drop(session);
+        // On a single thread abort cannot drop the pump's socket until we yield.
+        assert!(live.upgrade().is_some());
+        assert!(
+            budget.try_acquire(1).is_none(),
+            "still charged during abort"
+        );
+        let _permit = time::timeout(Duration::from_secs(2), budget.acquire(1))
+            .await
+            .expect("pump cancellation releases the descriptor");
+        assert!(live.upgrade().is_none());
     }
 }
