@@ -282,9 +282,10 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 *retry = now + *backoff;
                 *backoff = (*backoff * 2).min(MAX_OPEN_BACKOFF);
                 sent(self.socket.send(open).await)?;
-                for packet in first {
-                    sent(self.socket.send(packet).await)?;
-                }
+                self.endpoint
+                    .retry_first(&self.socket, first)
+                    .await
+                    .map_err(XudpSessionError::Io)?;
             }
         }
         Ok(())
@@ -298,6 +299,13 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         authorized_destination: Option<&Destination>,
         now: Instant,
     ) -> Result<(), XudpSessionError> {
+        // The batch timestamp can precede asynchronous route authorization.
+        // A busy uplink must respect the same bound as the receive timer.
+        if let State::Opening { deadline, .. } = self.state
+            && now.max(Instant::now()) >= deadline
+        {
+            return Err(XudpSessionError::HandoffUdpOpenTimeout);
+        }
         match packet.status {
             XudpSessionStatus::End | XudpSessionStatus::KeepAlive => {
                 self.last_activity = now;

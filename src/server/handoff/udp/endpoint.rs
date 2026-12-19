@@ -244,9 +244,7 @@ impl ChannelEndpoint {
                     if let Some(packets) = &mut initial {
                         packets.clear();
                     }
-                    self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
-                    let kernel = kernel_limit(socket, target, self.ipv6);
-                    self.pmtu.on_send_too_big(attempted, kernel);
+                    self.send_too_big(socket, target, attempted);
                 }
                 Err((error, _)) => return Err(error),
             }
@@ -255,6 +253,33 @@ impl ChannelEndpoint {
             io::ErrorKind::InvalidInput,
             "native UDP datagram could not be packetized under the path MTU",
         ))
+    }
+
+    fn send_too_big(&mut self, socket: &UdpSocket, target: Target, attempted: usize) {
+        self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
+        let kernel = kernel_limit(socket, target, self.ipv6);
+        self.pmtu.on_send_too_big(attempted, kernel);
+    }
+
+    /// An earlier copy may already have arrived. Never reseal a retry with
+    /// fresh counters, even if its original packetization no longer fits.
+    pub(super) async fn retry_first(
+        &mut self,
+        socket: &UdpSocket,
+        first: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        for packet in first.iter() {
+            match send(socket, Target::Connected, packet).await {
+                Err(error) if is_too_big(&error) => {
+                    self.send_too_big(socket, Target::Connected, packet.len());
+                    first.clear();
+                    break;
+                }
+                Err(error) if !transient(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     async fn send_fragments(

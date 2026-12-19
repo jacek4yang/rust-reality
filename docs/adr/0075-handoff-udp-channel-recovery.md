@@ -22,7 +22,8 @@ authorization. Give both directions opportunities to make progress.
   datagram only. A retry sends the identical OPEN followed by those exact
   packets. Reusing their original counters lets the live receiver reject
   duplicates after ACK loss. Repacketization after local MTU feedback
-  replaces the previous attempt. Release the cache on authenticated
+  replaces an unsent attempt. If a cached retry no longer fits the path,
+  discard it and lower the ceiling for new traffic. Release the cache on authenticated
   feedback. The limit is one XUDP payload in at most 16 fragments.
 * The first unanswered uplink in an established channel arms a check
   after one second. Subsequent traffic in that direction cannot postpone

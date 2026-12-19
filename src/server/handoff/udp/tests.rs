@@ -526,16 +526,14 @@ async fn silent_or_refusing_landing_fails_closed_with_open_timeout() {
         } else {
             Some(start_landing(policy(None, false)))
         };
-        let address = landing.as_ref().map_or_else(
-            || {
-                // Bound but never read: OPENs vanish.
-                let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-                let address = silent.local_addr().expect("address");
-                std::mem::forget(silent);
-                address
-            },
-            |landing| landing.address,
-        );
+        // Keep this socket bound without leaking it beyond the test.
+        let silent;
+        let address = if let Some(landing) = &landing {
+            landing.address
+        } else {
+            silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            silent.local_addr().expect("address")
+        };
         let handoff = line(address, None, 800);
         let globals = XudpGlobalMap::new();
         let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
@@ -564,6 +562,18 @@ async fn silent_or_refusing_landing_fails_closed_with_open_timeout() {
             "{error:?}"
         );
         assert!(started.elapsed() >= Duration::from_millis(700));
+        let result = association
+            .handle_uplink_packet(
+                &keep(destination, vec![1]),
+                Some(&Destination::from(destination)),
+                Instant::now(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(XudpSessionError::HandoffUdpOpenTimeout)
+        ));
+        assert_eq!(association.uplink_datagrams(), 0);
         if let Some(landing) = landing {
             assert!(landing.stats.refused_opens.load(Ordering::Relaxed) >= 1);
             assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 0);
@@ -949,6 +959,55 @@ fn set_loopback_mtu(mtu: u32) {
         status.success(),
         "ip link set lo mtu {mtu} (needs root in a private netns)"
     );
+}
+
+/// The first DATA may already have been delivered. After a path change
+/// discard its unsendable retry, keeping the OPEN and later traffic viable.
+#[tokio::test]
+#[ignore = "requires RR_NETNS_MTU_TESTS=1 in a private network namespace"]
+async fn netns_interface_mtu_drop_during_unconfirmed_retry() {
+    assert_eq!(std::env::var("RR_NETNS_MTU_TESTS").as_deref(), Ok("1"));
+    set_loopback_mtu(1_500);
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let peer = silent.local_addr().unwrap();
+    let globals = XudpGlobalMap::new();
+    let dest = Destination::from(peer);
+    let mut assoc = XudpHandoffUdpAssociation::open(
+        &line(peer, Some(1_500), 3_000),
+        &FdBudget::new(1),
+        &dest,
+        USER,
+        None,
+        &globals,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let packet = keep(peer, payload(1, 1_400));
+    assoc
+        .handle_uplink_packet(&packet, Some(&dest), Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(assoc.channel_stats().fragmented_datagrams, 0);
+    set_loopback_mtu(1_280);
+    let mut frame = Vec::new();
+    assert!(
+        timeout(
+            Duration::from_millis(950),
+            assoc.recv_downlink_frame(&mut frame)
+        )
+        .await
+        .is_err(),
+        "MTU feedback during a retry must not terminate the channel"
+    );
+    assert_eq!(assoc.channel_stats().too_big_feedback, 1);
+    assert!(assoc.plpmtu() <= 1_252);
+    assoc
+        .handle_uplink_packet(&packet, Some(&dest), Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(assoc.channel_stats().fragmented_datagrams, 1);
+    set_loopback_mtu(65_536);
 }
 
 /// Kernel feedback path: the interface MTU drops mid-session, so sends with
