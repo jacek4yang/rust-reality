@@ -4,6 +4,8 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-19
+
 - Recover a Handoff UDP channel after silent LANDING state loss without
   waiting for Xray to reconnect. Retry the first sealed datagram with an
   unconfirmed OPEN. A replacement channel can change the UDP source port.
@@ -19,6 +21,18 @@ All notable user-facing changes to this project are documented in this file.
   that route.
 - Discard preconnected TCP sockets with a queued peer close or unsolicited
   bytes even if the runtime has yet to deliver the readiness notification.
+- Keep LANDING UDP sockets charged until they close, including during task
+  cancellation. Service idle expiry and path MTU probes under continuous
+  UDP traffic. These Handoff, XUDP and TCP pool fixes are part of #547.
+- Share the TCP dial deadline across candidate addresses so an unresponsive
+  address leaves time for others when the budget allows (#508).
+- On glibc builds, ask the allocator to return unused heap pages to the
+  kernel after a connection burst subsides (#512). The musl build is unchanged.
+- Reject authenticated NXR UDP frames whose destination domain is empty or
+  exceeds 253 bytes, matching the existing encoder and OPEN limits (#503).
+- Show the address and cause when a client listener fails to bind (#538).
+  Report `session_relay` and `unexpected_eof` when a destination closes
+  midway through a nested TLS record (#499).
 
 ## [2.4.1] - 2026-11-04
 

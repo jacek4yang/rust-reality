@@ -360,6 +360,15 @@ failure。顺序 collector 和会重复排队正在收集 class 的 controller �
 ClientHello class 会有意留在 warm-live 路径。这是保守的已验证 class 优化，
 不是对所有 TLS 行为都完全相同的声明。
 
+## v2.4.2 发布证据
+
+v2.4.2 复用 NXR UDP 帧缓冲区。Handoff UDP 的每个出口接收缓冲区比
+XUDP 载荷上限多留一个字节，用于识别超长回包。LANDING 检查空闲会话时无需复制会话表。
+使用 glibc 的构建在突发连接回落后，由资源监控器请求分配器释放空闲堆页，
+详见 [ADR 0072](../adr/0072-glibc-malloc-trim-after-connection-burst.md)。
+下方历史测量结果仅适用于各节注明的构建和主机。
+本补丁未对吞吐量、延迟或 CPU 用量提出新的性能结论。
+
 ## v2.4.1 发布证据
 
 v2.4.1 修复双栈 LINE 上 Direct XUDP 在首个域名目标后丢失全部数据报的问题。本次发布

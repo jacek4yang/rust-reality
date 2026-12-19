@@ -358,6 +358,13 @@ soak 期间的描述符、线程与 RSS 增长均平坦，零传输失败。
 - DNS 各阶段使用 loopback 上游（RTT 约 0 ms）。
 - 这些是本机测量结果，不是普遍性能结论。
 
+## v2.4.2 发布对比证据
+
+v2.4.2 的发布检查覆盖 Handoff UDP 回包源地址和通道恢复、XUDP 路由及资源归属。
+Native 和 Frozen 使用发布源码及 `tools/fixtures/stock-xray.json` 指定的
+stock Xray 参考版本。对比表保留原始二进制、硬件和负载信息。
+本补丁未提出新的性能结论。
+
 ## v2.4.1 发布对比证据
 
 v2.4.1 是补丁版本，修复 Direct XUDP 跨地址族的问题（按地址族创建 socket、按路由选择
