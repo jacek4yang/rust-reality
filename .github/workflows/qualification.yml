@@ -678,6 +678,7 @@ jobs:
                   print(m["executable"])' | tail -n1)
           test -x "$LIB"
           for T in \
+            server::handoff::udp::tests::netns_blocked_egress_preserves_other_sessions \
             server::handoff::udp::tests::netns_interface_mtu_drop_mid_session_repacketizes_without_loss \
             server::handoff::udp::tests::netns_interface_mtu_drop_during_unconfirmed_retry; do
             sudo env RR_NETNS_MTU_TESTS=1 unshare -n "$LIB" --exact "$T" --ignored --nocapture 2>&1 | tee -a "$LOG"

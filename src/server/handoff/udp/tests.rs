@@ -961,6 +961,90 @@ fn set_loopback_mtu(mtu: u32) {
     );
 }
 
+/// Pending neighbour resolution fills one egress socket's send buffer.
+/// Its write readiness must not suspend the listener shared by other users.
+#[tokio::test]
+#[ignore = "requires RR_NETNS_MTU_TESTS=1 in a fresh private network namespace"]
+async fn netns_blocked_egress_preserves_other_sessions() {
+    assert_eq!(std::env::var("RR_NETNS_MTU_TESTS").as_deref(), Ok("1"));
+    set_loopback_mtu(1_500);
+    for args in [
+        "link add rr-wait type veth peer name rr-empty",
+        "addr add 198.51.100.1/24 dev rr-wait",
+        "link set rr-wait up",
+        "link set rr-empty up",
+    ] {
+        assert!(
+            std::process::Command::new("ip")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let landing = start_landing_on((Ipv4Addr::UNSPECIFIED, 0).into(), policy(Some(1500), true));
+    let addr = (Ipv4Addr::LOCALHOST, landing.address.port()).into();
+    let handoff = line(addr, Some(1500), 2_000);
+    let (sink, _, _task) = echo((Ipv4Addr::LOCALHOST, 0).into()).await;
+    let target = Destination::from(sink);
+    let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(3);
+    let open = |user| {
+        XudpHandoffUdpAssociation::open(
+            &handoff,
+            &budget,
+            &target,
+            user,
+            None,
+            &globals,
+            Instant::now(),
+        )
+    };
+    let mut busy = open(USER).await.unwrap();
+    let mut other = open([2; 16]).await.unwrap();
+    for assoc in [&mut busy, &mut other] {
+        assert_eq!(round_trip(assoc, sink, vec![1]).await, (sink, vec![1]));
+    }
+    // Socket and neighbour queue limits vary by kernel. Stop as soon as
+    // the kernel reports pressure, well before neighbour resolution expires.
+    timeout(Duration::from_secs(1), async {
+        for _ in 0..128 {
+            for host in 2..18 {
+                let missing = (Ipv4Addr::new(198, 51, 100, host), 14505).into();
+                let packet = keep(missing, vec![host; 1120]);
+                busy.handle_uplink_packet(&packet, packet.destination.as_ref(), Instant::now())
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if landing.stats.blocked_datagrams.load(Ordering::Relaxed) > 0 {
+                return;
+            }
+        }
+        panic!("failed to fill the egress send buffer");
+    })
+    .await
+    .expect("generate local backpressure before neighbour timeout");
+    timeout(Duration::from_millis(750), async {
+        assert_eq!(round_trip(&mut other, sink, vec![2]).await, (sink, vec![2]));
+        let mut fresh = open([3; 16]).await.unwrap();
+        assert_eq!(round_trip(&mut fresh, sink, vec![3]).await, (sink, vec![3]));
+    })
+    .await
+    .expect("established and new users progress before neighbour timeout");
+    // Release the unresolved neighbours' buffers, then use the very same
+    // association. Temporary pressure must not turn into a sticky penalty.
+    assert!(
+        std::process::Command::new("ip")
+            .args(["link", "set", "rr-wait", "down"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(round_trip(&mut busy, sink, vec![4]).await, (sink, vec![4]));
+    assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 3);
+}
+
 /// The first DATA may already have been delivered. After a path change
 /// discard its unsendable retry, keeping the OPEN and later traffic viable.
 #[tokio::test]

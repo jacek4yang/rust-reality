@@ -236,16 +236,21 @@ impl ReplySource {
     }
 }
 
-/// Send one datagram from the address selected on receipt of the OPEN.
+/// Attempt a datagram without waiting for write readiness. Wildcard
+/// listeners supply the source selected by the authenticated OPEN.
 ///
 /// # Errors
 /// Returns the kernel error, including EMSGSIZE for path MTU feedback.
 pub fn send(
     fd: impl AsFd,
     peer: SocketAddr,
-    local: &ReplySource,
+    local: Option<&ReplySource>,
     bytes: &[u8],
 ) -> Result<usize, Errno> {
+    let Some(local) = local else {
+        use rustix::net::{SendFlags, sendto};
+        return sendto(fd, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL, &peer);
+    };
     let address = SocketAddrAny::from(peer);
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
@@ -333,7 +338,7 @@ mod tests {
         // Connected sockets accept only replies from the selected IP and port.
         for client in [&peer, &rebound, &peer] {
             let remote = client.local_addr().unwrap();
-            assert_eq!(send(&listener, remote, &source, b"pong"), Ok(4));
+            assert_eq!(send(&listener, remote, Some(&source), b"pong"), Ok(4));
             assert_eq!(client.recv(&mut buf).unwrap(), 4);
             assert_eq!(&buf, b"pong");
         }

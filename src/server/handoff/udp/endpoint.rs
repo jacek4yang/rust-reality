@@ -95,16 +95,19 @@ fn is_too_big(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rr_linux::Errno::MSGSIZE.raw_os_error())
 }
 
+pub(super) fn locally_blocked(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(rr_linux::Errno::NOBUFS.raw_os_error())
+}
+
 pub(super) async fn send(socket: &UdpSocket, target: Target<'_>, bytes: &[u8]) -> io::Result<()> {
     let written = match target {
         Target::Connected => socket.send(bytes).await?,
-        Target::To(address, None) => socket.send_to(bytes, address).await?,
-        Target::To(address, Some(local)) => {
-            socket
-                .async_io(tokio::io::Interest::WRITABLE, || {
-                    rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)
-                })
-                .await?
+        // LANDING must not hold up the shared listener or a session lock
+        // waiting for a writer. A new socket can send even before Tokio
+        // first observes its writable readiness.
+        Target::To(address, local) => {
+            rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)?
         }
     };
     if written == bytes.len() {
@@ -311,6 +314,10 @@ impl ChannelEndpoint {
             )
             .map_err(invalid)?;
         match send(socket, target, &self.wire).await {
+            Err(error) if locally_blocked(&error) => {
+                self.pmtu.on_probe_blocked(probe.id);
+                Err(error)
+            }
             Err(error) if is_too_big(&error) => {
                 self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
                 self.pmtu.on_probe_too_big(probe.size);

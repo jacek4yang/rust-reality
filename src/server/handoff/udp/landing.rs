@@ -158,8 +158,22 @@ pub struct LandingUdpStats {
     pub sessions_closed: AtomicU64,
     pub uplink_datagrams: AtomicU64,
     pub downlink_datagrams: AtomicU64,
+    /// Data datagrams skipped because a local send buffer was full.
+    pub blocked_datagrams: AtomicU64,
     pub rejected_packets: AtomicU64,
     pub refused_opens: AtomicU64,
+}
+
+impl LandingUdpStats {
+    fn forwarded(&self, result: io::Result<()>) -> bool {
+        if let Err(error) = result {
+            if super::endpoint::locally_blocked(&error) {
+                self.blocked_datagrams.fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        true
+    }
 }
 
 /// Binds the channel socket for one landing address.
@@ -407,8 +421,10 @@ async fn handle_packet<P>(
             else {
                 return;
             };
-            // Egress errors (unreachable destination) never end the session.
-            if egress.socket.send_to(payload, destination).await.is_ok() {
+            // A full destination socket costs one datagram. Other sessions
+            // on this listener and later sends on this socket can progress.
+            let sent = send(&egress.socket, Target::To(destination, None), payload).await;
+            if stats.forwarded(sent) {
                 stats.uplink_datagrams.fetch_add(1, Ordering::Relaxed);
                 session.uplink.fetch_add(1, Ordering::Relaxed);
             }
@@ -584,7 +600,7 @@ async fn pump_downlink(
                 )
                 .await
         };
-        if sent.is_ok() {
+        if stats.forwarded(sent) {
             session.touch(now);
             session.downlink.fetch_add(1, Ordering::Relaxed);
             stats.downlink_datagrams.fetch_add(1, Ordering::Relaxed);

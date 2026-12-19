@@ -175,6 +175,11 @@ Vision write. It only reads packets that are ready and never waits to fill
 a batch. Each reply retains its own source address and datagram boundary.
 See [ADR 0076](../../adr/0076-batch-ready-handoff-replies.md).
 
+**Local congestion.** If a LANDING UDP send would block, LANDING skips
+that datagram and keeps the session open. Other sessions can continue
+using the listener. A locally blocked MTU probe does not count as path
+loss. See [ADR 0078](../../adr/0078-isolate-blocked-handoff-udp-egress.md).
+
 **Channel recovery.** LINE sends the first datagram immediately. Until
 LANDING confirms the channel, an OPEN retry includes the first datagram's
 original sealed packets. If a path MTU reduction prevents that retry,
