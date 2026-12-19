@@ -34,7 +34,9 @@ use crate::protocol::{
         decode_xudp_packet, encode_xudp_packet,
     },
 };
+use crate::server::nxr::write_nxr_udp_frame;
 use crate::server::outbound::{OutboundPermit, OutboundRegistry};
+use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
 
 /// Maximum concurrent GlobalID-keyed associations retained by this process.
 pub const XUDP_MAX_ASSOCIATIONS: usize = 256;
@@ -44,9 +46,6 @@ pub const XUDP_ASSOCIATION_IDLE: Duration = Duration::from_secs(60);
 
 /// Maximum UDP payload accepted from an XUDP frame (matches codec bound).
 pub const XUDP_MAX_DATAGRAM: usize = crate::protocol::vless::XUDP_MAX_PAYLOAD_LEN;
-
-/// One FD-budget unit charged per Direct UDP socket.
-pub const XUDP_FD_UNITS: u32 = 1;
 
 /// Why an XUDP session cannot use a selected outbound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -447,8 +446,9 @@ pub fn process_xudp_global_map() -> &'static XudpGlobalMap {
 /// cannot reach) is dropped like any lost UDP datagram instead of tearing down
 /// every other flow multiplexed on the same XUDP session.
 pub struct XudpDirectAssociation<'a> {
-    v4: Option<UdpSocket>,
-    v6: Option<UdpSocket>,
+    v4: Option<DirectSocket>,
+    v6: Option<DirectSocket>,
+    fd_budget: &'a FdBudget,
     bind_ip: Option<IpAddr>,
     destination: SocketAddr,
     global_lease: Option<XudpGlobalLease<'a>>,
@@ -456,6 +456,27 @@ pub struct XudpDirectAssociation<'a> {
     uplink_datagrams: u64,
     downlink_datagrams: u64,
     dropped_datagrams: u64,
+}
+
+/// Field order closes the socket before returning its descriptor permit.
+struct DirectSocket {
+    socket: UdpSocket,
+    _permit: FdPermit,
+}
+
+impl DirectSocket {
+    async fn bind(address: SocketAddr, budget: &FdBudget) -> Result<Self, XudpSessionError> {
+        let permit = budget
+            .try_acquire(UNITS_OUTBOUND_SOCKET)
+            .ok_or(XudpSessionError::FdBudgetExhausted)?;
+        let socket = UdpSocket::bind(address)
+            .await
+            .map_err(XudpSessionError::Io)?;
+        Ok(Self {
+            socket,
+            _permit: permit,
+        })
+    }
 }
 
 /// Wildcard or configured bind address for an egress socket of `family`.
@@ -488,18 +509,16 @@ pub(crate) fn is_unroutable_datagram_error(error: &std::io::Error) -> bool {
 
 /// Whether this host has a route toward `ip` for UDP egress.
 ///
-/// `connect(2)` on an unbound UDP socket performs only the kernel route
-/// lookup; no packet is sent. A host without an IPv6 default route (or with
-/// IPv6 disabled) answers `ENETUNREACH` / `EAFNOSUPPORT` here.
-pub fn udp_route_available(ip: IpAddr) -> bool {
+/// A temporary UDP socket probes the kernel route without sending a packet.
+/// A missing descriptor permit leaves the route unconfirmed.
+pub fn udp_route_available(ip: IpAddr, budget: &FdBudget) -> bool {
+    let Some(_permit) = budget.try_acquire(UNITS_OUTBOUND_SOCKET) else {
+        return false;
+    };
     let bind = egress_bind_address(None, ip.is_ipv6());
     std::net::UdpSocket::bind(bind)
         .and_then(|socket| socket.connect(SocketAddr::new(ip, 9)))
         .is_ok()
-}
-
-async fn bind_egress(bind_ip: Option<IpAddr>, ipv6: bool) -> std::io::Result<UdpSocket> {
-    UdpSocket::bind(egress_bind_address(bind_ip, ipv6)).await
 }
 
 /// Receives the next datagram from whichever family socket has one.
@@ -532,25 +551,23 @@ impl<'a> XudpDirectAssociation<'a> {
     /// remember that destination. The other family's socket is created on
     /// first use.
     ///
-    /// When `bind_ip` is set (Handoff/NXR LANDING), sockets of that family are
-    /// bound to that address so peers observe LANDING's IP on multi-address
-    /// hosts (e.g. LANDING on `127.0.0.2`). Direct egress passes `None`
-    /// (wildcard).
+    /// Each family reserves one unit from the process budget before binding.
+    /// A configured `bind_ip` applies only to its own address family.
     pub async fn open(
         destination: &Destination,
         global_id: Option<XudpGlobalId>,
         owner: [u8; 16],
         globals: &'a XudpGlobalMap,
+        fd_budget: &'a FdBudget,
         now: Instant,
-        bind_ip: Option<std::net::IpAddr>,
+        bind_ip: Option<IpAddr>,
     ) -> Result<Self, XudpSessionError> {
         let addr = destination_to_socket_addr(destination)?;
         let global_lease = global_id
             .map(|id| globals.acquire(id, owner, now))
             .transpose()?;
-        let socket = bind_egress(bind_ip, addr.is_ipv6())
-            .await
-            .map_err(XudpSessionError::Io)?;
+        let socket =
+            DirectSocket::bind(egress_bind_address(bind_ip, addr.is_ipv6()), fd_budget).await?;
         let (v4, v6) = if addr.is_ipv6() {
             (None, Some(socket))
         } else {
@@ -559,6 +576,7 @@ impl<'a> XudpDirectAssociation<'a> {
         Ok(Self {
             v4,
             v6,
+            fd_budget,
             bind_ip,
             destination: addr,
             global_lease,
@@ -599,13 +617,16 @@ impl<'a> XudpDirectAssociation<'a> {
         let ipv6 = destination.is_ipv6();
         let slot = if ipv6 { &mut self.v6 } else { &mut self.v4 };
         if slot.is_none() {
-            match bind_egress(self.bind_ip, ipv6).await {
+            match DirectSocket::bind(egress_bind_address(self.bind_ip, ipv6), self.fd_budget).await
+            {
                 Ok(socket) => *slot = Some(socket),
-                Err(error) if is_unroutable_datagram_error(&error) => return Ok(None),
-                Err(error) => return Err(XudpSessionError::Io(error)),
+                Err(XudpSessionError::Io(error)) if is_unroutable_datagram_error(&error) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(slot.as_ref())
+        Ok(slot.as_ref().map(|slot| &slot.socket))
     }
 
     /// Apply one decoded uplink XUDP packet: send UDP after an authorized rewrite.
@@ -627,14 +648,15 @@ impl<'a> XudpDirectAssociation<'a> {
             }
             XudpSessionStatus::New | XudpSessionStatus::Keep => {}
         }
-        if packet.destination.is_some() {
+        let destination = if packet.destination.is_some() {
             let dest = authorized_destination.ok_or(XudpSessionError::UnauthorizedRewrite)?;
-            self.destination = destination_to_socket_addr(dest)?;
+            destination_to_socket_addr(dest)?
         } else if packet.status == XudpSessionStatus::New {
             return Err(XudpSessionError::MissingNewDestination);
-        }
+        } else {
+            self.destination
+        };
         if !packet.payload.is_empty() {
-            let destination = self.destination;
             let sent = match self.egress_socket(destination).await? {
                 Some(socket) => match socket.send_to(&packet.payload, destination).await {
                     Ok(_) => true,
@@ -649,6 +671,8 @@ impl<'a> XudpDirectAssociation<'a> {
                 self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
             }
         }
+        // A failed second-family reservation leaves the previous target intact.
+        self.destination = destination;
         self.last_activity = now;
         Ok(())
     }
@@ -660,9 +684,13 @@ impl<'a> XudpDirectAssociation<'a> {
         output: &mut Vec<u8>,
         now: Instant,
     ) -> Result<usize, XudpSessionError> {
-        let (n, from) = recv_either(self.v4.as_ref(), self.v6.as_ref(), buf)
-            .await
-            .map_err(XudpSessionError::Io)?;
+        let (n, from) = recv_either(
+            self.v4.as_ref().map(|slot| &slot.socket),
+            self.v6.as_ref().map(|slot| &slot.socket),
+            buf,
+        )
+        .await
+        .map_err(XudpSessionError::Io)?;
         // Preserve peer address in the Keep frame so multi-address sessions work.
         let dest = Destination::from(from);
         output.clear();
@@ -695,6 +723,8 @@ pub struct XudpNxrAssociation<'a> {
     last_uplink_destination: Destination,
     /// Uplink frame storage reused for every datagram and the final CLOSE.
     uplink_wire: Vec<u8>,
+    /// Left set if a DATA write fails or is cancelled after a possible prefix.
+    uplink_incomplete: bool,
     /// Downlink stream bytes; frames are decoded in place from
     /// `inbound_buf[inbound_start..]` and the consumed prefix is compacted
     /// once before each read.
@@ -733,6 +763,7 @@ impl<'a> XudpNxrAssociation<'a> {
             seq_in: NxrUdpSeq::new(),
             last_uplink_destination: destination.clone(),
             uplink_wire: Vec::new(),
+            uplink_incomplete: false,
             inbound_buf: Vec::new(),
             inbound_start: 0,
             global_lease,
@@ -761,6 +792,9 @@ impl<'a> XudpNxrAssociation<'a> {
         authorized_destination: Option<&Destination>,
         now: Instant,
     ) -> Result<(), XudpSessionError> {
+        if self.uplink_incomplete {
+            return Err(XudpSessionError::Io(std::io::ErrorKind::BrokenPipe.into()));
+        }
         match packet.status {
             XudpSessionStatus::End | XudpSessionStatus::KeepAlive => {
                 self.last_activity = now;
@@ -796,10 +830,15 @@ impl<'a> XudpNxrAssociation<'a> {
                 &mut self.uplink_wire,
             )
             .map_err(XudpSessionError::NxrCarrier)?;
-            self.stream
-                .write_all(&self.uplink_wire)
-                .await
-                .map_err(XudpSessionError::Io)?;
+            self.uplink_incomplete = true;
+            write_nxr_udp_frame(
+                &mut self.stream,
+                &self.uplink_wire,
+                crate::io_activity::WRITE_STALL_TIMEOUT,
+            )
+            .await
+            .map_err(XudpSessionError::Io)?;
+            self.uplink_incomplete = false;
             if !packet.payload.is_empty() {
                 self.uplink_datagrams = self.uplink_datagrams.saturating_add(1);
             }
@@ -848,7 +887,10 @@ impl<'a> XudpNxrAssociation<'a> {
     }
 
     pub async fn close(mut self, now: Instant) {
-        if let Ok(seq) = self.seq_out.next_out()
+        // Never append CLOSE to a possibly incomplete DATA frame or wait
+        // for a second stall window on an already failed write.
+        if !self.uplink_incomplete
+            && let Ok(seq) = self.seq_out.next_out()
             && encode_frame(
                 &self.session,
                 DIR_LINE_TO_LANDING,
@@ -860,11 +902,17 @@ impl<'a> XudpNxrAssociation<'a> {
             )
             .is_ok()
         {
-            let _ = self.stream.write_all(&self.uplink_wire).await;
+            let _ = write_nxr_udp_frame(
+                &mut self.stream,
+                &self.uplink_wire,
+                crate::io_activity::WRITE_STALL_TIMEOUT,
+            )
+            .await;
         }
         let _ = self.stream.shutdown().await;
         if let Some(lease) = self.global_lease {
-            lease.release(now);
+            // A blocked CLOSE can outlast the entire GlobalID grace period.
+            lease.release(now.max(Instant::now()));
         }
     }
 }
@@ -1072,6 +1120,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_socket_reserves_before_bind_and_rolls_back_on_failure() {
+        let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = occupied.local_addr().unwrap();
+        let budget = FdBudget::new(1);
+        let held = budget.try_acquire(1).unwrap();
+        assert!(matches!(
+            DirectSocket::bind(address, &budget).await,
+            Err(XudpSessionError::FdBudgetExhausted)
+        ));
+        assert!(!udp_route_available(address.ip(), &budget));
+        assert_eq!(budget.denials(), 2);
+        drop(held);
+        assert!(matches!(
+            DirectSocket::bind(address, &budget).await,
+            Err(XudpSessionError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse
+        ));
+        assert!(udp_route_available(address.ip(), &budget));
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_open_denial_and_cancelled_receive_release_all_ownership() {
+        let globals = XudpGlobalMap::new();
+        let budget = FdBudget::new(1);
+        let dest = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), 9);
+        let open = || {
+            XudpDirectAssociation::open(
+                &dest,
+                Some([3; 8]),
+                [3; 16],
+                &globals,
+                &budget,
+                Instant::now(),
+                None,
+            )
+        };
+        let held = budget.try_acquire(1).unwrap();
+        assert!(matches!(
+            open().await,
+            Err(XudpSessionError::FdBudgetExhausted)
+        ));
+        drop(held);
+        globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE);
+        assert!(globals.is_empty());
+
+        let mut assoc = open().await.unwrap();
+        let mut pending = Box::pin(async move {
+            assoc
+                .recv_downlink_frame(&mut [0; 64], &mut Vec::new(), Instant::now())
+                .await
+        });
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
+        assert_eq!(budget.in_use(), 1);
+        drop(pending);
+        assert_eq!(budget.in_use(), 0);
+        globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE);
+        assert!(globals.is_empty());
+        open().await.unwrap().close(Instant::now());
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.peak_in_use(), 1);
+        assert_eq!(budget.underflows(), 0);
+    }
+
+    #[tokio::test]
     async fn direct_udp_echo_round_trip() {
         let echo = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -1079,9 +1193,10 @@ mod tests {
         let echo_addr = echo.local_addr().unwrap();
         let dest = Destination::from(echo_addr);
         let globals = XudpGlobalMap::new();
+        let budget = FdBudget::new(1);
         let now = Instant::now();
         let mut assoc =
-            XudpDirectAssociation::open(&dest, Some([9; 8]), [9; 16], &globals, now, None)
+            XudpDirectAssociation::open(&dest, Some([9; 8]), [9; 16], &globals, &budget, now, None)
                 .await
                 .unwrap();
 
@@ -1150,16 +1265,31 @@ mod tests {
         let dest4 = Destination::from(echo4.local_addr().unwrap());
         let dest6 = Destination::from(echo6.local_addr().unwrap());
         let globals = XudpGlobalMap::new();
+        let budget = FdBudget::new(2);
         let mut assoc = XudpDirectAssociation::open(
             &dest4,
             Some([7; 8]),
             [7; 16],
             &globals,
+            &budget,
             Instant::now(),
             None,
         )
         .await
         .unwrap();
+        assert_eq!(budget.in_use(), 1);
+        let held = budget.try_acquire(1).unwrap();
+        let denied = keep_to(&dest6, b"denied");
+        assert!(matches!(
+            assoc
+                .handle_uplink_packet(&denied, Some(&dest6), Instant::now())
+                .await,
+            Err(XudpSessionError::FdBudgetExhausted)
+        ));
+        assert_eq!(assoc.destination(), echo4.local_addr().unwrap());
+        assert_eq!(assoc.uplink_datagrams(), 0);
+        drop(held);
+        assert_eq!(budget.in_use(), 1);
         let mut buf = [0_u8; 64];
         for (round, (dest, echo)) in [(&dest4, &echo4), (&dest6, &echo6), (&dest4, &echo4)]
             .into_iter()
@@ -1171,6 +1301,7 @@ mod tests {
                 .handle_uplink_packet(&packet, packet.destination.as_ref(), Instant::now())
                 .await
                 .expect("cross-family Keep rewrite must not fail the association");
+            assert_eq!(budget.in_use(), if round == 0 { 1 } else { 2 });
             let (n, from) = echo.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], payload.as_bytes());
             echo.send_to(payload.as_bytes(), from).await.unwrap();
@@ -1186,6 +1317,10 @@ mod tests {
         assert_eq!(assoc.downlink_datagrams(), 3);
         assert_eq!(assoc.dropped_datagrams(), 0);
         assoc.close(Instant::now());
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.peak_in_use(), 2);
+        assert_eq!(budget.denials(), 1);
+        assert_eq!(budget.underflows(), 0);
     }
 
     /// A datagram the host cannot route is UDP loss, not a session failure:
@@ -1197,6 +1332,7 @@ mod tests {
             .unwrap();
         let dest4 = Destination::from(echo4.local_addr().unwrap());
         let globals = XudpGlobalMap::new();
+        let budget = FdBudget::new(2);
         // LANDING-style IPv4 bind address; 2001:db8::/32 is documentation
         // space: unroutable on IPv4-only hosts (`ENETUNREACH`) and silently
         // lost elsewhere. Either way the association must survive.
@@ -1205,6 +1341,7 @@ mod tests {
             None,
             [8; 16],
             &globals,
+            &budget,
             Instant::now(),
             Some(IpAddr::from([127, 0, 0, 1])),
         )
@@ -1272,10 +1409,18 @@ mod tests {
             .unwrap();
         let dest = Destination::from(echo.local_addr().unwrap());
         let globals = XudpGlobalMap::new();
-        let mut assoc =
-            XudpDirectAssociation::open(&dest, None, [2; 16], &globals, Instant::now(), None)
-                .await
-                .unwrap();
+        let budget = FdBudget::new(1);
+        let mut assoc = XudpDirectAssociation::open(
+            &dest,
+            None,
+            [2; 16],
+            &globals,
+            &budget,
+            Instant::now(),
+            None,
+        )
+        .await
+        .unwrap();
         let blocked = Destination::new(Address::Ipv4(Ipv4Addr::new(10, 0, 0, 1)), 9);
         let packet = {
             let mut wire = Vec::new();
@@ -1334,19 +1479,22 @@ mod tests {
             .unwrap();
         let dest = Destination::from(echo.local_addr().unwrap());
         let globals = XudpGlobalMap::new();
+        let budget = FdBudget::new(1);
         let now = Instant::now();
         let gid = [7_u8; 8];
-        let assoc = XudpDirectAssociation::open(&dest, Some(gid), [7; 16], &globals, now, None)
-            .await
-            .unwrap();
+        let assoc =
+            XudpDirectAssociation::open(&dest, Some(gid), [7; 16], &globals, &budget, now, None)
+                .await
+                .unwrap();
         assert_eq!(globals.len(), 1);
         // close marks the GlobalID expired; purge drops it (control-EOF / cancel path).
         assoc.close(now);
         globals.purge(now + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
         assert_eq!(globals.len(), 0);
-        let again = XudpDirectAssociation::open(&dest, Some(gid), [7; 16], &globals, now, None)
-            .await
-            .unwrap();
+        let again =
+            XudpDirectAssociation::open(&dest, Some(gid), [7; 16], &globals, &budget, now, None)
+                .await
+                .unwrap();
         assert_eq!(globals.len(), 1);
         again.close(now);
     }
@@ -1468,6 +1616,7 @@ mod tests {
             seq_in: NxrUdpSeq::new(),
             last_uplink_destination: source.clone(),
             uplink_wire: Vec::new(),
+            uplink_incomplete: false,
             inbound_buf: Vec::new(),
             inbound_start: 0,
             global_lease: None,
@@ -1503,6 +1652,106 @@ mod tests {
             Err(XudpSessionError::NxrCarrier(NxrUdpError::Sequence))
         ));
         assert_eq!(assoc.downlink_datagrams(), 1);
+    }
+
+    async fn blocked_nxr_carrier(send_data: bool) {
+        use crate::{io_activity::WRITE_STALL_TIMEOUT, protocol::nxr::NxrKey};
+        use tokio::{net::TcpSocket, time};
+
+        // Constrain both windows before connect, then leave LANDING unread.
+        let listener = TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(4096).unwrap();
+        listener.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        let line = socket
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_landing, _) = listener.accept().await.unwrap();
+        line.writable().await.unwrap();
+        let mut queued = 0;
+        loop {
+            match line.try_write(&[0x42; 8192]) {
+                Ok(n) => {
+                    queued += n;
+                    assert!(n != 0 && queued < 1024 * 1024);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill carrier: {error}"),
+            }
+        }
+        assert!(queued > 0);
+        let budget = crate::transport::FdBudget::new(4);
+        let globals = XudpGlobalMap::new();
+        let now = Instant::now();
+        let mut association = XudpNxrAssociation {
+            stream: line,
+            _permit: OutboundPermit::for_test(budget.try_acquire(1).unwrap()),
+            session: NxrUdpSessionKey::derive(&NxrKey::new([0x44; 32]), b"stall"),
+            seq_out: NxrUdpSeq::new(),
+            seq_in: NxrUdpSeq::new(),
+            last_uplink_destination: Destination::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 53))),
+            uplink_wire: Vec::new(),
+            uplink_incomplete: false,
+            inbound_buf: Vec::new(),
+            inbound_start: 0,
+            global_lease: Some(globals.acquire([1; 8], [2; 16], now).unwrap()),
+            last_activity: now,
+            uplink_datagrams: 0,
+            downlink_datagrams: 0,
+        };
+        time::pause();
+        let started = time::Instant::now();
+        time::timeout(WRITE_STALL_TIMEOUT + Duration::from_secs(1), async {
+            if send_data {
+                let packet = XudpPacket {
+                    session_id: 0,
+                    status: XudpSessionStatus::Keep,
+                    option: crate::protocol::vless::XudpOption::DATA,
+                    destination: None,
+                    global_id: None,
+                    payload: vec![0x5a; 1200],
+                };
+                assert!(matches!(
+                    association.handle_uplink_packet(&packet, None, now).await,
+                    Err(XudpSessionError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+                ));
+                assert_eq!(association.uplink_datagrams(), 0);
+                assert!(matches!(
+                    association.handle_uplink_packet(&packet, None, now).await,
+                    Err(XudpSessionError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+                ));
+            }
+            // A CLOSE can take longer than a full grace period. Model a
+            // stale close-start timestamp independently of Tokio's clock.
+            association.close(now - XUDP_ASSOCIATION_IDLE).await;
+        })
+        .await
+        .expect("DATA and cleanup must not wait through two stall windows");
+        assert!(started.elapsed() >= WRITE_STALL_TIMEOUT);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+        assert!(matches!(
+            globals.acquire([1; 8], [3; 16], Instant::now()),
+            Err(XudpSessionError::AssociationConflict)
+        ));
+        let later = Instant::now() + XUDP_ASSOCIATION_IDLE;
+        globals
+            .acquire([1; 8], [3; 16], later)
+            .unwrap()
+            .release(later);
+    }
+
+    #[tokio::test]
+    async fn nxr_stalled_data_releases_carrier_without_appending_close() {
+        blocked_nxr_carrier(true).await;
+    }
+
+    #[tokio::test]
+    async fn nxr_stalled_close_releases_carrier() {
+        blocked_nxr_carrier(false).await;
     }
 
     #[test]
@@ -1544,6 +1793,7 @@ mod tests {
                 53,
             ))),
             uplink_wire: Vec::new(),
+            uplink_incomplete: false,
             inbound_buf: Vec::new(),
             inbound_start: 0,
             global_lease: None,
@@ -1632,6 +1882,7 @@ mod tests {
             seq_in: NxrUdpSeq::new(),
             last_uplink_destination: source.clone(),
             uplink_wire: Vec::new(),
+            uplink_incomplete: false,
             inbound_buf: Vec::new(),
             inbound_start: 0,
             global_lease: None,

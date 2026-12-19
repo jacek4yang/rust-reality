@@ -34,6 +34,7 @@ use rust_reality::server::xudp::{
     XudpGlobalMap, XudpOutboundUnsupported, XudpRouteClass, XudpSessionError,
     authorize_xudp_egress, drain_xudp_frames, require_direct_xudp_landward,
 };
+use rust_reality::transport::FdBudget;
 use tokio::net::UdpSocket;
 
 fn dest_ip(ip: [u8; 4], port: u16) -> Destination {
@@ -66,10 +67,18 @@ async fn downlink_peer_cannot_replace_the_authorized_uplink_destination() {
     let allowed_addr = allowed.local_addr().unwrap();
     let dest = dest_ip([127, 0, 0, 1], allowed_addr.port());
     let globals = XudpGlobalMap::new();
-    let mut association =
-        XudpDirectAssociation::open(&dest, None, [0x42; 16], &globals, Instant::now(), None)
-            .await
-            .unwrap();
+    let budget = FdBudget::new(1);
+    let mut association = XudpDirectAssociation::open(
+        &dest,
+        None,
+        [0x42; 16],
+        &globals,
+        &budget,
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap();
     association
         .handle_uplink_packet(
             &packet_new(&dest, b"open", None),
@@ -148,12 +157,14 @@ async fn rewrite_direct_to_block_rejects_and_sends_zero_datagrams() {
     let forbidden_dest = dest_ip([127, 0, 0, 1], forbidden_addr.port());
 
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let owner = [0x11; 16];
     let mut assoc = XudpDirectAssociation::open(
         &allowed_dest,
         Some([1; 8]),
         owner,
         &globals,
+        &budget,
         Instant::now(),
         None,
     )
@@ -335,11 +346,12 @@ async fn association_cancel_then_recover_same_global_id() {
         .unwrap();
     let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let owner = [0x77; 16];
     let gid = [0x77_u8; 8];
     let now = Instant::now();
 
-    let assoc = XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, now, None)
+    let assoc = XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, &budget, now, None)
         .await
         .unwrap();
     assert_eq!(globals.len(), 1);
@@ -348,9 +360,10 @@ async fn association_cancel_then_recover_same_global_id() {
     globals.purge(now + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
     assert_eq!(globals.len(), 0);
 
-    let mut again = XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, now, None)
-        .await
-        .unwrap();
+    let mut again =
+        XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, &budget, now, None)
+            .await
+            .unwrap();
     let open = packet_new(&dest, b"recovered", Some(gid));
     again
         .handle_uplink_packet(&open, Some(&dest), Instant::now())
@@ -366,18 +379,22 @@ async fn association_cancel_then_recover_same_global_id() {
 #[tokio::test]
 async fn dropped_association_releases_global_id_without_explicit_close() {
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let dest = dest_ip([127, 0, 0, 1], 9);
     let association = XudpDirectAssociation::open(
         &dest,
         Some([0x91; 8]),
         [0x91; 16],
         &globals,
+        &budget,
         Instant::now(),
         None,
     )
     .await
     .unwrap();
+    assert_eq!(budget.in_use(), 1);
     drop(association);
+    assert_eq!(budget.in_use(), 0);
     globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
     assert!(
         globals.is_empty(),
@@ -390,7 +407,6 @@ async fn failed_nxr_open_releases_global_id() {
     use rust_reality::{
         runtime::policy::DirectBarrierPolicy,
         server::{outbound::OutboundRegistry, xudp::XudpNxrAssociation},
-        transport::FdBudget,
     };
 
     let outbounds = OutboundRegistry::new(
@@ -424,17 +440,34 @@ async fn failed_nxr_open_releases_global_id() {
 #[tokio::test]
 async fn closing_one_same_owner_association_keeps_the_other_global_id_live() {
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(2);
     let dest = dest_ip([127, 0, 0, 1], 9);
     let now = Instant::now();
-    let first =
-        XudpDirectAssociation::open(&dest, Some([0x93; 8]), [0x93; 16], &globals, now, None)
-            .await
-            .unwrap();
-    let second =
-        XudpDirectAssociation::open(&dest, Some([0x93; 8]), [0x93; 16], &globals, now, None)
-            .await
-            .unwrap();
+    let first = XudpDirectAssociation::open(
+        &dest,
+        Some([0x93; 8]),
+        [0x93; 16],
+        &globals,
+        &budget,
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    let second = XudpDirectAssociation::open(
+        &dest,
+        Some([0x93; 8]),
+        [0x93; 16],
+        &globals,
+        &budget,
+        now,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(budget.in_use(), 2);
     first.close(now);
+    assert_eq!(budget.in_use(), 1);
     let after_grace = now + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1);
     globals.purge(after_grace);
     assert_eq!(
@@ -448,6 +481,7 @@ async fn closing_one_same_owner_association_keeps_the_other_global_id_live() {
             Some([0x93; 8]),
             [0x94; 16],
             &globals,
+            &budget,
             after_grace,
             None,
         )
@@ -455,6 +489,7 @@ async fn closing_one_same_owner_association_keeps_the_other_global_id_live() {
         Err(XudpSessionError::AssociationConflict)
     ));
     second.close(after_grace);
+    assert_eq!(budget.in_use(), 0);
     globals.purge(after_grace + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
     assert!(globals.is_empty());
 }
@@ -500,10 +535,18 @@ async fn fail_detection_demo_unauthorized_rewrite_gate() {
         .unwrap();
     let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
     let globals = XudpGlobalMap::new();
-    let mut assoc =
-        XudpDirectAssociation::open(&dest, None, [0xFD; 16], &globals, Instant::now(), None)
-            .await
-            .unwrap();
+    let budget = FdBudget::new(1);
+    let mut assoc = XudpDirectAssociation::open(
+        &dest,
+        None,
+        [0xFD; 16],
+        &globals,
+        &budget,
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap();
     let blocked = dest_ip([203, 0, 113, 1], 9); // TEST-NET-3
     let rewrite = packet_keep_rewrite(&blocked, b"should-not-leave");
     assert!(rewrite.destination.is_some());
@@ -584,16 +627,19 @@ async fn association_resource_recovery_after_repeated_fault_cycles() {
         .unwrap();
     let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let owner = [0xA1; 16];
     let cycles = 8usize;
     for i in 0..cycles {
         let mut gid = [0xA1_u8; 8];
         gid[7] = i as u8;
         let now = Instant::now();
-        let mut assoc = XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, now, None)
-            .await
-            .unwrap();
+        let mut assoc =
+            XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, &budget, now, None)
+                .await
+                .unwrap();
         assert_eq!(globals.len(), 1, "cycle {i}: one live association");
+        assert_eq!(budget.in_use(), 1);
         let open = packet_new(&dest, b"pulse", Some(gid));
         assoc
             .handle_uplink_packet(&open, Some(&dest), Instant::now())
@@ -607,7 +653,10 @@ async fn association_resource_recovery_after_repeated_fault_cycles() {
         assoc.close(Instant::now());
         globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
         assert_eq!(globals.len(), 0, "cycle {i}: recovered to empty map");
+        assert_eq!(budget.in_use(), 0);
     }
+    assert_eq!(budget.peak_in_use(), 1);
+    assert_eq!(budget.underflows(), 0);
     eprintln!("association_resource_recovery_after_repeated_fault_cycles PASS (cycles={cycles})");
 }
 
@@ -653,11 +702,13 @@ async fn rewrite_cross_outbound_direct_landward_rejects_nxr_handoff() {
         .unwrap();
     let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let mut assoc = XudpDirectAssociation::open(
         &dest,
         Some([0xC0; 8]),
         [0xC0; 16],
         &globals,
+        &budget,
         Instant::now(),
         None,
     )
@@ -746,12 +797,20 @@ async fn reload_retirement_does_not_widen_in_flight_authority() {
         .unwrap();
     let dest = dest_ip([127, 0, 0, 1], echo.local_addr().unwrap().port());
     let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(1);
     let owner = [0xD1; 16];
     let gid = [0xD1; 8];
-    let mut assoc =
-        XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, Instant::now(), None)
-            .await
-            .unwrap();
+    let mut assoc = XudpDirectAssociation::open(
+        &dest,
+        Some(gid),
+        owner,
+        &globals,
+        &budget,
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap();
     let open = packet_new(&dest, b"gen1", Some(gid));
     assoc
         .handle_uplink_packet(&open, Some(&dest), Instant::now())
@@ -773,10 +832,17 @@ async fn reload_retirement_does_not_widen_in_flight_authority() {
     assoc.close(Instant::now());
     globals.purge(Instant::now() + XUDP_ASSOCIATION_IDLE + Duration::from_secs(1));
     assert_eq!(globals.len(), 0);
-    let mut again =
-        XudpDirectAssociation::open(&dest, Some(gid), owner, &globals, Instant::now(), None)
-            .await
-            .unwrap();
+    let mut again = XudpDirectAssociation::open(
+        &dest,
+        Some(gid),
+        owner,
+        &globals,
+        &budget,
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap();
     let reopen = packet_new(&dest, b"gen2", Some(gid));
     again
         .handle_uplink_packet(&reopen, Some(&dest), Instant::now())

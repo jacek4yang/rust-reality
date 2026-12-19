@@ -98,11 +98,9 @@ impl VisionHandler {
             } else {
                 route.resolved_ips()
             };
-        let resolved = if let Some(ip) = preferred_udp_egress_ip(
-            capability,
-            resolved_ips,
-            crate::server::xudp::udp_route_available,
-        ) {
+        let resolved = if let Some(ip) = preferred_udp_egress_ip(capability, resolved_ips, |ip| {
+            crate::server::xudp::udp_route_available(ip, self.relay.fd_budget())
+        }) {
             Destination::from(std::net::SocketAddr::new(ip, dest.port()))
         } else {
             dest.clone()
@@ -218,6 +216,7 @@ impl VisionHandler {
                     packet.global_id,
                     *user_id.as_bytes(),
                     globals,
+                    self.relay.fd_budget(),
                     now,
                     None,
                 )
