@@ -212,13 +212,41 @@ impl<'a> Receiver<'a> {
     }
 }
 
+/// Immutable packet information for replies from one local address.
+/// Each send supplies the current peer and borrows this storage synchronously.
+pub struct ReplySource {
+    ip: IpAddr,
+    control: Control,
+}
+
+impl ReplySource {
+    /// Prepare the local source selected by an authenticated OPEN.
+    #[must_use]
+    pub fn new(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            control: Control::source(ip),
+        }
+    }
+
+    /// Local destination required on subsequent incoming packets.
+    #[must_use]
+    pub const fn ip(&self) -> IpAddr {
+        self.ip
+    }
+}
+
 /// Send one datagram from the address selected on receipt of the OPEN.
 ///
 /// # Errors
 /// Returns the kernel error, including EMSGSIZE for path MTU feedback.
-pub fn send(fd: impl AsFd, peer: SocketAddr, local: IpAddr, bytes: &[u8]) -> Result<usize, Errno> {
+pub fn send(
+    fd: impl AsFd,
+    peer: SocketAddr,
+    local: &ReplySource,
+    bytes: &[u8],
+) -> Result<usize, Errno> {
     let address = SocketAddrAny::from(peer);
-    let mut control = Control::source(local);
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
         iov_len: bytes.len(),
@@ -229,8 +257,9 @@ pub fn send(fd: impl AsFd, peer: SocketAddr, local: IpAddr, bytes: &[u8]) -> Res
     msg.msg_namelen = address.addr_len();
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ptr::from_mut(&mut control).cast();
-    msg.msg_controllen = control.header.cmsg_len as _;
+    // sendmsg reads the control message despite the mutable C field type.
+    msg.msg_control = ptr::from_ref(&local.control).cast_mut().cast();
+    msg.msg_controllen = local.control.header.cmsg_len as _;
     // SAFETY: sendmsg only reads these buffers for the duration of the call.
     // All pointers reference live storage with their actual initialized lengths.
     let n = unsafe {
@@ -265,14 +294,29 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_wildcard_preserves_secondary_source_across_peer_changes() {
+        check_reply_source(
+            Ipv4Addr::UNSPECIFIED.into(),
+            Ipv4Addr::new(127, 0, 0, 2).into(),
+        );
+    }
+
+    #[test]
     fn ipv6_wildcard_reports_destination_and_preserves_source() {
-        let listener = bind_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).unwrap();
-        let listener = UdpSocket::from(listener);
-        let peer = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        peer.set_read_timeout(Some(core::time::Duration::from_secs(2)))
-            .unwrap();
-        peer.connect((Ipv6Addr::LOCALHOST, listener.local_addr().unwrap().port()))
-            .unwrap();
+        check_reply_source(Ipv6Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into());
+    }
+
+    fn check_reply_source(bind: IpAddr, destination: IpAddr) {
+        let listener = UdpSocket::from(bind_listener(SocketAddr::new(bind, 0)).unwrap());
+        let connect = || {
+            let peer = UdpSocket::bind((bind, 0)).unwrap();
+            peer.set_read_timeout(Some(core::time::Duration::from_secs(2)))
+                .unwrap();
+            peer.connect((destination, listener.local_addr().unwrap().port()))
+                .unwrap();
+            peer
+        };
+        let peer = connect();
         let receiver = Receiver::new(&listener).unwrap();
         peer.send(b"too-long").unwrap();
         assert_eq!(receiver.recv(&mut [0; 1]), Err(Errno::MSGSIZE));
@@ -282,9 +326,16 @@ mod tests {
         assert_eq!(size, 4);
         assert_eq!(&buf, b"ping");
         assert_eq!(addr, peer.local_addr().unwrap());
-        assert_eq!(local, IpAddr::V6(Ipv6Addr::LOCALHOST));
-        assert_eq!(send(&listener, addr, local, b"pong"), Ok(4));
-        assert_eq!(peer.recv(&mut buf).unwrap(), 4);
-        assert_eq!(&buf, b"pong");
+        assert_eq!(local, destination);
+        let source = ReplySource::new(local);
+        assert_eq!(source.ip(), destination);
+        let rebound = connect();
+        // Connected sockets accept only replies from the selected IP and port.
+        for client in [&peer, &rebound, &peer] {
+            let remote = client.local_addr().unwrap();
+            assert_eq!(send(&listener, remote, &source, b"pong"), Ok(4));
+            assert_eq!(client.recv(&mut buf).unwrap(), 4);
+            assert_eq!(&buf, b"pong");
+        }
     }
 }

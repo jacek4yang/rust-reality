@@ -4,7 +4,7 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 
@@ -21,11 +21,11 @@ const MAX_SEND_ATTEMPTS: usize = 4;
 
 /// Where a sealed packet goes: the connected peer (LINE) or an explicit
 /// address on a shared listener socket (LANDING).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Target {
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
     Connected,
     /// For a wildcard listener, send from the OPEN's local address.
-    To(SocketAddr, Option<IpAddr>),
+    To(SocketAddr, Option<&'a rr_linux::udp::ReplySource>),
 }
 
 /// Only the caller's reusable buffer is borrowed. LANDING can release its
@@ -71,7 +71,7 @@ pub(crate) fn bind_dont_fragment(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket)
 }
 
-fn kernel_limit(socket: &UdpSocket, target: Target, ipv6: bool) -> Option<usize> {
+fn kernel_limit(socket: &UdpSocket, target: Target<'_>, ipv6: bool) -> Option<usize> {
     match target {
         Target::Connected => rr_linux::socket::udp_path_mtu(socket, ipv6)
             .ok()
@@ -95,7 +95,7 @@ fn is_too_big(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rr_linux::Errno::MSGSIZE.raw_os_error())
 }
 
-pub(super) async fn send(socket: &UdpSocket, target: Target, bytes: &[u8]) -> io::Result<()> {
+pub(super) async fn send(socket: &UdpSocket, target: Target<'_>, bytes: &[u8]) -> io::Result<()> {
     let written = match target {
         Target::Connected => socket.send(bytes).await?,
         Target::To(address, None) => socket.send_to(bytes, address).await?,
@@ -170,7 +170,7 @@ impl ChannelEndpoint {
     pub(super) async fn send_datagram(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         address: SocketAddr,
         payload: &[u8],
         plain: &mut Vec<u8>,
@@ -210,7 +210,7 @@ impl ChannelEndpoint {
         ))
     }
 
-    fn send_too_big(&mut self, socket: &UdpSocket, target: Target, attempted: usize) {
+    fn send_too_big(&mut self, socket: &UdpSocket, target: Target<'_>, attempted: usize) {
         self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
         let kernel = kernel_limit(socket, target, self.ipv6);
         self.pmtu.on_send_too_big(attempted, kernel);
@@ -240,7 +240,7 @@ impl ChannelEndpoint {
     async fn send_fragments(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         plain: &[u8],
         limit: usize,
         mut initial: Option<&mut Vec<Vec<u8>>>,
@@ -283,7 +283,7 @@ impl ChannelEndpoint {
     pub(crate) async fn send_control(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         packet_type: PacketType,
     ) -> io::Result<()> {
         self.channel
@@ -296,7 +296,7 @@ impl ChannelEndpoint {
     pub(crate) async fn poll_probe(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         now: Instant,
     ) -> io::Result<()> {
         let Some(probe) = self.pmtu.poll(now) else {

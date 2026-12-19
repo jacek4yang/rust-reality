@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use rr_linux::udp::ReplySource;
 use tokio::{
     net::UdpSocket,
     sync::{Mutex, watch},
@@ -93,7 +94,7 @@ struct Session {
     // use the local destination of the authenticated OPEN, even after LINE
     // changes its remote address through NAT rebinding.
     bind_ip: IpAddr,
-    reply_ip: Option<IpAddr>,
+    reply_source: Option<ReplySource>,
     last_activity: AtomicU64,
     epoch: Instant,
     uplink: AtomicU64,
@@ -131,6 +132,10 @@ impl Session {
         let last = Duration::from_millis(self.last_activity.load(Ordering::Relaxed));
         now.saturating_duration_since(self.epoch)
             .saturating_sub(last)
+    }
+
+    fn target(&self, peer: SocketAddr) -> Target<'_> {
+        Target::To(peer, self.reply_source.as_ref())
     }
 
     fn peer(&self) -> SocketAddr {
@@ -283,11 +288,7 @@ pub async fn run_landing_udp<P>(
             .lock()
             .await
             .endpoint
-            .send_control(
-                &socket,
-                Target::To(peer, session.reply_ip),
-                PacketType::Close,
-            )
+            .send_control(&socket, session.target(peer), PacketType::Close)
             .await;
     }
 }
@@ -313,9 +314,7 @@ async fn sweep_sessions(
             .is_some_and(|deadline| deadline <= now)
         {
             let peer = session.peer();
-            let _ = endpoint
-                .poll_probe(socket, Target::To(peer, session.reply_ip), now)
-                .await;
+            let _ = endpoint.poll_probe(socket, session.target(peer), now).await;
         }
     }
 }
@@ -345,7 +344,9 @@ async fn handle_packet<P>(
         return;
     };
     let existing = sessions.get(&session_id);
-    if existing.is_some_and(|session| session.reply_ip != reply_ip) {
+    if existing
+        .is_some_and(|session| session.reply_source.as_ref().map(ReplySource::ip) != reply_ip)
+    {
         stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -360,11 +361,7 @@ async fn handle_packet<P>(
                     .lock()
                     .await
                     .endpoint
-                    .send_control(
-                        socket,
-                        Target::To(peer, session.reply_ip),
-                        PacketType::OpenAck,
-                    )
+                    .send_control(socket, session.target(peer), PacketType::OpenAck)
                     .await;
             } else {
                 stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
@@ -418,7 +415,7 @@ async fn handle_packet<P>(
         }
         Received::ProbeReply(reply) => {
             // The sender was authenticated above, including a possible NAT rebind.
-            let _ = send(socket, Target::To(source, session.reply_ip), reply).await;
+            let _ = send(socket, session.target(source), reply).await;
         }
         Received::Close => {
             if let Some(session) = sessions.remove(&session_id) {
@@ -487,7 +484,7 @@ async fn open_session<P>(
         egress_v4: Mutex::new(None),
         egress_v6: Mutex::new(None),
         bind_ip,
-        reply_ip,
+        reply_source: reply_ip.map(ReplySource::new),
         last_activity: AtomicU64::new(0),
         epoch: now,
         uplink: AtomicU64::new(0),
@@ -502,11 +499,7 @@ async fn open_session<P>(
         .lock()
         .await
         .endpoint
-        .send_control(
-            socket,
-            Target::To(source, session.reply_ip),
-            PacketType::OpenAck,
-        )
+        .send_control(socket, session.target(source), PacketType::OpenAck)
         .await;
 }
 
@@ -583,7 +576,7 @@ async fn pump_downlink(
             endpoint
                 .send_datagram(
                     &channel,
-                    Target::To(peer, session.reply_ip),
+                    session.target(peer),
                     source,
                     &buffer[..length],
                     downlink,

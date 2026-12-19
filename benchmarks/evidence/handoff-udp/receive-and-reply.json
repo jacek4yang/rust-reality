@@ -1,0 +1,173 @@
+{
+  "parent": "70fb10f7025b851db14494c321fc96340fe941b4",
+  "source_sha256_concatenation": [
+    "crates/rr-linux/src/udp.rs",
+    "src/server/handoff/udp/endpoint.rs",
+    "src/server/handoff/udp/landing.rs",
+    "src/server/handoff/udp/line.rs"
+  ],
+  "profile": "B, S, C and T release, strip=none, debug=line-tables-only",
+  "rustc": "1.99.1 (58cf8f9c3)",
+  "kernel": "Linux 7.0.0-34-generic x86_64",
+  "cpu": "Intel Core i5-1240P",
+  "client_v241_sha256": "c793d7741bf99b9f502a473ac94e0f78480df210b55ef27827e193b0442789a1",
+  "scenario": "Local veth, one pinned core and 1 GiB per role. SOCKS5 UDP echo via Handoff. LINE and LANDING both use the variant. Destination egress uses the primary IP in all cases.",
+  "modes": {
+    "primary": "wildcard, primary IP",
+    "secondary": "wildcard, secondary IP",
+    "explicit": "bound to primary IP"
+  },
+  "variants": {
+    "V": "v2.4.1 published binary, same as client",
+    "B": "parent",
+    "S": "borrowed plaintext",
+    "C": "prepared source",
+    "T": "both"
+  },
+  "heap": "Separate LANDING allocation traces, counts by exact payload size for 1000 x 997 B then 1000 x 1252 B.",
+  "heap_driver_sha256": "c13c88cd202c6f175b8b1eda6baf5e5779ab26382173224029a2d927062ffb7e",
+  "binaries": {
+    "B": {
+      "session_allocation_bytes": 872,
+      "source_sha256": "fed6ed70bf14815e19d381a6d58a62b5a16fdece0acf2ec66131568033202190",
+      "sha256": "821be1b00b40d23dedf0bd80f4290e9c9e30be0b9b00daf8f1bf42adec7104af",
+      "landing_allocations": [1000, 1000],
+      "endpoint_send_text_bytes": 2273
+    },
+    "S": {
+      "session_allocation_bytes": 872,
+      "source_sha256": "77c19662e5e17e064b47f1523099e275a450c7a2c51f093c403b672dfe23297a",
+      "sha256": "68adafde5e1d15cbc7f03acbd8a84cf8b36872ed365cd72231906d7336cdd2a5",
+      "landing_allocations": [0, 0],
+      "endpoint_send_text_bytes": 2273
+    },
+    "C": {
+      "session_allocation_bytes": 920,
+      "source_sha256": "210e55562da137c8634cc56004d7bb966da42356157854128742615ed41b3a31",
+      "sha256": "2cc9c15a066c752c350bd9524de048aa8b3fad0a6ff1d973d3e5a4d2c830944b",
+      "landing_allocations": [1000, 1000],
+      "endpoint_send_text_bytes": 2027
+    },
+    "T": {
+      "session_allocation_bytes": 920,
+      "source_sha256": "8e3bdec0931182e54a91b5012066503ca561526dc9783dd477d3f3537b682431",
+      "sha256": "72a21830e633887439c53b8fa40147378f836753645cf26c966842a2c12b59c2",
+      "landing_allocations": [0, 0],
+      "endpoint_send_text_bytes": 2027
+    }
+  },
+  "method": "Balanced launch order. 1252 B. Per launch take median rate over three batches, p99 across their pooled RTTs and CPU per echo over both windows. Report medians across launches. Paired changes are median within-block percentages in the same column order, omitting launch count.",
+  "columns": [
+    "launches",
+    "window16_echoes_s",
+    "window16_p99_us",
+    "serial_echoes_s",
+    "serial_p99_us",
+    "line_cpu_us",
+    "landing_cpu_us"
+  ],
+  "sustained": {
+    "serial": 1024,
+    "window16": 32768,
+    "driver_sha256": "efa3e664453a718d78d4e5f10742a607ae3160f6c98dcc6834d84d7eec86f34f",
+    "sample_manifest_sha256": "254f5c25225acf80f75cf1e1cbf0f18549f65a89a4e51095057d830afd6c3c80",
+    "paired_median_percent": {
+      "primary_B_to_T": [1.475, -4.087, 0.616, 1.143, -0.42, -1.291],
+      "primary_S_to_T": [0.126, -5.413, -0.193, 1.837, -0.354, -0.149],
+      "primary_B_to_S": [1.125, 1.418, 0.797, 0.103, 0.078, -1.002],
+      "primary_B_to_C": [0.549, 2.659, -0.242, 0.594, -0.169, -0.793],
+      "secondary_B_to_T": [1.9, -4.95, 0.143, 3.637, -0.461, -0.998],
+      "secondary_S_to_T": [0.308, -9.568, 0.067, 4.021, -0.274, -0.295],
+      "secondary_B_to_S": [1.504, 5.616, 0.841, -0.44, -0.181, -0.667],
+      "secondary_B_to_C": [0.179, -0.262, 0.357, -0.473, 0.033, -0.352],
+      "explicit_B_to_T": [3.894, -19.233, 2.052, -26.143, -0.332, -2.367]
+    },
+    "launches": 56,
+    "received": 5683608,
+    "lost": 0,
+    "duplicates": 0,
+    "incorrect": 0,
+    "fd_baselines_restored": true,
+    "medians": {
+      "explicitB": [4, 56595.567, 357.319, 14858.434, 162.242, 15.592, 14.069],
+      "explicitT": [4, 63093.751, 281.986, 16756.806, 117.419, 14.596, 13.735],
+      "primaryB": [8, 61989.396, 276.331, 16988.766, 116.346, 14.598, 14.107],
+      "primaryC": [8, 62235.528, 290.317, 16842.971, 114.119, 14.577, 13.986],
+      "primaryS": [8, 62651.052, 286.392, 17093.424, 115.763, 14.598, 13.936],
+      "primaryT": [8, 62863.559, 266.707, 17081.892, 115.488, 14.54, 13.918],
+      "secondaryB": [4, 61785.845, 279.545, 16950.257, 114.532, 14.609, 14.086],
+      "secondaryC": [4, 61996.167, 281.307, 17153.261, 114.931, 14.592, 14.03],
+      "secondaryS": [4, 62766.39, 294.764, 17092.184, 114.741, 14.559, 13.983],
+      "secondaryT": [4, 62910.608, 265.426, 17116.765, 119.025, 14.516, 13.944]
+    }
+  },
+  "short_prototype": {
+    "note": "S and T used a separate downlink buffer per egress family. Replaced by one shared per session in sustained trials.",
+    "serial": 384,
+    "window16": 4096,
+    "S_sha256": "6d4db53783a2a7dfdb5ff9fbfab33f6a8d32aef9f402c84ff3d8e937f8b14fd6",
+    "T_sha256": "4cc430ae9b5273b5f9779570623bbe23f440a61968a967dd319cb87286d48379",
+    "S_source_sha256": "7e974d2afcbdb8a8c1fae988867ae65b07073294bba1bd330f53e1f8f53ebaaf",
+    "T_source_sha256": "27159002cb7f64f588f7aa260cfd1c00f6cfeb2bb0fc0d828636600f0ede09bd",
+    "driver_sha256": "5e463f7a835e77ef84c1192c6504b9e183d6427a44345a95dc01cc7979777b8a",
+    "sample_manifest_sha256": "6835965f32d5df5580e342b0a66afcf9a2c70f4153e7b8bf5c5733523654373f",
+    "paired_median_percent": {
+      "primary_B_to_T": [0.553, 2.566, -0.47, 7.362, -0.056, -0.904],
+      "primary_S_to_T": [-0.163, 7.0, 0.094, -3.904, -0.028, -0.18],
+      "primary_B_to_S": [0.61, 0.605, -0.201, 2.99, -0.028, -0.887],
+      "primary_B_to_C": [0.452, -4.383, 0.744, 9.701, -0.116, -0.234],
+      "secondary_B_to_T": [1.081, 0.853, 0.34, -7.13, 0.878, -0.007],
+      "secondary_S_to_T": [-0.593, -2.175, 0.494, -2.487, -0.029, -0.703],
+      "secondary_B_to_S": [1.094, 4.366, -0.15, -4.76, 0.156, -0.303],
+      "secondary_B_to_C": [-0.038, 2.668, -2.19, -1.815, 1.334, 0.653],
+      "explicit_B_to_T": [0.945, -5.985, 0.377, -15.549, -0.61, -2.151]
+    },
+    "launches": 56,
+    "received": 759192,
+    "lost": 0,
+    "duplicates": 0,
+    "incorrect": 0,
+    "fd_baselines_restored": true,
+    "medians": {
+      "explicitB": [4, 62318.33, 296.624, 17053.406, 117.085, 16.0, 15.582],
+      "explicitT": [4, 62929.061, 279.605, 17133.264, 119.18, 15.937, 15.26],
+      "primaryB": [8, 61640.352, 306.493, 16663.099, 119.124, 16.039, 15.928],
+      "primaryC": [8, 62137.474, 278.221, 16968.82, 131.765, 16.055, 15.864],
+      "primaryS": [8, 62179.898, 298.423, 16950.993, 123.286, 16.014, 15.789],
+      "primaryT": [8, 62297.371, 345.38, 16641.101, 127.63, 16.033, 15.768],
+      "secondaryB": [4, 61925.687, 275.188, 17010.211, 125.971, 15.83, 15.718],
+      "secondaryC": [4, 62212.849, 277.721, 16637.869, 124.404, 15.999, 15.761],
+      "secondaryS": [4, 62559.896, 282.086, 16905.09, 124.167, 15.969, 15.778],
+      "secondaryT": [4, 62574.52, 272.127, 17010.76, 123.376, 15.967, 15.715]
+    }
+  },
+  "latency_check": {
+    "serial": 16384,
+    "window16": 16384,
+    "driver_sha256": "f3236b0735fce4a2d3d794d922e84ca89e1cc4b56d51c267fa1abd1122439bd8",
+    "sample_manifest_sha256": "5ceb7031fdac8edf8ca905c0923da8ec622e3042b37ba98423d98fe69b9c8c8d",
+    "paired_median_percent": {
+      "primary_B_to_T": [-0.0, -1.031, -0.441, 11.326, -0.173, -1.252],
+      "primary_V_to_T": [0.547, -0.875, -1.289, 4.946, -0.59, 1.421],
+      "secondary_B_to_T": [0.981, -1.408, -0.026, -5.969, -0.734, -1.645],
+      "explicit_B_to_T": [0.263, -0.919, 0.925, -2.803, -0.625, -1.429]
+    },
+    "launches": 42,
+    "received": 4133682,
+    "lost": 0,
+    "duplicates": 0,
+    "incorrect": 0,
+    "fd_baselines_restored": true,
+    "medians": {
+      "explicitB": [4, 73243.389, 262.642, 17922.809, 71.053, 16.969, 15.795],
+      "explicitT": [4, 73414.868, 260.104, 18073.89, 67.755, 16.871, 15.553],
+      "primaryB": [6, 72304.911, 265.288, 17828.085, 69.173, 16.994, 16.063],
+      "primaryT": [6, 72497.192, 262.506, 17802.139, 76.994, 16.947, 15.863],
+      "primaryV": [6, 72404.313, 264.821, 17899.289, 67.998, 17.048, 15.632],
+      "secondaryB": [8, 72459.413, 272.439, 17750.164, 77.783, 17.088, 16.087],
+      "secondaryT": [8, 72807.429, 263.747, 17558.443, 85.404, 16.982, 15.857]
+    }
+  },
+  "sample_manifest": "SHA-256 over sorted sample names, each encoded as lowercase SHA-256, two spaces, basename and LF.",
+  "limits": "Synthetic single host. The first two sustained primary blocks overlap a tools build. The first two sustained explicit baseline launches also varied sharply. All blocks retained. Tail latency varies. No WAN or fleet speedup claim."
+}

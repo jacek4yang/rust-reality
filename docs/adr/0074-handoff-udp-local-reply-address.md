@@ -29,14 +29,20 @@ ancillary messages. Only rr-linux may use the existing no_std libc bindings
 for packet-info setsockopt, recvmsg, sendmsg and thread-local errno. rustix
 continues to own descriptor creation, address conversion and error types.
 Check socket family and protocol once. Reject missing, truncated or mismatched
-metadata. Use a single fixed-size control buffer on the stack and preserve
-EMSGSIZE for the existing path MTU controller. No per-peer listener, per-packet
-allocation, new wire field, authentication change or operator setting is
-required. Revisit the exception when rustix exposes both directions.
+metadata. Receive into a fixed-size control buffer on the stack. For replies,
+prepare one immutable control message per authenticated wildcard session.
+Each synchronous sendmsg borrows the message and supplies the current peer
+separately. No pointer survives the call. Preserve EMSGSIZE for the existing
+path MTU controller. This needs no per-peer listener, per-packet allocation,
+new wire field, authentication change or operator setting. Revisit the
+exception when rustix exposes both directions.
 
 ## Verification
 
 The wildcard regression tests in the Handoff UDP module use distinct local
 addresses on one port and check connected LINE delivery, OPEN retransmission,
 fragmentation, probes, NAT rebinding and shutdown. The rr-linux UDP tests
-exercise IPv6 packet information, truncated input and unsupported descriptors.
+reuse one reply source across changing IPv4 and IPv6 peers in their respective
+families and exercise truncated input and unsupported descriptors.
+The [packet path measurements](../../benchmarks/evidence/handoff-udp/receive-and-reply.json)
+record the per-session storage cost alongside the send and receive results.
