@@ -134,7 +134,9 @@ impl Session {
     }
 }
 
-type Sessions = Arc<StdMutex<HashMap<[u8; SESSION_ID_LEN], Arc<Session>>>>;
+// Only the listener owns the table. Egress pumps hold weak references to
+// individual sessions and never look up, insert, or remove an entry.
+type Sessions = HashMap<[u8; SESSION_ID_LEN], Arc<Session>>;
 
 /// Counters for tests and telemetry.
 #[derive(Default)]
@@ -229,7 +231,7 @@ pub async fn run_landing_udp<P>(
     let Ok(replay) = HandoffReplayCache::new(OPEN_REPLAY_CAPACITY, OPEN_REPLAY_RETENTION) else {
         return;
     };
-    let sessions: Sessions = Arc::new(StdMutex::new(HashMap::new()));
+    let mut sessions = Sessions::new();
     let mut buffer = vec![0_u8; 65_536];
     let mut sweep = time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -244,7 +246,7 @@ pub async fn run_landing_udp<P>(
             // A cooperative yield restarts this biased select at the top.
             // A continuously readable socket must not starve expiry or probes.
             deadline = sweep.tick() => {
-                sweep_sessions(&socket, &sessions, &stats, &logger).await;
+                sweep_sessions(&socket, &mut sessions, &stats, &logger).await;
                 // Give reads a turn even if a sweep took an entire period.
                 if deadline.elapsed() >= SWEEP_INTERVAL {
                     sweep.reset();
@@ -258,17 +260,13 @@ pub async fn run_landing_udp<P>(
                 };
                 let packet = &buffer[..length];
                 handle_packet(
-                    packet, source, &socket, bind_ip, reply_ip, &policy, &replay, &sessions,
+                    packet, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions,
                     &fd_budget, &stats, &logger,
                 ).await;
             }
         }
     }
-    let drained: Vec<_> = lock(&sessions)
-        .drain()
-        .map(|(_, session)| session)
-        .collect();
-    for session in drained {
+    for session in sessions.into_values() {
         session_ended(&logger, &session, HandoffUdpEndReason::Shutdown).await;
         let peer = session.peer();
         let _ = session
@@ -284,40 +282,27 @@ pub async fn run_landing_udp<P>(
     }
 }
 
-fn lock(
-    sessions: &Sessions,
-) -> std::sync::MutexGuard<'_, HashMap<[u8; SESSION_ID_LEN], Arc<Session>>> {
-    sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 async fn sweep_sessions(
     socket: &Arc<UdpSocket>,
-    sessions: &Sessions,
+    sessions: &mut Sessions,
     stats: &LandingUdpStats,
     logger: &Logger,
 ) {
     let now = Instant::now();
-    let snapshot: Vec<_> = lock(sessions)
-        .iter()
-        .map(|(id, session)| (*id, Arc::clone(session)))
-        .collect();
-    for (id, session) in snapshot {
-        if session.idle_for(now) >= LANDING_UDP_SESSION_IDLE {
-            if lock(sessions).remove(&id).is_some() {
-                stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
-                session_ended(logger, &session, HandoffUdpEndReason::Idle).await;
-            }
-            continue;
-        }
-        let peer = session.peer();
+    for (_, session) in
+        sessions.extract_if(|_, session| session.idle_for(now) >= LANDING_UDP_SESSION_IDLE)
+    {
+        stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
+        session_ended(logger, &session, HandoffUdpEndReason::Idle).await;
+    }
+    for session in sessions.values() {
         let mut endpoint = session.endpoint.lock().await;
         endpoint.expire(now);
         if endpoint
             .next_deadline(now)
             .is_some_and(|deadline| deadline <= now)
         {
+            let peer = session.peer();
             let _ = endpoint
                 .poll_probe(socket, Target::To(peer, session.reply_ip), now)
                 .await;
@@ -337,7 +322,7 @@ async fn handle_packet<P>(
     reply_ip: Option<IpAddr>,
     policy: &P,
     replay: &HandoffReplayCache,
-    sessions: &Sessions,
+    sessions: &mut Sessions,
     fd_budget: &FdBudget,
     stats: &Arc<LandingUdpStats>,
     logger: &Logger,
@@ -348,11 +333,8 @@ async fn handle_packet<P>(
         stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let existing = lock(sessions).get(&session_id).cloned();
-    if existing
-        .as_ref()
-        .is_some_and(|session| session.reply_ip != reply_ip)
-    {
+    let existing = sessions.get(&session_id);
+    if existing.is_some_and(|session| session.reply_ip != reply_ip) {
         stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -417,7 +399,7 @@ async fn handle_packet<P>(
     session.touch(now);
     match received {
         Received::Data(destination, payload) => {
-            let Some(egress) = egress_for(&session, destination, socket, fd_budget, stats).await
+            let Some(egress) = egress_for(session, destination, socket, fd_budget, stats).await
             else {
                 return;
             };
@@ -428,7 +410,7 @@ async fn handle_packet<P>(
             }
         }
         Received::Close => {
-            if lock(sessions).remove(&session_id).is_some() {
+            if let Some(session) = sessions.remove(&session_id) {
                 stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
                 session_ended(logger, &session, HandoffUdpEndReason::Close).await;
             }
@@ -449,8 +431,8 @@ async fn open_session<P>(
     reply_ip: Option<IpAddr>,
     policy: &P,
     replay: &HandoffReplayCache,
-    sessions: &Sessions,
-    stats: &Arc<LandingUdpStats>,
+    sessions: &mut Sessions,
+    stats: &LandingUdpStats,
 ) where
     P: Fn() -> Option<LandingUdpPolicy>,
 {
@@ -462,7 +444,7 @@ async fn open_session<P>(
         stats.refused_opens.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    if !policy.direct_egress || lock(sessions).len() >= MAX_LANDING_UDP_SESSIONS {
+    if !policy.direct_egress || sessions.len() >= MAX_LANDING_UDP_SESSIONS {
         stats.refused_opens.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -497,14 +479,9 @@ async fn open_session<P>(
         uplink: AtomicU64::new(0),
         downlink: AtomicU64::new(0),
     });
-    {
-        let mut map = lock(sessions);
-        if map.contains_key(&open.session_id) || map.len() >= MAX_LANDING_UDP_SESSIONS {
-            stats.refused_opens.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        map.insert(open.session_id, Arc::clone(&session));
-    }
+    // handle_packet already ruled out a retransmission under this same
+    // exclusive borrow of the table.
+    sessions.insert(open.session_id, Arc::clone(&session));
     stats.sessions_opened.fetch_add(1, Ordering::Relaxed);
     let _ = session
         .endpoint
@@ -570,7 +547,9 @@ async fn pump_downlink(
     channel: Arc<UdpSocket>,
     stats: Arc<LandingUdpStats>,
 ) {
-    let mut buffer = vec![0_u8; 65_536];
+    // recv_from truncates to the supplied buffer. Keep one extra byte so
+    // oversized datagrams cannot be mistaken for a full-length XUDP payload.
+    let mut buffer = vec![0_u8; MAX_UDP_PAYLOAD_LEN + 1];
     loop {
         let Ok((length, source)) = egress.socket.recv_from(&mut buffer).await else {
             continue;
@@ -608,11 +587,15 @@ mod tests {
     use super::*;
     use crate::{
         crypto::StaticX25519Key,
-        protocol::handoff::{HandoffPsk, udp::seal_open},
+        protocol::handoff::{
+            HandoffPsk,
+            udp::{UdpChannel, decode_data, seal_open},
+        },
     };
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn egress_permit_outlives_abort_until_pump_drops_socket() {
+    async fn loopback_session(
+        stats: &LandingUdpStats,
+    ) -> (Arc<UdpSocket>, Arc<Session>, UdpChannel) {
         let channel = Arc::new(
             UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -622,7 +605,7 @@ mod tests {
         let secret = StaticX25519Key::new(&[0x52; 32]);
         let psk = HandoffPsk::new([0x31; 32]);
         let mut packet = Vec::new();
-        seal_open(
+        let line = seal_open(
             &psk,
             &secret.public_key(),
             [0x0a; 16],
@@ -631,8 +614,7 @@ mod tests {
         )
         .expect("seal OPEN");
         let keys = HandoffLandingKeys::single(psk, secret);
-        let sessions = Sessions::default();
-        let stats = Arc::new(LandingUdpStats::default());
+        let mut sessions = Sessions::new();
         let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).expect("replay cache");
         open_session(
             &packet,
@@ -644,16 +626,89 @@ mod tests {
                 Some(LandingUdpPolicy {
                     keys: keys.clone(),
                     maximum_time_difference: 30,
-                    fixed_mtu: None,
+                    fixed_mtu: Some(9_000),
                     direct_egress: true,
                 })
             },
             &replay,
-            &sessions,
-            &stats,
+            &mut sessions,
+            stats,
         )
         .await;
-        let session = lock(&sessions).drain().next().expect("accepted OPEN").1;
+        let session = sessions.remove(&line.session_id()).expect("accepted OPEN");
+        (channel, session, line)
+    }
+
+    #[test]
+    fn sweep_reaps_only_idle_sessions_without_allocating_a_snapshot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let stats = LandingUdpStats::default();
+        let logger = Logger::new(&Default::default()).expect("logger");
+        let (channel, active, line) = runtime.block_on(loopback_session(&stats));
+        let (_, mut idle, other) = runtime.block_on(loopback_session(&stats));
+        Arc::get_mut(&mut idle).expect("sole owner").epoch -= LANDING_UDP_SESSION_IDLE;
+        let mut sessions =
+            Sessions::from([(line.session_id(), active), (other.session_id(), idle)]);
+        runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions.contains_key(&line.session_id()));
+        let measured = allocation_counter::measure(|| {
+            runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+        });
+        assert_eq!(measured.count_total, 0);
+        assert_eq!(stats.sessions_closed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_egress_datagrams_are_dropped_without_truncating_a_full_payload() {
+        let stats = Arc::new(LandingUdpStats::default());
+        let (channel, session, mut line) = loopback_session(&stats).await;
+        let origin = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("origin");
+        let source = origin.local_addr().expect("origin address");
+        let egress = egress_for(&session, source, &channel, &FdBudget::new(1), &stats)
+            .await
+            .expect("egress");
+        let address = egress.socket.local_addr().expect("egress address");
+        for length in [MAX_UDP_PAYLOAD_LEN + 1, 32_768] {
+            origin
+                .send_to(&vec![0xaa; length], address)
+                .await
+                .expect("oversized");
+        }
+        let full = vec![0xbb; MAX_UDP_PAYLOAD_LEN];
+        origin.send_to(&full, address).await.expect("at limit");
+
+        // The fixed loopback MTU fits the complete datagram in one DATA packet.
+        // Any truncated oversized reply would arrive before the valid marker.
+        let mut wire = vec![0; 9_000];
+        let mut plain = Vec::new();
+        for expected in [PacketType::OpenAck, PacketType::Data] {
+            let (length, _) = time::timeout(Duration::from_secs(2), channel.recv_from(&mut wire))
+                .await
+                .expect("downlink within deadline")
+                .expect("downlink");
+            assert_eq!(
+                line.open(&wire[..length], &mut plain).expect("open"),
+                expected
+            );
+        }
+        assert_eq!(
+            decode_data(&plain).expect("DATA"),
+            (source, full.as_slice())
+        );
+        assert_eq!(stats.downlink_datagrams.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn egress_permit_outlives_abort_until_pump_drops_socket() {
+        let stats = Arc::new(LandingUdpStats::default());
+        let (channel, session, _) = loopback_session(&stats).await;
+        let address = channel.local_addr().expect("local address");
         let budget = FdBudget::new(1);
         let socket = egress_for(&session, address, &channel, &budget, &stats)
             .await

@@ -116,3 +116,4 @@ of the law is what it is.
 | [0072](0072-glibc-malloc-trim-after-connection-burst.md) | Return freed glibc heap to the kernel after a connection burst | Accepted |
 | [0073](0073-bind-handoff-restart-disconnect-to-local-ack.md) | Bind Handoff restart disconnect to the local ACK | Accepted |
 | [0074](0074-handoff-udp-local-reply-address.md) | Preserve the Handoff UDP local reply address | Accepted |
+| [0075](0075-handoff-udp-channel-recovery.md) | Recover Handoff UDP inside the authorized XUDP association | Accepted |

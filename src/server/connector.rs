@@ -249,6 +249,18 @@ impl DestinationConnector {
         }
     }
 
+    /// UDP can try another local route only before it transmits any OPEN.
+    /// Use the same resolver, address cap and family policy as fixed TCP peers.
+    pub(super) async fn ordered_peer_addresses(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, DestinationConnectError> {
+        let addresses = self.host_addresses(host, port, deadline).await?;
+        Ok(self.planner.plan(&addresses))
+    }
+
     async fn host_addresses(
         &self,
         host: &str,

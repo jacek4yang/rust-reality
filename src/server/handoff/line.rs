@@ -117,9 +117,21 @@ impl HandoffLine {
         self.pool.as_ref()
     }
 
-    /// Landing host and UDP port of the native XUDP channel.
-    pub(crate) fn udp_endpoint(&self) -> (&str, u16) {
-        (&self.address, self.udp_port)
+    /// Resolve the configured peer only at association setup. Numeric hosts
+    /// avoid the resolver and the address vector on the common VPS path.
+    pub(super) async fn udp_candidates(
+        &self,
+        deadline: Instant,
+    ) -> Result<impl Iterator<Item = std::net::SocketAddr> + use<>, DestinationConnectError> {
+        let literal = super::super::connector::literal_socket_addr(&self.address, self.udp_port);
+        let resolved = if literal.is_none() {
+            self.connector
+                .ordered_peer_addresses(&self.address, self.udp_port, deadline)
+                .await?
+        } else {
+            Vec::new()
+        };
+        Ok(literal.into_iter().chain(resolved))
     }
 
     /// Operator-fixed native UDP channel MTU, when configured.

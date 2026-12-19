@@ -4,6 +4,10 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Recover a Handoff UDP channel after silent LANDING state loss without
+  waiting for Xray to reconnect. Retry the first sealed datagram with an
+  unconfirmed OPEN. A replacement channel can change the UDP source port.
+- Keep failed TCP refills and outage misses out of warm pool demand estimates.
 - Fix Handoff XUDP on multihomed LANDING nodes. Wildcard listeners reply
   from the address LINE contacted and can bind IPv4 and IPv6 on the same
   port with Linux's default dual-stack socket behavior.
