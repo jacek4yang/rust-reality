@@ -434,6 +434,14 @@ and RSS growth over the soak with zero transfer failures.
 - Results are measurements of this host and are not a universal
   performance claim.
 
+## v2.4.2 release comparison evidence
+
+The v2.4.2 release gates cover Handoff UDP reply addresses and channel
+recovery, XUDP routing and resource ownership. Native and Frozen qualification
+use the release source and the stock Xray reference in `tools/fixtures/stock-xray.json`.
+The comparison tables retain the original binaries, hardware and workloads.
+This patch makes no new performance claim.
+
 ## v2.4.1 release comparison evidence
 
 v2.4.1 is a patch release that fixes Direct XUDP across address families

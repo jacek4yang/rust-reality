@@ -34,11 +34,13 @@
   [有限的落地配置兼容范围](docs/adr/0027-preserve-the-existing-v18-handoff-landing.md)。
 - 公网 VLESS + REALITY + Vision 入站以未经修改的 stock Xray 客户端做端到端门禁；
   当前资格验证版本统一记录于[参考 fixture](tools/fixtures/stock-xray.json)。
-- v2.4.1 修复双栈 LINE 上经 `direct` 路由的 SOCKS5 UDP 在首个域名目标后中断的问题。
-  自 v2.4.0 起，Handoff XUDP 经原生加密的 LINE→LANDING UDP 通道承载，并自动探测路径
-  MTU。LINE 做全部路由决策，LANDING 只负责转发。参见
-  [Handoff 配置](docs/zh-CN/configuration/handoff.md)与
-  [ADR 0069](docs/adr/0069-native-udp-channel-for-handoff-xudp.md)。
+- v2.4.2 修复多条 LINE 通过不同 IP 连接同一台 LANDING 时可能收不到 Handoff UDP
+  回包的问题。通配监听的 LANDING 使用收到 OPEN 的本地 IP 回复对应的 LINE。
+  若 LANDING 丢失会话状态，LINE 可以在保留 Xray 连接的同时向原地址重建
+  加密 UDP 通道。公网 UDP 源端口可能变化。每个出站标签使用独立的 XUDP 关联。参见
+  [Handoff 配置](docs/zh-CN/configuration/handoff.md)、
+  [原生通道设计](docs/adr/0069-native-udp-channel-for-handoff-xudp.md)和
+  [通道恢复机制](docs/adr/0075-handoff-udp-channel-recovery.md)。
 - 统一客户端提供逐 LINE 的 Chrome 156.0.8078.74 与 Firefox 159.0
   ClientHello 指纹，并以原生 Windows 浏览器抓包验证。参见
   [客户端配置](docs/zh-CN/configuration/client.md)。
@@ -79,7 +81,7 @@
 
 ## 与 Xray-core 的性能对比
 
-v2.4.1 将下表保留为历史对比参考，不把它们表述为新的 v2 测量或生产互联网性能。
+v2.4.2 保留下表的历史测量结果及其原始硬件信息。
 当前密码学实现选择及证据边界见
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md)。
 

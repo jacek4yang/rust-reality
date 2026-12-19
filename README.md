@@ -39,12 +39,15 @@ Xray-compatible client
 - Public VLESS + REALITY + Vision ingress is gated end to end with an
   unmodified stock Xray client. Current qualification pins live in
   [the reference fixture](tools/fixtures/stock-xray.json).
-- v2.4.1 fixes SOCKS5 UDP through a LINE `direct` route stopping after the
-  first domain destination on a dual-stack LINE. Since v2.4.0, Handoff XUDP
-  uses a native, encrypted LINE→LANDING UDP channel with automatic path MTU
-  discovery. LINE makes every routing decision;
-  LANDING only forwards. See [Handoff configuration](docs/en/configuration/handoff.md)
-  and [ADR 0069](docs/adr/0069-native-udp-channel-for-handoff-xudp.md).
+- In v2.4.2 a wildcard LANDING replies to each LINE from the IP address
+  that received its Handoff UDP OPEN. This keeps replies reachable when
+  different LINE nodes contact different addresses on one LANDING.
+  If LANDING loses its session state, LINE can reopen the encrypted UDP
+  channel to the same address while Xray stays connected. The public UDP
+  source port can change. Use one XUDP association per outbound tag.
+  See [Handoff configuration](docs/en/configuration/handoff.md)
+  and the decisions on the [native channel](docs/adr/0069-native-udp-channel-for-handoff-xudp.md)
+  and [channel recovery](docs/adr/0075-handoff-udp-channel-recovery.md).
 - Per-LINE Chrome 156.0.8078.74 and Firefox 159.0 ClientHello profiles in the
   unified client are verified against native Windows browser captures. See
   [client configuration](docs/en/configuration/client.md).
@@ -95,9 +98,9 @@ Xray-compatible client
 
 ## Performance vs Xray-core
 
-v2.4.1 retains these tables as historical comparison references. They are not
-new v2 measurements or production Internet performance claims. Current provider
-decisions and their evidence limits are recorded in
+v2.4.2 keeps the original measurements and hardware attribution in these
+historical tables. For current provider decisions and the limits of the
+evidence, see
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md).
 
 Comparator: Xray-core 26.7.28 (commit `5ca6f4b`, go1.26.0, binary SHA-256
