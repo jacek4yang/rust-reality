@@ -45,7 +45,9 @@ const CHECK_RETRIES: [Duration; 3] = [
 enum State {
     Opening {
         open: Vec<u8>,
-        first: Vec<Vec<u8>>,
+        // None until the first application datagram. An empty cache
+        // after MTU feedback must never admit a later datagram.
+        first: Option<Vec<Vec<u8>>>,
         deadline: Instant,
         retry: Instant,
         backoff: Duration,
@@ -106,7 +108,7 @@ impl ChannelConfig {
             ChannelEndpoint::new(channel, prober, self.ipv6),
             State::Opening {
                 open,
-                first: Vec::new(),
+                first: None,
                 deadline: now + self.timeout,
                 retry: now,
                 backoff: OPEN_RETRANSMIT,
@@ -284,10 +286,12 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 *retry = now + *backoff;
                 *backoff = (*backoff * 2).min(MAX_OPEN_BACKOFF);
                 sent(self.socket.send(open).await)?;
-                self.endpoint
-                    .retry_first(&self.socket, first)
-                    .await
-                    .map_err(XudpSessionError::Io)?;
+                if let Some(first) = first {
+                    self.endpoint
+                        .retry_first(&self.socket, first)
+                        .await
+                        .map_err(XudpSessionError::Io)?;
+                }
             }
         }
         Ok(())
@@ -324,7 +328,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         }
         if !packet.payload.is_empty() {
             let capture = match &mut self.state {
-                State::Opening { first, .. } if first.is_empty() => Some(first),
+                State::Opening { first, .. } if first.is_none() => Some(first.insert(Vec::new())),
                 State::Opening { .. } => None,
                 State::Active { check, .. } => {
                     check.get_or_insert_with(|| now + CHECK_AFTER);

@@ -1002,11 +1002,31 @@ async fn netns_interface_mtu_drop_during_unconfirmed_retry() {
     );
     assert_eq!(assoc.channel_stats().too_big_feedback, 1);
     assert!(assoc.plpmtu() <= 1_252);
+    let second = keep(peer, payload(2, 1_400));
     assoc
-        .handle_uplink_packet(&packet, Some(&dest), Instant::now())
+        .handle_uplink_packet(&second, Some(&dest), Instant::now())
         .await
         .unwrap();
     assert_eq!(assoc.channel_stats().fragmented_datagrams, 1);
+    // The discarded opening datagram must not free its slot for a
+    // different application datagram on the next OPEN retry.
+    idle(&mut assoc, Duration::from_millis(1_100)).await;
+    let mut wire = [0; 1_500];
+    let mut fragments = 0;
+    let mut retried = false;
+    silent.readable().await.unwrap();
+    while let Ok(n) = silent.try_recv(&mut wire) {
+        match crate::protocol::handoff::udp::parse_header(&wire[..n])
+            .unwrap()
+            .0
+        {
+            PacketType::Open if fragments != 0 => retried = true,
+            PacketType::Frag => fragments += 1,
+            _ => {}
+        }
+    }
+    assert!(retried);
+    assert_eq!(fragments, assoc.channel_stats().fragments_sent);
     set_loopback_mtu(65_536);
 }
 
