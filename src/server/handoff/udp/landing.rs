@@ -33,7 +33,7 @@ use tokio::{
     time,
 };
 
-use super::endpoint::{ChannelEndpoint, Received, Target, prober_for, production_timers};
+use super::endpoint::{ChannelEndpoint, Received, Target, prober_for, production_timers, send};
 use crate::logging::{HandoffUdpEndReason, LogEvent, Logger};
 use crate::protocol::handoff::{
     HandoffLandingKeys, HandoffReplayCache,
@@ -76,8 +76,15 @@ pub struct LandingUdpPolicy {
     pub direct_egress: bool,
 }
 
+// Both egress families already serialize sealing through this mutex. Keep
+// one lazy encoding buffer here, even when both socket families are active.
+struct LandingChannel {
+    endpoint: ChannelEndpoint,
+    downlink: Vec<u8>,
+}
+
 struct Session {
-    endpoint: Mutex<ChannelEndpoint>,
+    channel: Mutex<LandingChannel>,
     peer: StdMutex<SocketAddr>,
     open_packet: Vec<u8>,
     egress_v4: Mutex<Option<Egress>>,
@@ -191,7 +198,7 @@ async fn session_ended(logger: &Logger, session: &Session, reason: HandoffUdpEnd
         return;
     }
     let (plpmtu, fragmented_datagrams) = {
-        let endpoint = session.endpoint.lock().await;
+        let endpoint = &session.channel.lock().await.endpoint;
         (endpoint.plpmtu(), endpoint.stats().fragmented_datagrams)
     };
     let _ignored = logger.emit(&LogEvent::HandoffUdpSessionEnded {
@@ -233,6 +240,8 @@ pub async fn run_landing_udp<P>(
     };
     let mut sessions = Sessions::new();
     let mut buffer = vec![0_u8; 65_536];
+    // One receive task processes all sessions serially on this listener.
+    let mut plain = Vec::new();
     let mut sweep = time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -260,7 +269,7 @@ pub async fn run_landing_udp<P>(
                 };
                 let packet = &buffer[..length];
                 handle_packet(
-                    packet, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions,
+                    packet, &mut plain, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions,
                     &fd_budget, &stats, &logger,
                 ).await;
             }
@@ -270,9 +279,10 @@ pub async fn run_landing_udp<P>(
         session_ended(&logger, &session, HandoffUdpEndReason::Shutdown).await;
         let peer = session.peer();
         let _ = session
-            .endpoint
+            .channel
             .lock()
             .await
+            .endpoint
             .send_control(
                 &socket,
                 Target::To(peer, session.reply_ip),
@@ -296,7 +306,7 @@ async fn sweep_sessions(
         session_ended(logger, &session, HandoffUdpEndReason::Idle).await;
     }
     for session in sessions.values() {
-        let mut endpoint = session.endpoint.lock().await;
+        let endpoint = &mut session.channel.lock().await.endpoint;
         endpoint.expire(now);
         if endpoint
             .next_deadline(now)
@@ -316,6 +326,7 @@ async fn sweep_sessions(
 )]
 async fn handle_packet<P>(
     packet: &[u8],
+    plain: &mut Vec<u8>,
     source: SocketAddr,
     socket: &Arc<UdpSocket>,
     bind_ip: IpAddr,
@@ -345,9 +356,10 @@ async fn handle_packet<P>(
             if session.open_packet == packet {
                 let peer = session.peer();
                 let _ = session
-                    .endpoint
+                    .channel
                     .lock()
                     .await
+                    .endpoint
                     .send_control(
                         socket,
                         Target::To(peer, session.reply_ip),
@@ -372,13 +384,8 @@ async fn handle_packet<P>(
     let now = Instant::now();
     let peer = session.peer();
     let received = {
-        let mut endpoint = session.endpoint.lock().await;
-        // Replies to probes go to the authenticated sender's address.
-        // Own the datagram: egress must not hold the endpoint lock.
-        let received = endpoint
-            .receive(socket, Target::To(source, session.reply_ip), packet, now)
-            .await
-            .map(Received::into_owned);
+        let endpoint = &mut session.channel.lock().await.endpoint;
+        let received = endpoint.receive(packet, now, plain);
         if received.is_err() {
             endpoint.note_rejected();
         }
@@ -404,10 +411,14 @@ async fn handle_packet<P>(
                 return;
             };
             // Egress errors (unreachable destination) never end the session.
-            if egress.socket.send_to(&payload, destination).await.is_ok() {
+            if egress.socket.send_to(payload, destination).await.is_ok() {
                 stats.uplink_datagrams.fetch_add(1, Ordering::Relaxed);
                 session.uplink.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        Received::ProbeReply(reply) => {
+            // The sender was authenticated above, including a possible NAT rebind.
+            let _ = send(socket, Target::To(source, session.reply_ip), reply).await;
         }
         Received::Close => {
             if let Some(session) = sessions.remove(&session_id) {
@@ -467,7 +478,10 @@ async fn open_session<P>(
         now,
     );
     let session = Arc::new(Session {
-        endpoint: Mutex::new(ChannelEndpoint::new(channel, prober, source.is_ipv6())),
+        channel: Mutex::new(LandingChannel {
+            endpoint: ChannelEndpoint::new(channel, prober, source.is_ipv6()),
+            downlink: Vec::new(),
+        }),
         peer: StdMutex::new(source),
         open_packet: packet.to_vec(),
         egress_v4: Mutex::new(None),
@@ -484,9 +498,10 @@ async fn open_session<P>(
     sessions.insert(open.session_id, Arc::clone(&session));
     stats.sessions_opened.fetch_add(1, Ordering::Relaxed);
     let _ = session
-        .endpoint
+        .channel
         .lock()
         .await
+        .endpoint
         .send_control(
             socket,
             Target::To(source, session.reply_ip),
@@ -563,17 +578,19 @@ async fn pump_downlink(
         }
         let now = Instant::now();
         let peer = session.peer();
-        let sent = session
-            .endpoint
-            .lock()
-            .await
-            .send_datagram(
-                &channel,
-                Target::To(peer, session.reply_ip),
-                source,
-                &buffer[..length],
-            )
-            .await;
+        let sent = {
+            let LandingChannel { endpoint, downlink } = &mut *session.channel.lock().await;
+            endpoint
+                .send_datagram(
+                    &channel,
+                    Target::To(peer, session.reply_ip),
+                    source,
+                    &buffer[..length],
+                    downlink,
+                    None,
+                )
+                .await
+        };
         if sent.is_ok() {
             session.touch(now);
             session.downlink.fetch_add(1, Ordering::Relaxed);
@@ -637,6 +654,77 @@ mod tests {
         .await;
         let session = sessions.remove(&line.session_id()).expect("accepted OPEN");
         (channel, session, line)
+    }
+
+    #[test]
+    fn warmed_uplink_delivers_each_datagram_without_allocating() {
+        use crate::protocol::handoff::udp::encode_data_plaintext;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stats = Arc::new(LandingUdpStats::default());
+        let (socket, session, mut line) = runtime.block_on(loopback_session(&stats));
+        let sink = runtime
+            .block_on(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let target = sink.local_addr().unwrap();
+        let mut sessions = Sessions::from([(line.session_id(), Arc::clone(&session))]);
+        let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).unwrap();
+        let budget = FdBudget::new(1);
+        let logger = Logger::new(&Default::default()).unwrap();
+        let source = socket.local_addr().unwrap();
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        let mut received = [0; MAX_UDP_PAYLOAD_LEN + 1];
+        let mut scratch = Vec::new();
+        for (i, size) in [MAX_UDP_PAYLOAD_LEN, 96, 1_252, MAX_UDP_PAYLOAD_LEN]
+            .into_iter()
+            .enumerate()
+        {
+            let payload = vec![u8::try_from(i).unwrap(); size];
+            encode_data_plaintext(target, &payload, &mut plain).unwrap();
+            line.seal(PacketType::Data, &plain, &mut wire).unwrap();
+            let mut future = std::pin::pin!(handle_packet(
+                &wire,
+                &mut scratch,
+                source,
+                &socket,
+                source.ip(),
+                None,
+                &|| None,
+                &replay,
+                &mut sessions,
+                &budget,
+                &stats,
+                &logger,
+            ));
+            if i == 0 {
+                // Stall the cold bind. The authenticated bytes must outlive
+                // the endpoint lock while the listener is waiting for egress.
+                runtime.block_on(async {
+                    use futures_util::FutureExt;
+                    let guard = session.egress_v4.lock().await;
+                    assert!(future.as_mut().now_or_never().is_none());
+                    assert!(session.channel.try_lock().is_ok());
+                    drop(guard);
+                    future.as_mut().await;
+                });
+            } else {
+                let measured = allocation_counter::measure(|| runtime.block_on(future.as_mut()));
+                assert_eq!(measured.count_total, 0, "{size} bytes");
+            }
+            let n = runtime.block_on(async {
+                time::timeout(Duration::from_secs(2), sink.recv(&mut received))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            assert_eq!(&received[..n], payload);
+        }
+        assert_eq!(stats.uplink_datagrams.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.rejected_packets.load(Ordering::Relaxed), 0);
     }
 
     #[test]

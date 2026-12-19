@@ -16,7 +16,7 @@ use tokio::{net::UdpSocket, time};
 
 use super::endpoint::{
     ChannelEndpoint, MAX_TIMER_SLEEP, Received, Target, bind_dont_fragment, prober_for,
-    production_timers, transient,
+    production_timers, send, transient,
 };
 use crate::protocol::handoff::HandoffPsk;
 use crate::protocol::handoff::udp::{PacketType, UdpPacketError, seal_open};
@@ -137,6 +137,7 @@ pub struct XudpHandoffUdpAssociation<'a> {
     uplink_datagrams: u64,
     downlink_datagrams: u64,
     recv_buf: Vec<u8>,
+    plain: Vec<u8>,
 }
 
 /// Try only local bind/connect failures. Once any packet could have reached
@@ -216,6 +217,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             uplink_datagrams: 0,
             downlink_datagrams: 0,
             recv_buf: vec![0_u8; 65_536],
+            plain: Vec::new(),
         };
         association.drive_channel(Instant::now()).await?;
         Ok(association)
@@ -331,11 +333,12 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             };
             sent(
                 self.endpoint
-                    .send_recording(
+                    .send_datagram(
                         &self.socket,
                         Target::Connected,
                         self.destination,
                         &packet.payload,
+                        &mut self.plain,
                         capture,
                     )
                     .await,
@@ -389,14 +392,12 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             };
             match self
                 .endpoint
-                .receive(
-                    &self.socket,
-                    Target::Connected,
-                    &self.recv_buf[..length],
-                    now,
-                )
-                .await
+                .receive(&self.recv_buf[..length], now, &mut self.plain)
             {
+                Ok(Received::ProbeReply(reply)) => {
+                    self.state.authenticated();
+                    let _ = send(&self.socket, Target::Connected, reply).await;
+                }
                 Ok(Received::Data(source, payload)) => {
                     // Any authenticated packet proves the open landed.
                     self.state.authenticated();
