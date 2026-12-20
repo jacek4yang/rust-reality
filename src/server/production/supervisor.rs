@@ -60,6 +60,8 @@ where
     initial.activate_warm_pools();
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut listener_tasks = JoinSet::new();
+    let tcp_listeners = bound.len();
+    let mut udp_stats = Vec::new();
     for (acceptor, address) in bound {
         let local_address = acceptor
             .local_addr()
@@ -86,7 +88,7 @@ where
             // Handoff landing address, on the same port number by default.
             let udp_address =
                 SocketAddr::new(local_address.ip(), handler.udp_port(local_address.port()));
-            spawn_landing_udp(
+            udp_stats.push(spawn_landing_udp(
                 &mut listener_tasks,
                 &server.runtime,
                 &initial.logger,
@@ -94,12 +96,14 @@ where
                 address,
                 udp_address,
                 &shutdown_receiver,
-            )?;
+            )?);
         }
     }
+    let udp_listeners = udp_stats.len();
     let monitor_task = tokio::spawn(run_resource_monitor(
         Arc::clone(&server.runtime),
         server.runtime.memory.clone(),
+        udp_stats,
         shutdown_receiver.clone(),
     ));
     // The adaptive controller exists only under the `adaptive` tuning
@@ -125,6 +129,20 @@ where
         ),
         shutdown_receiver.clone(),
     ));
+    emit(
+        &initial.logger,
+        &LogEvent::ServerReady {
+            role: initial.node.role(),
+            version: env!("CARGO_PKG_VERSION"),
+            generation: initial.generation,
+            protocol: initial
+                .node
+                .as_landing()
+                .map_or("VLESS + REALITY + Vision", |node| node.landing.name()),
+            tcp_listeners,
+            udp_listeners,
+        },
+    );
     drop(initial);
 
     tokio::pin!(shutdown);
@@ -265,7 +283,7 @@ fn spawn_landing_udp(
     address: SocketAddr,
     udp_address: SocketAddr,
     shutdown: &watch::Receiver<bool>,
-) -> Result<(), ProductionServerError> {
+) -> Result<(SocketAddr, Arc<LandingUdpStats>), ProductionServerError> {
     let socket = bind_landing_udp(udp_address).map_err(|source| ProductionServerError::Bind {
         address: udp_address,
         source,
@@ -288,13 +306,14 @@ fn spawn_landing_udp(
     };
     let fd_budget = runtime.fd_budget.clone();
     let stats = Arc::new(LandingUdpStats::default());
+    let observed = Arc::clone(&stats);
     let shutdown = shutdown.clone();
     let logger = logger.clone();
     listener_tasks.spawn(async move {
         run_landing_udp(socket, policy, fd_budget, stats, logger, shutdown).await;
         Ok(())
     });
-    Ok(())
+    Ok((udp_local, observed))
 }
 
 /// Waits for every listener task after shutdown was signalled. A listener

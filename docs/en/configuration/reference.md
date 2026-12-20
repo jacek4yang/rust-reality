@@ -15,8 +15,9 @@ Conventions used throughout:
 
 ## Top level
 
-The `role` field selects the shape of the whole document. Two shapes exist and
-they share no required fields beyond `role` and `listeners`.
+The `role` field selects the shape of the document. The two server roles are
+listed below. For `role: "client"`, see [client configuration](client.md).
+All three roles accept [`log`](#log).
 
 ### `role: "entry"`
 
@@ -336,22 +337,31 @@ Cold. Outbound address-family policy, independent of `listeners[].ip`.
 
 ## Log
 
-Hot.
+On `entry` and `landing`, a successful reload updates logging for existing
+sessions and UDP listeners too. Their routing rules stay unchanged. Restart
+the client to change its logging settings.
 
 | field | type | absent means |
 | --- | --- | --- |
 | `level` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` | `"info"` |
+| `format` | `"text"` \| `"json"` | text for interactive `stderr`, JSON otherwise |
 | `output` | `"stderr"` \| `"journald"` \| `"file"` \| `"none"` | `"stderr"` |
 | `file` | [FileLog](#filelog) | — |
 
-`stderr` is what systemd captures into the journal without further
-configuration; `journald` is the same stream formatted for journald's own
-parsing. `none` drops every event before any encoding or I/O, which silences
-warn-level rejection and admission signal too — prefer a `level` filter unless
-logging itself is unacceptable.
+`text` summarizes each event with a UTC timestamp, severity and node role.
+For collectors and detailed diagnostics, set `format` to `"json"` to keep the
+full event fields in one JSON object per line.
 
-`file` is required by, and only meaningful for, `output: "file"`, and the two
-imply each other.
+Both `stderr` and `journald` write to standard error. With `format` omitted,
+only `output: "stderr"` attached to a terminal selects text. Redirecting
+stderr, running under the supplied systemd unit, selecting `journald`, or
+writing to a file selects JSON.
+
+Set `log.file` only for `output: "file"`, where it is required. Both formats
+use the same rotation limits. Changing formats leaves older records in place.
+Choose a new file path if a collector expects a single format throughout.
+`none` drops events before encoding, including warnings.
+CLI errors and separate reload diagnostics can still appear on stderr.
 
 ### FileLog
 

@@ -74,7 +74,7 @@ pub(super) fn emit_admission(logger: &Logger, error: AdmissionDenied) {
         AdmissionDenied::Limit(AdmissionKind::ReplayEntry)
         | AdmissionDenied::Pressure(AdmissionKind::ReplayEntry) => AdmissionResource::ReplayEntries,
         AdmissionDenied::Limit(AdmissionKind::DnsLookup)
-        | AdmissionDenied::Pressure(AdmissionKind::DnsLookup) => AdmissionResource::Handshakes,
+        | AdmissionDenied::Pressure(AdmissionKind::DnsLookup) => AdmissionResource::DnsLookups,
         AdmissionDenied::DirectConcurrency
         | AdmissionDenied::DirectRate
         | AdmissionDenied::DirectPressure => AdmissionResource::DirectConnections,
@@ -124,6 +124,7 @@ mod tests {
 
         let info_logger = Logger::new(&LogConfig {
             level: Some(LogLevel::Info),
+            format: None,
             output: Some(LogOutput::Stderr),
             file: None,
         })
@@ -137,6 +138,7 @@ mod tests {
 
         let none_logger = Logger::new(&LogConfig {
             level: Some(LogLevel::Debug),
+            format: None,
             output: Some(LogOutput::None),
             file: None,
         })
@@ -150,6 +152,7 @@ mod tests {
 
         let debug_logger = Logger::new(&LogConfig {
             level: Some(LogLevel::Debug),
+            format: None,
             output: Some(LogOutput::Stderr),
             file: None,
         })

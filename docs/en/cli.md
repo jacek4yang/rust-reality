@@ -54,7 +54,9 @@ rust-reality run -c /etc/rust-reality/config.json
 Binds every configured listener, then serves until SIGINT or SIGTERM. It stays
 in the foreground, which is what systemd and every other supervisor wants.
 
-**Signals**
+**Signals for entry and landing nodes**
+
+Restart the client to apply configuration changes.
 
 | signal | effect |
 | --- | --- |

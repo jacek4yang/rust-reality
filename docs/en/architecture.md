@@ -489,8 +489,15 @@ and a two-dimensional (FD + memory) pressure model; see the
 
 ## Observability
 
+Each server shares a log writer across generations
+([ADR 0080](../adr/0080-share-live-log-output.md)). The resource monitor
+samples existing counters for periodic reports. The client uses the same
+event and output model for listener startup and failures.
+
 | Event | When |
 |---|---|
+| `server_ready` | after binding the startup listeners |
+| `runtime_status`, `handoff_udp_status` | about once a minute at info level, per server and per Handoff UDP listener respectively |
 | `relay_backend_report` | once at startup: one line per backend (configured / supported / runtime-ready / decline reason) |
 | `descriptor_budget_report` | once at startup; prints the recommended soft limit |
 | `machine_report` | once at startup, dedicated resource mode only |

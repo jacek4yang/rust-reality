@@ -289,13 +289,26 @@ fi
 
 ## 读日志
 
-事件是 JSON，一行一条，所以 `jq` 能直接用：
+运行 `sudo journalctl -u rust-reality -f -o cat` 实时查看日志。
+启用[文本日志](deployment.md#日志)后，如果 LINE 向 LANDING 建立 Handoff 连接时遭到拒绝，
+可能看到下面这条记录。
 
-```shell
-sudo journalctl -u rust-reality -o cat | jq -c 'select(.level != "info")'
+```text
+2026-12-20T12:34:56.789Z warn  [entry] Connection from 192.0.2.10:45123 | outbound failure | Handoff transfer to LANDING | connection refused (errno 111) | Check the LANDING listener and port
 ```
 
-常用的几个：
+`Connection from` 后面是连入 LINE 的对端地址。先按同一 UTC 时间检查 LANDING 的监听状态。
+如果拒绝发生在 `LANDING destination connect` 阶段，应排查从 LANDING 到目标的连接。
+
+使用项目提供的 systemd 单元时，journal 默认收到 JSON 日志。本页按事件名查找的命令
+都适用于 JSON。以下命令筛选最近的警告和错误，跳过 systemd 和编译器风格的纯文本诊断。
+
+```shell
+sudo journalctl -u rust-reality --since "15 min ago" -o cat --no-pager |
+  jq -Rc 'fromjson? | objects | select(.level == "warn" or .level == "error")'
+```
+
+### JSON 事件
 
 | 事件 | 含义 |
 | --- | --- |
@@ -303,11 +316,33 @@ sudo journalctl -u rust-reality -o cat | jq -c 'select(.level != "info")'
 | `machine_report` | `dedicated` 下检测到了什么 |
 | `descriptor_budget_report` | 描述符规划；`fd_clamped` 值得看 |
 | `listener_started` | 某个 socket 开始接受连接 |
+| `server_ready` | 本地服务启动完成 |
+| `runtime_status` | 定期报告服务端资源使用情况 |
+| `handoff_udp_status` | LANDING 上单个 Handoff UDP 监听器的累计计数 |
+| `client_listening` | 客户端本地监听地址、协议和 LINE 组 |
+| `client_failure` | 出错的本地监听器和 `cause` 给出的故障类别 |
 | `configuration_published` | 某一代上线了 |
 | `configuration_rejected` | 一次重载被拒；完整诊断在 stderr |
 | `connection_rejected` | 一个连接失败了；`reason` 给出分类 |
 | `admission_limited` | 顶到了某个上限；`resource` 点名是哪个 |
 | `handoff_rotation_window_open` | 退役的落地密钥仍被接受 |
+
+在 `info` 级别，服务端约每分钟输出一次 `runtime_status`。先对照已接纳连接数与
+当前上限，再看握手数、就绪和正在建立的预连接数以及资源压力。`fd_units_in_use`
+统计预算中已预留的单位，可能与实际打开的文件描述符数不同。比较内存读数时注意采样来源
+是否一致。缺少压力监控样本时会尝试读取进程 RSS，仍无法采样时用量未知。跨重载比较前，
+先核对节点角色和配置代次。若 `admission_limited` 的 `resource` 为 `dns_lookups`，
+调整连接上限前先检查 DNS 解析耗时。
+
+排查 Handoff UDP 时，选取同一监听地址相邻两次的 `handoff_udp_status`，用差值判断
+这一段时间内的变化。计数从绑定时开始累加，热重载后延续。`blocked_datagrams`
+增长表示本地发送缓冲区已满，`rejected_packets` 统计被拒收的包，`refused_opens`
+统计因策略或容量限制而拒绝的 OPEN 请求。
+
+客户端出现 `line_dial` 警告时，检查 LINE 的监听状态和网络路径。`line_handshake`
+提示检查 REALITY 参数和时钟同步，`line_session` 需要对照同一时间的入口日志。
+遇到 `line_selection`，检查候选线路的可达性和选择超时。短暂启用 `debug`
+可以排查 `local_protocol`、`local_io` 和 `relay` 故障。
 
 `connection_rejected` 的 reason 有：`authentication`、`resource_limit`、`timeout`、
 `outbound`、`protocol`、`socket_configuration`。公网节点上的 `authentication` 属于
@@ -339,8 +374,9 @@ LANDING 内嵌的 egress 准入/描述符失败仍归类为 `resource_limit`，�
 同样的关闭若以重置（RST）发生，则属于套接字故障，记为 `outbound`，
 并带有 `failure.cause: "connection_reset"`。
 
-把 `log.level` 设成 `debug` 可以看到每连接事件。它很吵，但那是能把一个连接的一生从头
-跟到尾的级别。
+在 `debug` 级别，按对端地址和时间戳关联 `connection_completed`、
+`connection_accepted` 和 `connection_closed`。排障后调回 `info` 以控制日志量。
+分享日志前先检查并隐去对端地址、组名和本地路径。
 
 ## 还是卡住
 

@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use crate::protocol::vless::{Address, Destination};
 
-use super::{line::LineError, selection::LineGroup};
+use super::{line::LineError, selection::LineGroup, vision_io::VisionTunnelError};
 
 const MAX_HEAD_LEN: usize = 8 * 1024;
 
@@ -29,6 +29,8 @@ pub(super) enum HttpError {
     Protocol { status: u16, reason: &'static str },
     /// LINE establishment failed.
     Line(LineError),
+    /// Data transfer failed after the CONNECT response.
+    Relay(VisionTunnelError),
     /// Socket I/O failed.
     Io(std::io::Error),
 }
@@ -38,6 +40,7 @@ impl std::fmt::Display for HttpError {
         match self {
             Self::Protocol { reason, .. } => write!(f, "HTTP CONNECT inbound failed: {reason}"),
             Self::Line(_) => f.write_str("HTTP CONNECT inbound failed: LINE"),
+            Self::Relay(_) => f.write_str("HTTP CONNECT relay failed"),
             Self::Io(_) => f.write_str("HTTP CONNECT inbound failed: I/O"),
         }
     }
@@ -47,6 +50,7 @@ impl std::error::Error for HttpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Line(e) => Some(e),
+            Self::Relay(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::Protocol { .. } => None,
         }
@@ -101,8 +105,7 @@ pub(super) async fn handle_connection(
             write_status(&mut local, request.version, OK)
                 .await
                 .map_err(HttpError::Io)?;
-            let _ = tunnel.relay(&mut local).await;
-            Ok(())
+            tunnel.relay(&mut local).await.map_err(HttpError::Relay)
         }
         Err(error) => {
             let _ = write_status(&mut local, request.version, map_line_status(&error)).await;

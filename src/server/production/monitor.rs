@@ -7,7 +7,11 @@
 //! same cancellable sleep-or-shutdown shape, which is what keeps shutdown
 //! prompt without any of them holding a lock across an await.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use tokio::{sync::watch, time};
 
@@ -15,7 +19,11 @@ use crate::{
     config::{NodeConfig, node::runtime::TuningMode},
     logging::LogEvent,
     network::NetworkEnvironment,
-    runtime::{PressureGauge, ResourcePressure, adaptive, policy::EffectivePolicy},
+    runtime::{
+        AdmissionKind, PressureGauge, ResourcePressure, adaptive, machine::MemorySample,
+        policy::EffectivePolicy,
+    },
+    server::handoff::udp::LandingUdpStats,
 };
 
 use super::{
@@ -30,6 +38,7 @@ use super::{
 /// refuse new work well before a cgroup OOM kill, and slow enough that it
 /// can never show up in a profile of the data path.
 const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Reclaims expired replay occupancy in every resource mode. When a memory
 /// watch exists, also samples pressure and publishes transitions. Debug ownership
@@ -37,6 +46,7 @@ const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) async fn run_resource_monitor(
     runtime: Arc<RuntimeStore>,
     watch: Option<MemoryWatch>,
+    udp_stats: Vec<(SocketAddr, Arc<LandingUdpStats>)>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut memory_state = ResourcePressure::Normal;
@@ -45,6 +55,7 @@ pub(super) async fn run_resource_monitor(
         .as_ref()
         .map(|watch| watch.sampler.configured_source());
     let mut burst = BurstEnd::default();
+    let mut last_status = time::Instant::now();
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -69,15 +80,68 @@ pub(super) async fn run_resource_monitor(
         if burst.observe(connections) {
             release_free_heap();
         }
-        let Some(watch) = watch.as_ref() else {
-            continue;
-        };
-        sample_and_publish_pressure(
-            &runtime,
-            watch,
-            &mut memory_state,
-            &mut last_usage,
-            &mut last_source,
+        let reading = watch.as_ref().and_then(|watch| {
+            sample_and_publish_pressure(
+                &runtime,
+                watch,
+                &mut memory_state,
+                &mut last_usage,
+                &mut last_source,
+            )
+        });
+        if last_status.elapsed() >= STATUS_INTERVAL {
+            last_status = time::Instant::now();
+            emit_status(&runtime, connections, reading, &udp_stats);
+        }
+    }
+}
+
+/// Reuse the pressure sample if present, otherwise read process RSS once per
+/// status interval. No per-session instrumentation or catch-up bursts.
+fn emit_status(
+    runtime: &RuntimeStore,
+    connections: u64,
+    reading: Option<MemorySample>,
+    udp_stats: &[(SocketAddr, Arc<LandingUdpStats>)],
+) {
+    let snapshot = runtime.load();
+    if !snapshot.logger.info_enabled() {
+        return;
+    }
+    let reading = reading.or_else(|| crate::runtime::machine::MemorySampler::ResidentSet.sample());
+    let admission = &runtime.authorities.governor;
+    let (warm_ready, warm_connecting) = runtime.authorities.warm_pools.counts();
+    emit(
+        &snapshot.logger,
+        &LogEvent::RuntimeStatus {
+            role: snapshot.node.role(),
+            generation: snapshot.generation,
+            admitted_connections: connections,
+            connection_ceiling: admission.ceiling(AdmissionKind::Connection),
+            handshakes: admission.in_flight(AdmissionKind::Handshake),
+            fd_units_in_use: runtime.fd_budget.in_use(),
+            fd_capacity: runtime.fd_budget.capacity(),
+            fd_pressure_state: runtime.fd_budget.pressure().as_str(),
+            warm_ready,
+            warm_connecting,
+            pressure_state: runtime.pressure.state().as_str(),
+            memory_bytes_in_use: reading.map(|r| r.bytes),
+            memory_source: reading.map(|r| r.source.as_str()),
+        },
+    );
+    for (address, stats) in udp_stats {
+        emit(
+            &snapshot.logger,
+            &LogEvent::HandoffUdpStatus {
+                address: *address,
+                sessions_opened: stats.sessions_opened.load(Ordering::Relaxed),
+                sessions_closed: stats.sessions_closed.load(Ordering::Relaxed),
+                uplink_datagrams: stats.uplink_datagrams.load(Ordering::Relaxed),
+                downlink_datagrams: stats.downlink_datagrams.load(Ordering::Relaxed),
+                blocked_datagrams: stats.blocked_datagrams.load(Ordering::Relaxed),
+                rejected_packets: stats.rejected_packets.load(Ordering::Relaxed),
+                refused_opens: stats.refused_opens.load(Ordering::Relaxed),
+            },
         );
     }
 }
@@ -143,9 +207,10 @@ fn sample_and_publish_pressure(
     memory_state: &mut ResourcePressure,
     last_usage: &mut Option<u64>,
     last_source: &mut Option<crate::runtime::machine::MemorySampleSource>,
-) {
+) -> Option<MemorySample> {
     let fd_state = ResourcePressure::from(runtime.fd_budget.pressure());
-    if let Some(reading) = watch.sampler.sample() {
+    let sample = watch.sampler.sample();
+    if let Some(reading) = sample {
         if Some(reading.source) != *last_source {
             let snapshot = runtime.load();
             emit(
@@ -174,6 +239,7 @@ fn sample_and_publish_pressure(
             },
         );
     }
+    sample
 }
 
 // Debug-only observations on the existing maintenance cadence, never on a
@@ -409,6 +475,79 @@ mod tests {
         config::node::fixture,
         server::production::{ProductionServer, fixture::unused_loopback_port},
     };
+    #[tokio::test(start_paused = true)]
+    async fn minute_status_reports_gauges_and_listener_counters_without_catch_up() {
+        use super::{AdmissionKind, Arc, LandingUdpStats, Ordering, run_resource_monitor, watch};
+        let directory =
+            std::env::temp_dir().join(format!("rr-minute-status-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("events.log");
+        let log = serde_json::json!({"output":"file","file":{"path":path}});
+        let node = fixture::validated(&fixture::entry_without_routing(&format!(
+            r#""listeners":[{{"port":8443,"ip":"ipv4Only","ipv4":"127.0.0.1"}}],"routing":{{"default":"direct"}},"log":{log}"#
+        )));
+        let server = ProductionServer::from_config(node).unwrap();
+        let runtime = server.runtime.clone();
+        let stats = Arc::new(LandingUdpStats::default());
+        stats.blocked_datagrams.store(7, Ordering::Relaxed);
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(run_resource_monitor(
+            runtime.clone(),
+            None,
+            vec![("127.0.0.1:443".parse().unwrap(), stats)],
+            shutdown,
+        ));
+        let _permit = runtime
+            .authorities
+            .governor
+            .try_acquire(AdmissionKind::Connection)
+            .unwrap();
+        let _fds = runtime
+            .fd_budget
+            .try_acquire(runtime.fd_budget.capacity().try_into().unwrap())
+            .unwrap();
+        tokio::task::yield_now().await;
+        time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("runtime_status")
+        );
+        for delay in [1, 180] {
+            time::advance(Duration::from_secs(delay)).await;
+            tokio::task::yield_now().await;
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let status: Vec<_> = records
+            .iter()
+            .filter(|v| v["event"] == "runtime_status")
+            .collect();
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0]["admitted_connections"], 1);
+        assert_eq!(status[0]["fd_capacity"], runtime.fd_budget.capacity());
+        assert_eq!(status[0]["fd_pressure_state"], "high");
+        assert_eq!(
+            status[0]["memory_bytes_in_use"].is_null(),
+            status[0]["memory_source"].is_null()
+        );
+        let udp: Vec<_> = records
+            .iter()
+            .filter(|v| v["event"] == "handoff_udp_status")
+            .collect();
+        assert_eq!(udp.len(), 2);
+        assert!(udp.iter().all(|v| v["blocked_datagrams"] == 7));
+        drop(runtime);
+        drop(server);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn a_burst_ends_when_connections_fall_to_half_of_the_peak() {
         let mut burst = super::BurstEnd::default();
@@ -477,6 +616,7 @@ mod tests {
             let task = tokio::spawn(super::run_resource_monitor(
                 server.runtime.clone(),
                 memory_enabled.then_some(memory),
+                Vec::new(),
                 shutdown,
             ));
             tokio::task::yield_now().await;

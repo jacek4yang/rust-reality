@@ -314,6 +314,12 @@ with release directories.
 This is real-WAN deployment validation, not a mandatory publication environment.
 Keep its reports and gate identity separate from local VM qualification.
 
+For both LINE and LANDING canary services, send JSON to the journal using
+`log.output` set to `"stderr"` or `"journald"` and `log.level` set to
+`"info"` or `"debug"`. Pin `log.format` to `"json"` for automated collection.
+The evaluator reads LINE pool summaries and LANDING rejections. It also
+checks for LANDING's `listener_started` event after the controlled restart.
+
 LANDING port 443 is allowed only from the LINE public IPv4 `/32`; port 22 is
 never changed. Origins are loopback-only. Handoff is the primary topology:
 

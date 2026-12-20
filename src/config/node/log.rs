@@ -12,6 +12,9 @@ pub struct LogConfig {
     /// Lowest severity emitted. Absent means [`LogLevel::Info`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<LogLevel>,
+    /// Explicit encoding. Interactive stderr otherwise uses text, other sinks JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<LogFormat>,
     /// Destination. Absent means [`LogOutput::Stderr`], which systemd captures
     /// into the journal without further configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +65,16 @@ impl LogLevel {
             Self::Debug => "debug",
         }
     }
+}
+
+/// Encoding of a single log record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Machine-readable, one complete object per line.
+    Json,
+    /// Compact operator messages with UTC timestamps.
+    Text,
 }
 
 /// Log destinations.

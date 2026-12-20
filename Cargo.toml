@@ -42,6 +42,7 @@ ring = { version = "0.17.14", default-features = false, optional = true }
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.151", default-features = false, features = ["std"] }
+time = { version = "0.3.55", default-features = false }
 # Tracks the logical path (`inbounds[0].settings.clients[0].id`) of the value
 # that failed to deserialize, which the configuration diagnostics map back to
 # source spans. By the serde author; MIT OR Apache-2.0; depends on serde only;

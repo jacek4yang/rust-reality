@@ -111,7 +111,7 @@ impl RuntimeStore {
             config,
             &self.policy,
             generation,
-            current.assets.as_deref(),
+            Some(&current),
             self.replay.clone(),
             &self.listener_replays,
             self.tcp_relay.clone(),

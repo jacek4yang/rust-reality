@@ -50,14 +50,13 @@ impl RuntimeSnapshot {
         config: NodeConfig,
         policy: &EffectivePolicy,
         generation: u64,
-        previous_assets: Option<&AssetSnapshot>,
+        previous: Option<&Self>,
         replay: ReplayCache,
         listener_replays: &ListenerReplays,
         tcp_relay: TcpRelay,
         pressure: &PressureGauge,
         authorities: &ProcessAuthorities,
     ) -> Result<Self, RuntimeUpdateError> {
-        let logger = Logger::new(&config.log())?;
         let pre_auth_generation = PreAuthGeneration::default();
         let network = config.network();
 
@@ -70,7 +69,7 @@ impl RuntimeSnapshot {
                 let next = Arc::new(AssetSnapshot::load_generation(
                     entry,
                     generation,
-                    previous_assets,
+                    previous.and_then(|old| old.assets.as_deref()),
                 )?);
                 assets = Some(Arc::clone(&next));
                 compile_entry_handler(
@@ -93,7 +92,6 @@ impl RuntimeSnapshot {
                 &config,
                 policy,
                 generation,
-                &logger,
                 listener_replays,
                 &tcp_relay,
                 pressure,
@@ -103,6 +101,39 @@ impl RuntimeSnapshot {
             )?,
         };
 
+        // Reserve and validate before changing the process-wide writer. No
+        // rejected generation may change the encoding used by live sessions.
+        let mut addresses = listener_addresses(&config);
+        addresses.sort_unstable();
+        if let Some(pair) = addresses.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(RuntimeUpdateError::DuplicateListener(pair[0]));
+        }
+        let mut connections = HashMap::new();
+        connections
+            .try_reserve(addresses.len())
+            .map_err(|_| RuntimeUpdateError::Unavailable)?;
+
+        let logger = if let Some(old) = previous {
+            // Reopen even an unchanged path after external file rotation.
+            old.logger.reconfigure(&config.log())?;
+            old.logger.clone()
+        } else {
+            Logger::new(&config.log())?.with_role(config.role())
+        };
+        if let Some(landing) = config.as_landing()
+            && let LandingProtocol::Handoff(settings) = &landing.landing
+            && settings.rotation_window_is_open()
+        {
+            // A lingering retired key voids the forward-secrecy bound.
+            emit(
+                &logger,
+                &LogEvent::HandoffRotationWindowOpen {
+                    tag: "landing".to_owned(),
+                    previous_pre_shared_keys: settings.previous_psks().len(),
+                    previous_private_keys: settings.previous_private_keys().len(),
+                },
+            );
+        }
         let runtime = Arc::new(ConnectionRuntime {
             tag: Arc::from(config.role().as_str()),
             governor: authorities.governor.clone(),
@@ -112,7 +143,9 @@ impl RuntimeSnapshot {
                 logger: logger.clone(),
             },
         });
-        let connections = bind_connection_map(&config, &runtime)?;
+        for address in addresses {
+            connections.insert(address, Arc::clone(&runtime));
+        }
 
         Ok(Self {
             generation,
@@ -325,7 +358,6 @@ fn compile_landing_handler(
     config: &NodeConfig,
     policy: &EffectivePolicy,
     generation: u64,
-    logger: &Logger,
     listener_replays: &ListenerReplays,
     tcp_relay: &TcpRelay,
     pressure: &PressureGauge,
@@ -371,19 +403,6 @@ fn compile_landing_handler(
                 .get(&address)
                 .cloned()
                 .ok_or(RuntimeUpdateError::MissingHandoffReplay(address))?;
-            if settings.rotation_window_is_open() {
-                // One warning per generation, startup and reload
-                // alike: an open rotation window voids the
-                // forward-secrecy bound until the retired keys drop.
-                emit(
-                    logger,
-                    &LogEvent::HandoffRotationWindowOpen {
-                        tag: "landing".to_owned(),
-                        previous_pre_shared_keys: settings.previous_psks().len(),
-                        previous_private_keys: settings.previous_private_keys().len(),
-                    },
-                );
-            }
             ConnectionHandler::Handoff(HandoffLandingHandler::from_landing_with_replay(
                 settings,
                 Some(landing.egress())
@@ -401,31 +420,6 @@ fn compile_landing_handler(
         }
     };
     Ok((handler, outbounds))
-}
-
-/// Maps every bound listener address of `config` to the shared `runtime`.
-///
-/// Fails with `Unavailable` if the map cannot reserve capacity and with
-/// `DuplicateListener` on the first address bound twice.
-fn bind_connection_map(
-    config: &NodeConfig,
-    runtime: &Arc<ConnectionRuntime>,
-) -> Result<HashMap<SocketAddr, Arc<ConnectionRuntime>>, RuntimeUpdateError> {
-    let mut connections = HashMap::new();
-    let bound: Vec<SocketAddr> = config
-        .listeners()
-        .iter()
-        .flat_map(ListenerConfig::bind_addresses)
-        .collect();
-    connections
-        .try_reserve(bound.len())
-        .map_err(|_| RuntimeUpdateError::Unavailable)?;
-    for address in bound {
-        if connections.insert(address, Arc::clone(runtime)).is_some() {
-            return Err(RuntimeUpdateError::DuplicateListener(address));
-        }
-    }
-    Ok(connections)
 }
 
 pub(super) fn listener_addresses(node: &NodeConfig) -> Vec<SocketAddr> {

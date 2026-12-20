@@ -80,6 +80,7 @@ pub(super) async fn run_connection(
         Ok(()) => {
             if let Some(stats) = completion {
                 emit_debug(logger, || LogEvent::ConnectionCompleted {
+                    peer,
                     duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     uplink_bytes: stats.uplink_bytes(),
                     downlink_bytes: stats.downlink_bytes(),
@@ -581,6 +582,7 @@ mod tests {
         let path = directory.join("events.log");
         let logger = Logger::new(&LogConfig {
             level: Some(LogLevel::Debug),
+            format: None,
             output: Some(LogOutput::File),
             file: Some(crate::config::node::log::FileLogConfig {
                 path: path.clone(),

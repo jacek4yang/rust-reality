@@ -152,13 +152,19 @@ journalctl -u rust-reality -f
 
 ### 日志
 
-普通安装用 `log.output: "stderr"` 或 `"journald"`，保留策略交给 journal。两者都写到
-标准错误；`journald` 按 journald 自己的解析格式排版。
+使用项目提供的 systemd 单元时，journal 会收集标准错误并管理日志保留时间。
+若要通过 `sudo journalctl -u rust-reality -o cat -f` 实时查看文本摘要，
+可在配置顶层设置 [`log`](../configuration/reference.md#log)。
 
-用 `"file"` 时 `log.file` 必填，`maxBytes`、`maxFiles`、`maxTotalBytes` 都会被强制执行。
+```json
+{"log":{"format":"text","output":"journald"}}
+```
 
-`"none"` 在编码之前就丢弃所有事件。它同时也会把 warn 级的拒绝和准入信号静音，所以除非
-日志本身不可接受，否则优先用 `level` 过滤。
+自动采集时请将 `log.format` 设为 `"json"`。保留默认的 `info` 级别即可看到启动信息
+和定期状态报告。`warn` 会过滤这两类事件，`none` 还会隐藏连接拒绝和准入受限事件。
+写入文件时，给服务账号授予日志目录的写权限，并按排障所需的历史长度设置轮转上限。
+日志采用同步写入。重定向 stderr 后，即使服务空闲也要持续读取。读取停滞或存储过慢
+可能拖延日志写入。
 
 ### 库级只读遥测
 
@@ -201,7 +207,7 @@ I/O 失败。不保存端点、用户标签或错误原文。以普通 I/O 错�
 
 ### 确认启动
 
-每次启动都在 journal 里确认：
+每次启动后在 journal 里确认下列事件。表中使用 JSON 事件名。
 
 | 事件 | 它告诉你什么 |
 | --- | --- |
@@ -211,6 +217,7 @@ I/O 失败。不保存端点、用户标签或错误原文。以普通 I/O 错�
 | `listener_topology_active` | 每个监听器实际绑定了哪些 socket |
 | `listener_started` | 某个 socket 开始接受连接 |
 | `configuration_published` | 第 0 代上线 |
+| `server_ready` | 启动完成后的版本、角色、协议、配置代次及已绑定的 TCP 和 UDP 套接字数量 |
 
 `listener_topology_active` 反映的是**绑定结果，不是可达性**：绑上了 IPv6 socket 并不
 证明公网 IPv6 入向能用。在 `ip: "auto"` 下，缺一个地址族只有在

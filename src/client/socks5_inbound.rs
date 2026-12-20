@@ -13,7 +13,7 @@ use crate::protocol::{
     vless::Destination,
 };
 
-use super::{line::LineError, selection::LineGroup};
+use super::{line::LineError, selection::LineGroup, vision_io::VisionTunnelError};
 
 /// SOCKS5 refusal / protocol failure.
 #[derive(Debug)]
@@ -24,6 +24,8 @@ pub(super) enum Socks5Error {
     Encode(EncodeError),
     /// LINE establishment failed.
     Line(LineError),
+    /// Data transfer failed after the CONNECT or UDP ASSOCIATE reply.
+    Relay(VisionTunnelError),
     /// Socket I/O failed.
     Io(std::io::Error),
 }
@@ -40,6 +42,7 @@ impl std::error::Error for Socks5Error {
             Self::Protocol(e) => Some(e),
             Self::Encode(e) => Some(e),
             Self::Line(e) => Some(e),
+            Self::Relay(e) => Some(e),
             Self::Io(e) => Some(e),
         }
     }
@@ -86,8 +89,7 @@ async fn handle_connect(
             write_reply(local, 0x00, bound)
                 .await
                 .map_err(Socks5Error::Io)?;
-            let _ = tunnel.relay(local).await;
-            Ok(())
+            tunnel.relay(local).await.map_err(Socks5Error::Relay)
         }
         Err(error) => {
             let _ = write_reply(local, map_line_rep(&error), bound).await;
@@ -119,8 +121,10 @@ async fn handle_udp_associate(
         .map_err(Socks5Error::Io)?;
 
     // LINE ownership is fixed for this association; control EOF ends it.
-    let _ = tunnel.relay_socks5_udp(&udp, local).await;
-    Ok(())
+    tunnel
+        .relay_socks5_udp(&udp, local)
+        .await
+        .map_err(Socks5Error::Relay)
 }
 
 async fn bind_udp_relay(tcp_bound: SocketAddr) -> std::io::Result<UdpSocket> {

@@ -95,7 +95,7 @@ pub(super) async fn run_listener(
     // Qualification diagnostics use the existing debug log vocabulary. The
     // timer is disabled for ordinary info-level operation and reads the actual
     // JoinSet rather than maintaining another per-connection counter.
-    let ownership_logging = runtime.load().logger.debug_enabled();
+    let logger = runtime.load().logger.clone();
     let mut ownership_tick = time::interval(Duration::from_secs(1));
     ownership_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -130,9 +130,8 @@ pub(super) async fn run_listener(
         report_descriptor_pressure_change(&runtime, &fd_budget, &mut last_pressure);
 
         tokio::select! {
-            _ = ownership_tick.tick(), if ownership_logging => {
-                let snapshot = runtime.load();
-                emit_debug(&snapshot.logger, || LogEvent::ConnectionTaskOwnership {
+            _ = ownership_tick.tick(), if logger.debug_enabled() => {
+                emit_debug(&logger, || LogEvent::ConnectionTaskOwnership {
                     address,
                     tracked_tasks: connections.len(),
                 });

@@ -173,14 +173,15 @@ that by running the real parser and formatter over every one of them.
 
 ## Reload: what is hot and what is cold
 
-`SIGHUP` reloads the file. Most of it is hot:
+`SIGHUP` reloads an `entry` or `landing` configuration. Restart a `client`
+process to apply changes.
 
 | hot — reload applies it | cold — needs a restart |
 | --- | --- |
 | `users` | `role` |
 | `routing` and `outbounds` | `listeners` |
 | `dns` servers | `network` |
-| `log` level and destination | `runtime` (profile, tuning, limits, statusFile) |
+| `log` level, format and destination | `runtime` (profile, tuning, limits, statusFile) |
 | `assets` | `dns` (resolver policy) |
 | landing keys, including rotation | |
 

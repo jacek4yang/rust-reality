@@ -1,7 +1,7 @@
 //! Structured log events and their sinks.
 //!
-//! `LogEvent` enumerates every event the server emits. `Logger` filters by
-//! level, serializes a `LogRecord`, and writes to stderr, a
+//! `LogEvent` enumerates the events servers and clients emit. `Logger` filters by
+//! level, encodes JSON or a text summary, and writes to stderr, a
 //! `RotatingFile` (bounded by `MAX_MANAGED_ROTATIONS`), or nowhere.
 
 use std::{
@@ -9,18 +9,23 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
 
 use super::FailureDetail;
-
-use crate::config::node::log::{FileLogConfig, LogConfig, LogLevel, LogOutput};
+use crate::config::node::{
+    Role,
+    log::{FileLogConfig, LogConfig, LogFormat, LogLevel, LogOutput},
+};
 
 const MAX_MANAGED_ROTATIONS: u16 = 64;
 
@@ -32,6 +37,8 @@ pub enum AdmissionResource {
     Connections,
     /// Concurrent unauthenticated handshakes.
     Handshakes,
+    /// Concurrent DNS resolution permits.
+    DnsLookups,
     /// Accepted Handoff/NXR sockets that have sent no protocol bytes.
     PreAuthIdleConnections,
     /// Concurrent cover fallbacks.
@@ -68,7 +75,6 @@ pub enum RejectionReason {
     SocketConfiguration,
 }
 
-/// Structured operational events whose fields deliberately exclude secrets.
 /// One backend's startup capability, with a fixed decline category.
 ///
 /// Neither field can carry a target, an SNI value, or a payload: both are fixed
@@ -85,9 +91,38 @@ pub struct BackendStatus {
     pub decline_reason: Option<&'static str>,
 }
 
+/// Client failure categories exclude request contents and arbitrary error strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFailure {
+    LocalProtocol,
+    LocalIo,
+    LineConfiguration,
+    LineSelection,
+    LineDial,
+    LineHandshake,
+    LineSession,
+    Relay,
+}
+
+/// Structured operational events whose fields deliberately exclude secrets.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LogEvent {
+    /// A loopback proxy listener is ready.
+    ClientListening {
+        protocol: &'static str,
+        address: SocketAddr,
+        line_group: String,
+    },
+    /// No destination name, request bytes or credential can enter this record.
+    ClientFailure {
+        protocol: &'static str,
+        address: SocketAddr,
+        cause: ClientFailure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        errno: Option<i32>,
+    },
     /// Debug proof that an immutable generation has released its final owner.
     GenerationRetired {
         /// Retired immutable generation.
@@ -142,6 +177,42 @@ pub enum LogEvent {
         warm_ready: u64,
         /// Speculative connections held by that authority.
         warm_connecting: u64,
+    },
+    /// Bind phase complete. Counts reflect sockets that actually bound.
+    ServerReady {
+        role: Role,
+        version: &'static str,
+        generation: u64,
+        protocol: &'static str,
+        tcp_listeners: usize,
+        udp_listeners: usize,
+    },
+    /// Process gauges sampled by the resource monitor, never on the packet path.
+    RuntimeStatus {
+        role: Role,
+        generation: u64,
+        admitted_connections: u64,
+        connection_ceiling: u64,
+        handshakes: u64,
+        fd_units_in_use: u64,
+        fd_capacity: u64,
+        fd_pressure_state: &'static str,
+        warm_ready: u64,
+        warm_connecting: u64,
+        pressure_state: &'static str,
+        memory_bytes_in_use: Option<u64>,
+        memory_source: Option<&'static str>,
+    },
+    /// Cumulative totals since this Handoff UDP listener bound, across reloads.
+    HandoffUdpStatus {
+        address: SocketAddr,
+        sessions_opened: u64,
+        sessions_closed: u64,
+        uplink_datagrams: u64,
+        downlink_datagrams: u64,
+        blocked_datagrams: u64,
+        rejected_packets: u64,
+        refused_opens: u64,
     },
     /// Process startup began.
     ServerStarting,
@@ -552,6 +623,8 @@ pub enum LogEvent {
     },
     /// Bounded per-connection completion counters. Emitted only at debug level.
     ConnectionCompleted {
+        /// The same peer already reported at accept and close.
+        peer: SocketAddr,
         /// Session wall-clock duration.
         duration_ms: u64,
         /// Client bytes delivered to the destination.
@@ -596,7 +669,11 @@ pub enum LogEvent {
 impl LogEvent {
     fn level(&self) -> LogLevel {
         match self {
-            Self::ServerStarting
+            Self::ClientListening { .. }
+            | Self::HandoffUdpStatus { .. }
+            | Self::RuntimeStatus { .. }
+            | Self::ServerReady { .. }
+            | Self::ServerStarting
             | Self::ConfigurationPublished { .. }
             | Self::ListenerStarted { .. }
             | Self::ListenerTopologyActive { .. }
@@ -608,7 +685,11 @@ impl LogEvent {
             | Self::CoverPoolSummary { .. }
             | Self::TransportPoolSummary { .. }
             | Self::CoverProfileSummary { .. } => LogLevel::Info,
-            Self::ResourceOwnership { .. }
+            Self::ClientFailure {
+                cause: ClientFailure::LocalIo | ClientFailure::LocalProtocol | ClientFailure::Relay,
+                ..
+            }
+            | Self::ResourceOwnership { .. }
             | Self::GenerationRetired { .. }
             | Self::ConnectionTaskOwnership { .. }
             | Self::ConnectionAccepted { .. }
@@ -616,7 +697,8 @@ impl LogEvent {
             | Self::HandoffUdpSessionEnded { .. }
             | Self::CoverFlightSelected { .. }
             | Self::ConnectionCompleted { .. } => LogLevel::Debug,
-            Self::ConnectionRejected { .. }
+            Self::ClientFailure { .. }
+            | Self::ConnectionRejected { .. }
             | Self::AdmissionLimited { .. }
             | Self::ConfigurationRejected { .. }
             | Self::ListenerFamilyUnavailable { .. }
@@ -659,7 +741,7 @@ pub enum LogWriteError {
     Io(io::Error),
     /// JSON event encoding failed.
     Encode(serde_json::Error),
-    /// A previous writer panicked while holding the file sink lock.
+    /// A previous writer panicked while holding the sink lock.
     Unavailable,
     /// A single encoded event exceeds the configured per-file limit.
     EventTooLarge,
@@ -668,7 +750,7 @@ pub enum LogWriteError {
 impl fmt::Display for LogWriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(_) => formatter.write_str("log sink I/O failed"),
+            Self::Io(error) => write!(formatter, "log sink I/O failed ({})", error.kind()),
             Self::Encode(_) => formatter.write_str("log event encoding failed"),
             Self::Unavailable => formatter.write_str("log sink is unavailable"),
             Self::EventTooLarge => formatter.write_str("encoded log event exceeds maxBytes"),
@@ -701,32 +783,20 @@ impl From<serde_json::Error> for LogWriteError {
 enum Sink {
     None,
     Stderr,
-    File(Mutex<RotatingFile>),
+    File(RotatingFile),
 }
 
-/// Cloneable, level-filtered logger with a fixed secret-free event vocabulary.
-#[derive(Clone)]
-pub struct Logger {
-    minimum_level: LogLevel,
-    sink: Arc<Sink>,
+struct Writer {
+    format: LogFormat,
+    sink: Sink,
 }
 
-impl Logger {
-    /// Opens the configured sink and enforces existing file retention immediately.
-    ///
-    /// `journald` intentionally writes to standard error so systemd owns framing,
-    /// metadata, rate limiting, and persistence policy. `none` opens nothing:
-    /// no file is created and no descriptor is written.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a file sink directory cannot be created, the active file
-    /// cannot be opened, or existing rotations cannot be brought within bounds.
-    pub fn new(config: &LogConfig) -> Result<Self, LogWriteError> {
+impl Writer {
+    fn open(config: &LogConfig) -> Result<Self, LogWriteError> {
         let sink = match (config.output(), config.file.as_ref()) {
             (LogOutput::None, _) => Sink::None,
             (LogOutput::Stderr | LogOutput::Journald, _) => Sink::Stderr,
-            (LogOutput::File, Some(file)) => Sink::File(Mutex::new(RotatingFile::open(file)?)),
+            (LogOutput::File, Some(file)) => Sink::File(RotatingFile::open(file)?),
             (LogOutput::File, None) => {
                 return Err(LogWriteError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -735,55 +805,140 @@ impl Logger {
             }
         };
         Ok(Self {
-            minimum_level: config.level(),
-            sink: Arc::new(sink),
+            format: config
+                .format
+                .unwrap_or_else(|| default_format(config.output(), || io::stderr().is_terminal())),
+            sink,
+        })
+    }
+}
+
+fn default_format(output: LogOutput, terminal: impl FnOnce() -> bool) -> LogFormat {
+    if output == LogOutput::Stderr && terminal() {
+        LogFormat::Text
+    } else {
+        LogFormat::Json
+    }
+}
+
+struct Output {
+    // Zero silences the sink. Disabled debug observations never take the writer lock.
+    level: AtomicU8,
+    writer: Mutex<Writer>,
+}
+
+/// All live generations use one writer, including retiring sessions and UDP listeners.
+#[derive(Clone)]
+pub struct Logger {
+    role: Option<Role>,
+    output: Arc<Output>,
+}
+
+impl Logger {
+    /// Opens the configured sink and enforces existing file retention immediately.
+    ///
+    /// `journald` writes to standard error so systemd owns framing and metadata.
+    /// `none` opens nothing and filters events before encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured file set could not be opened or bounded.
+    pub fn new(config: &LogConfig) -> Result<Self, LogWriteError> {
+        Ok(Self {
+            role: None,
+            output: Arc::new(Output {
+                level: AtomicU8::new(filter_rank(config)),
+                writer: Mutex::new(Writer::open(config)?),
+            }),
         })
     }
 
-    /// Emits one structured event if its level passes the configured filter.
+    pub(crate) fn with_role(mut self, role: Role) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Serialize changes with full records, including rotation of a shared path.
+    /// A failed open leaves all handles on their last working output.
+    pub(crate) fn reconfigure(&self, config: &LogConfig) -> Result<(), LogWriteError> {
+        let mut writer = self
+            .output
+            .writer
+            .lock()
+            .map_err(|_| LogWriteError::Unavailable)?;
+        *writer = Writer::open(config)?;
+        self.output
+            .level
+            .store(filter_rank(config), Ordering::Release);
+        Ok(())
+    }
+
+    fn enabled(&self, level: LogLevel) -> bool {
+        level_rank(level) <= self.output.level.load(Ordering::Acquire)
+    }
+
+    /// Emits one event if its level passes the configured filter.
     ///
     /// # Errors
     ///
     /// Returns an error if serialization or sink I/O fails. Callers should avoid
     /// turning a log failure into a data-path panic.
     pub fn emit(&self, event: &LogEvent) -> Result<(), LogWriteError> {
-        if matches!(self.sink.as_ref(), Sink::None)
-            || level_rank(event.level()) > level_rank(self.minimum_level)
-        {
+        let level = event.level();
+        if !self.enabled(level) {
             return Ok(());
         }
-
-        let record = LogRecord {
-            timestamp_unix_ms: unix_time_ms(),
-            level: event.level(),
-            event,
+        let mut writer = self
+            .output
+            .writer
+            .lock()
+            .map_err(|_| LogWriteError::Unavailable)?;
+        // A reload may have raised the severity floor while we waited.
+        if !self.enabled(level) {
+            return Ok(());
+        }
+        let timestamp_unix_ms = unix_time_ms();
+        let mut encoded = match writer.format {
+            LogFormat::Json => serde_json::to_vec(&LogRecord {
+                timestamp_unix_ms,
+                level,
+                event,
+            })?,
+            LogFormat::Text => super::text::render(timestamp_unix_ms, level, self.role, event),
         };
-        let mut encoded = serde_json::to_vec(&record)?;
         encoded.push(b'\n');
-        match self.sink.as_ref() {
+        match &mut writer.sink {
             Sink::None => Ok(()),
             Sink::Stderr => io::stderr().lock().write_all(&encoded).map_err(Into::into),
-            Sink::File(file) => file
-                .lock()
-                .map_err(|_| LogWriteError::Unavailable)?
-                .write(&encoded),
+            Sink::File(file) => file.write(&encoded),
         }
     }
 
     /// Returns whether debug-only evidence will reach the configured sink.
     #[must_use]
     pub fn debug_enabled(&self) -> bool {
-        !matches!(self.sink.as_ref(), Sink::None)
-            && level_rank(LogLevel::Debug) <= level_rank(self.minimum_level)
+        self.enabled(LogLevel::Debug)
+    }
+
+    pub(crate) fn info_enabled(&self) -> bool {
+        self.enabled(LogLevel::Info)
+    }
+}
+
+fn filter_rank(config: &LogConfig) -> u8 {
+    if config.output() == LogOutput::None {
+        0
+    } else {
+        level_rank(config.level())
     }
 }
 
 const fn level_rank(level: LogLevel) -> u8 {
     match level {
-        LogLevel::Error => 0,
-        LogLevel::Warn => 1,
-        LogLevel::Info => 2,
-        LogLevel::Debug => 3,
+        LogLevel::Error => 1,
+        LogLevel::Warn => 2,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 4,
     }
 }
 
@@ -935,6 +1090,64 @@ mod tests {
     use super::{AdmissionResource, LogEvent, Logger};
     use crate::config::node::log::{FileLogConfig, LogConfig, LogLevel, LogOutput};
 
+    #[test]
+    fn only_interactive_stderr_defaults_to_text() {
+        use super::{LogFormat, default_format};
+        for output in [
+            LogOutput::Stderr,
+            LogOutput::Journald,
+            LogOutput::File,
+            LogOutput::None,
+        ] {
+            assert_eq!(default_format(output, || false), LogFormat::Json);
+            assert_eq!(
+                default_format(output, || true) == LogFormat::Text,
+                output == LogOutput::Stderr
+            );
+        }
+        for format in ["json", "text"] {
+            let config: LogConfig =
+                serde_json::from_value(serde_json::json!({"format": format})).unwrap();
+            let writer = super::Writer::open(&config).unwrap();
+            assert_eq!(serde_json::to_value(writer.format).unwrap(), format);
+        }
+        assert!(serde_json::from_str::<LogConfig>(r#"{"format":"pretty"}"#).is_err());
+    }
+
+    #[test]
+    fn text_respects_filtering_and_file_rotation() {
+        let directory = test_directory();
+        let path = directory.join("text.log");
+        let config: LogConfig = serde_json::from_value(serde_json::json!({
+            "format":"text","output":"file","level":"warn",
+            "file":{"path":path,"maxBytes":256,"maxFiles":2,"maxTotalBytes":512}
+        }))
+        .unwrap();
+        let logger = Logger::new(&config).unwrap().with_role(super::Role::Entry);
+        for _ in 0..10 {
+            logger.emit(&LogEvent::ServerStarting).unwrap();
+            logger
+                .emit(&LogEvent::AdmissionLimited {
+                    resource: AdmissionResource::DnsLookups,
+                })
+                .unwrap();
+        }
+        let files: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            let text = fs::read_to_string(file.path()).unwrap();
+            assert!(text.len() <= 256 && text.ends_with('\n'));
+            assert!(
+                text.lines()
+                    .all(|line| line.contains("warn  [entry] Admission limited | DNS lookups"))
+            );
+        }
+        cleanup(&directory);
+    }
+
     static TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
     /// rr-dev qualification (Native benches, Frozen stability) matches these
@@ -1008,6 +1221,7 @@ mod tests {
             ),
             (
                 LogEvent::ConnectionCompleted {
+                    peer: address,
                     duration_ms: 0,
                     uplink_bytes: 0,
                     downlink_bytes: 0,
@@ -1180,6 +1394,7 @@ mod tests {
         // proves the sink itself never opens the path.
         let logger = Logger::new(&LogConfig {
             level: Some(LogLevel::Debug),
+            format: None,
             output: Some(LogOutput::None),
             file: Some(FileLogConfig {
                 path: path.clone(),
@@ -1207,6 +1422,7 @@ mod tests {
     fn debug_enabled_reflects_level_for_real_sinks() {
         let stderr_info = Logger::new(&LogConfig {
             level: Some(LogLevel::Info),
+            format: None,
             output: Some(LogOutput::Stderr),
             file: None,
         })
@@ -1215,6 +1431,7 @@ mod tests {
 
         let stderr_debug = Logger::new(&LogConfig {
             level: Some(LogLevel::Debug),
+            format: None,
             output: Some(LogOutput::Stderr),
             file: None,
         })
@@ -1309,6 +1526,7 @@ mod tests {
     ) -> Logger {
         Logger::new(&LogConfig {
             level: Some(level),
+            format: None,
             output: Some(LogOutput::File),
             file: Some(FileLogConfig {
                 path: path.to_path_buf(),
@@ -1339,6 +1557,7 @@ mod tests {
         let cases = [
             (AdmissionResource::Connections, "connections"),
             (AdmissionResource::Handshakes, "handshakes"),
+            (AdmissionResource::DnsLookups, "dns_lookups"),
             (
                 AdmissionResource::PreAuthIdleConnections,
                 "pre_auth_idle_connections",

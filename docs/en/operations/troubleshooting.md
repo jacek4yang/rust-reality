@@ -312,13 +312,29 @@ Check `high`, `oom` and `oom_kill` in `memory.events` for signs of pressure.
 
 ## Reading the logs
 
-Events are JSON, one per line, so `jq` works:
+For a live view, run `sudo journalctl -u rust-reality -f -o cat`.
+With [text logging](deployment.md#logging), a refused Handoff connection
+on the entry node can look like this.
 
-```shell
-sudo journalctl -u rust-reality -o cat | jq -c 'select(.level != "info")'
+```text
+2026-12-20T12:34:56.789Z warn  [entry] Connection from 192.0.2.10:45123 | outbound failure | Handoff transfer to LANDING | connection refused (errno 111) | Check the LANDING listener and port
 ```
 
-Useful ones:
+The address after `Connection from` is the peer that connected to LINE.
+Check the LANDING listener at the same UTC time. A refusal at the
+`LANDING destination connect` stage points instead to a connection from
+LANDING to the destination.
+
+The journal defaults to JSON under the supplied systemd unit. The commands
+on this page that match event names assume JSON. To inspect recent warnings
+while skipping plain systemd messages and compiler-style diagnostics, run
+
+```shell
+sudo journalctl -u rust-reality --since "15 min ago" -o cat --no-pager |
+  jq -Rc 'fromjson? | objects | select(.level == "warn" or .level == "error")'
+```
+
+### JSON events
 
 | event | meaning |
 | --- | --- |
@@ -326,11 +342,39 @@ Useful ones:
 | `machine_report` | what was detected, under `dedicated` |
 | `descriptor_budget_report` | the descriptor plan; `fd_clamped` matters |
 | `listener_started` | a socket is accepting |
+| `server_ready` | local startup completed |
+| `runtime_status` | periodic server resource snapshot |
+| `handoff_udp_status` | cumulative counters for one LANDING UDP listener |
+| `client_listening` | the local address, protocol and LINE group |
+| `client_failure` | the local listener and failure category in `cause` |
 | `configuration_published` | a generation went live |
 | `configuration_rejected` | a reload was refused; the full diagnostic is on stderr |
 | `connection_rejected` | one connection failed; `reason` classifies it |
 | `admission_limited` | a ceiling was reached; `resource` names it |
 | `handoff_rotation_window_open` | retired landing keys are still accepted |
+
+At `info`, servers emit `runtime_status` about once a minute. Compare
+admitted connections with their current ceiling. `fd_units_in_use` counts
+budget reservations and can differ from the open descriptor count. Check
+handshakes, ready and connecting warm sockets, and pressure alongside these
+figures. Compare memory readings from the same source. If no pressure
+sample is available, the monitor tries to read the process RSS.
+An unavailable sample gives no usage estimate. Check the role and
+generation before comparing snapshots across reloads. For
+`admission_limited` with `resource: "dns_lookups"`, check resolver response
+times before changing connection limits.
+
+For Handoff UDP, compare two `handoff_udp_status` records for the same
+listener. Counters start at bind and survive reloads. Subtract successive
+values to see what changed. An increase in `blocked_datagrams` means the
+local send buffer could not accept data. `rejected_packets` counts rejected
+packets and `refused_opens` counts OPEN requests refused by policy or capacity.
+
+On the client, a `line_dial` warning suggests checking LINE's listener and
+network path. For `line_handshake`, verify REALITY settings and clock
+synchronization. For `line_session`, compare entry logs at the same time.
+With `line_selection`, check candidate reachability and the selection timeout.
+Use `debug` briefly for `local_protocol`, `local_io` and `relay` failures.
 
 `connection_rejected` reasons: `authentication`, `resource_limit`, `timeout`,
 `outbound`, `protocol`, `socket_configuration`. `authentication` on a public
@@ -369,8 +413,10 @@ inside a nested TLS record, the rejection carries `failure.stage:
 reset (RST) is a socket failure and appears as `outbound` with
 `failure.cause: "connection_reset"`.
 
-Set `log.level` to `debug` for per-connection events. It is verbose, and it is
-the level at which a single connection's life can be followed end to end.
+At `debug`, use the peer address and timestamps to relate
+`connection_completed` to `connection_accepted` and `connection_closed`.
+Return to `info` after diagnosis to limit volume. Review and redact peer
+addresses, group names and local paths before sharing any logs.
 
 ## Still stuck
 
