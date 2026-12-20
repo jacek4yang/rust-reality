@@ -11,12 +11,11 @@
 //! one egress socket per address family, charged to the process descriptor
 //! budget; sessions expire after [`LANDING_UDP_SESSION_IDLE`] without
 //! authenticated traffic in either direction; reassembly is bounded per
-//! session. Unauthenticated packets cost one header parse (or, for an OPEN,
-//! one bounded replay reserve and the candidate trials) and are never
-//! answered.
+//! session. Before OPEN only a bounded queue of DATA/FRAG ciphertext
+//! can be retained. Unauthenticated packets are never answered.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -150,6 +149,59 @@ impl Session {
 // individual sessions and never look up, insert, or remove an entry.
 type Sessions = HashMap<[u8; SESSION_ID_LEN], Arc<Session>>;
 
+const EARLY_LIMIT: usize = 32;
+const EARLY_BYTES: usize = 32 * 1024;
+const EARLY_TTL: Duration = Duration::from_millis(250);
+
+struct EarlyPacket {
+    session_id: [u8; SESSION_ID_LEN],
+    source: SocketAddr,
+    reply_ip: Option<IpAddr>,
+    received: Instant,
+    wire: Box<[u8]>,
+}
+
+#[derive(Default)]
+struct EarlyQueue(VecDeque<EarlyPacket>);
+
+impl EarlyQueue {
+    fn expire(&mut self, now: Instant, stats: &LandingUdpStats) {
+        while self
+            .0
+            .front()
+            .is_some_and(|p| now.duration_since(p.received) >= EARLY_TTL)
+        {
+            self.0.pop_front();
+            stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn hold(
+        &mut self,
+        session_id: [u8; SESSION_ID_LEN],
+        source: SocketAddr,
+        reply_ip: Option<IpAddr>,
+        wire: &[u8],
+        now: Instant,
+        stats: &LandingUdpStats,
+    ) {
+        self.expire(now, stats);
+        if self.0.len() >= EARLY_LIMIT
+            || self.0.iter().map(|p| p.wire.len()).sum::<usize>() + wire.len() > EARLY_BYTES
+        {
+            stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.0.push_back(EarlyPacket {
+            session_id,
+            source,
+            reply_ip,
+            received: now,
+            wire: wire.into(),
+        });
+    }
+}
+
 /// Counters for tests and telemetry.
 #[derive(Default)]
 pub struct LandingUdpStats {
@@ -258,6 +310,7 @@ pub async fn run_landing_udp<P>(
         return;
     };
     let mut sessions = Sessions::new();
+    let mut early = EarlyQueue::default();
     let mut buffer = vec![0_u8; 65_536];
     // One receive task processes all sessions serially on this listener.
     let mut plain = Vec::new();
@@ -274,6 +327,7 @@ pub async fn run_landing_udp<P>(
             // A cooperative yield restarts this biased select at the top.
             // A continuously readable socket must not starve expiry or probes.
             deadline = sweep.tick() => {
+                early.expire(Instant::now(), &stats);
                 sweep_sessions(&socket, &mut sessions, &stats, &logger).await;
                 // Give reads a turn even if a sweep took an entire period.
                 if deadline.elapsed() >= SWEEP_INTERVAL {
@@ -288,7 +342,7 @@ pub async fn run_landing_udp<P>(
                 };
                 let packet = &buffer[..length];
                 handle_packet(
-                    packet, &mut plain, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions,
+                    packet, &mut plain, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions, &mut early,
                     &fd_budget, &stats, &logger,
                 ).await;
             }
@@ -347,6 +401,7 @@ async fn handle_packet<P>(
     policy: &P,
     replay: &HandoffReplayCache,
     sessions: &mut Sessions,
+    early: &mut EarlyQueue,
     fd_budget: &FdBudget,
     stats: &Arc<LandingUdpStats>,
     logger: &Logger,
@@ -386,12 +441,60 @@ async fn handle_packet<P>(
             packet, source, socket, bind_ip, reply_ip, policy, replay, sessions, stats,
         )
         .await;
+        if let Some(session) = sessions.get(&session_id) {
+            // Only a newly admitted OPEN can drain this listener's queue.
+            // Rotate unrelated entries once, preserving their expiry order.
+            early.expire(Instant::now(), stats);
+            for _ in 0..early.0.len() {
+                let Some(p) = early.0.pop_front() else { break };
+                if p.session_id != session_id {
+                    early.0.push_back(p);
+                } else if p.source == source
+                    && p.reply_ip == reply_ip
+                    && p.received.elapsed() < EARLY_TTL
+                {
+                    // Only DATA and FRAG enter the queue. Neither can close a session.
+                    let _ =
+                        receive_session(&p.wire, plain, source, socket, session, fd_budget, stats)
+                            .await;
+                } else {
+                    stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         return;
     }
     let Some(session) = existing else {
-        stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+        if matches!(packet_type, PacketType::Data | PacketType::Frag) {
+            early.hold(session_id, source, reply_ip, packet, Instant::now(), stats);
+        } else {
+            stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     };
+    if let SessionAction::Close =
+        receive_session(packet, plain, source, socket, session, fd_budget, stats).await
+        && let Some(session) = sessions.remove(&session_id)
+    {
+        stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
+        session_ended(logger, &session, HandoffUdpEndReason::Close).await;
+    }
+}
+
+enum SessionAction {
+    Keep,
+    Close,
+}
+
+async fn receive_session(
+    packet: &[u8],
+    plain: &mut Vec<u8>,
+    source: SocketAddr,
+    socket: &Arc<UdpSocket>,
+    session: &Arc<Session>,
+    fd_budget: &FdBudget,
+    stats: &Arc<LandingUdpStats>,
+) -> SessionAction {
     let now = Instant::now();
     let peer = session.peer();
     let received = {
@@ -404,7 +507,7 @@ async fn handle_packet<P>(
     };
     let Ok(received) = received else {
         stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
-        return;
+        return SessionAction::Keep;
     };
     // An authenticated packet with a fresh counter from a new address is LINE
     // behind a rebinding NAT: follow it.
@@ -419,7 +522,7 @@ async fn handle_packet<P>(
         Received::Data(destination, payload) => {
             let Some(egress) = egress_for(session, destination, socket, fd_budget, stats).await
             else {
-                return;
+                return SessionAction::Keep;
             };
             // A full destination socket costs one datagram. Other sessions
             // on this listener and later sends on this socket can progress.
@@ -433,14 +536,10 @@ async fn handle_packet<P>(
             // The sender was authenticated above, including a possible NAT rebind.
             let _ = send(socket, session.target(source), reply).await;
         }
-        Received::Close => {
-            if let Some(session) = sessions.remove(&session_id) {
-                stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
-                session_ended(logger, &session, HandoffUdpEndReason::Close).await;
-            }
-        }
+        Received::Close => return SessionAction::Close,
         Received::OpenAck | Received::Handled => {}
     }
+    SessionAction::Keep
 }
 
 #[allow(
@@ -619,6 +718,32 @@ mod tests {
         },
     };
 
+    #[test]
+    fn early_packets_have_listener_wide_count_byte_and_age_limits() {
+        let mut queue = EarlyQueue::default();
+        let stats = LandingUdpStats::default();
+        let now = Instant::now();
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 42));
+        let id = [1; SESSION_ID_LEN];
+        for _ in 0..=EARLY_LIMIT {
+            queue.hold(id, peer, None, &[0; 64], now, &stats);
+        }
+        assert_eq!(queue.0.len(), EARLY_LIMIT);
+        queue.expire(now + EARLY_TTL - Duration::from_nanos(1), &stats);
+        assert_eq!(queue.0.len(), EARLY_LIMIT);
+        let later = now + EARLY_TTL;
+        queue.hold(id, peer, None, &vec![0; EARLY_BYTES], later, &stats);
+        queue.hold(id, peer, None, &[1; 64], later, &stats);
+        assert_eq!(queue.0.len(), 1);
+        assert_eq!(queue.0[0].wire.len(), EARLY_BYTES);
+        queue.expire(later + EARLY_TTL, &stats);
+        assert!(queue.0.is_empty());
+        assert_eq!(
+            stats.rejected_packets.load(Ordering::Relaxed),
+            u64::try_from(EARLY_LIMIT + 3).unwrap()
+        );
+    }
+
     async fn loopback_session(
         stats: &LandingUdpStats,
     ) -> (Arc<UdpSocket>, Arc<Session>, UdpChannel) {
@@ -679,6 +804,7 @@ mod tests {
             .block_on(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
             .unwrap();
         let target = sink.local_addr().unwrap();
+        let mut early = EarlyQueue::default();
         let mut sessions = Sessions::from([(line.session_id(), Arc::clone(&session))]);
         let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).unwrap();
         let budget = FdBudget::new(1);
@@ -705,6 +831,7 @@ mod tests {
                 &|| None,
                 &replay,
                 &mut sessions,
+                &mut early,
                 &budget,
                 &stats,
                 &logger,

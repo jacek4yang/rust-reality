@@ -120,3 +120,4 @@ of the law is what it is.
 | [0076](0076-batch-ready-handoff-replies.md) | Batch ready Handoff replies after reassembly | Accepted |
 | [0077](0077-share-unchanged-geo-labels.md) | Share unchanged Geo indexes across routing snapshots | Accepted |
 | [0078](0078-isolate-blocked-handoff-udp-egress.md) | Isolate blocked Handoff UDP egress | Accepted |
+| [0079](0079-handoff-udp-before-open.md) | Bound Handoff UDP ciphertext before OPEN | Accepted |
