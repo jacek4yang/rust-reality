@@ -8,11 +8,11 @@
 
 `rust-reality` 是面向 Linux 的单二进制代理服务端。唯一的公网客户端入口是
 **VLESS + REALITY + `xtls-rprx-vision`**。可选的独立 NXR 协议用于把线路机上
-每一条已认证用户流量转发到仅受防火墙信任的落地机。Handoff 则是：线路机完成
-初始握手与认证后变成薄的密文转发角色，并把密封的 TLS 会话状态与密钥交给落地
-机，由落地机重建记录层。LINE→LANDING 跳上仍是客户端 TLS 密文，但落地机位于
-可解密的信任边界之内。NXR 把会话密钥留在线路机；Handoff 把密钥属主转移到落地
-机。
+已认证的用户流量逐条转发到受防火墙保护的落地机，客户端会话密钥仍留在
+线路机。使用 TCP Handoff 时，线路机完成客户端握手与认证后，将密封的 TLS
+会话状态和密钥交给落地机，此后只转发客户端 TLS 密文。落地机可以解密流量，
+必须可信。使用 Handoff XUDP 时，线路机保留客户端会话，通过独立的加密 UDP
+通道将已授权的数据报发给落地机。
 
 新贡献者请从 [CONTRIBUTING.md](CONTRIBUTING.md) 和
 [中文文档索引](docs/zh-CN/index.md) 开始；它们会继续指向架构、仓库归属、
@@ -36,11 +36,15 @@
   当前资格验证版本统一记录于[参考 fixture](tools/fixtures/stock-xray.json)。
 - v2.4.2 修复多条 LINE 通过不同 IP 连接同一台 LANDING 时可能收不到 Handoff UDP
   回包的问题。通配监听的 LANDING 使用收到 OPEN 的本地 IP 回复对应的 LINE。
+  首个请求比 OPEN 略早到达时，LANDING 也能处理该请求。
   若 LANDING 丢失会话状态，LINE 可以在保留 Xray 连接的同时向原地址重建
   加密 UDP 通道。公网 UDP 源端口可能变化。每个出站标签使用独立的 XUDP 关联。参见
   [Handoff 配置](docs/zh-CN/configuration/handoff.md)、
   [原生通道设计](docs/adr/0069-native-udp-channel-for-handoff-xudp.md)和
   [通道恢复机制](docs/adr/0075-handoff-udp-channel-recovery.md)。
+- LINE 在相邻路由快照之间[复用未变化的 GeoIP 和 GeoSite 索引](docs/adr/0077-share-unchanged-geo-labels.md)，
+  已有连接继续使用原来的规则。突发连接数回落后，glibc 构建还会
+  [请求分配器将空闲堆页归还内核](docs/adr/0072-glibc-malloc-trim-after-connection-burst.md)。
 - 统一客户端提供逐 LINE 的 Chrome 156.0.8078.74 与 Firefox 159.0
   ClientHello 指纹，并以原生 Windows 浏览器抓包验证。参见
   [客户端配置](docs/zh-CN/configuration/client.md)。

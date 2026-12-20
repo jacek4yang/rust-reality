@@ -9,13 +9,13 @@ English | [简体中文](README.zh-CN.md)
 `rust-reality` is a Linux-focused, single-binary proxy server. Its only public
 client entry is **VLESS + REALITY + `xtls-rprx-vision`**. An optional, separate
 NXR protocol carries authenticated per-flow traffic from a public line node to
-a firewall-restricted landing node. The Handoff protocol instead finishes the
-client handshake and auth on the line node, then transfers sealed TLS session
-state and keys to the landing so that node can rebuild the record layer; after
-transfer the line node is only a thin ciphertext forwarder. The LINE→LANDING
-hop still carries client TLS ciphertext, but the landing is inside the
-decrypting trust boundary. NXR keeps session keys on the line; Handoff moves
-key ownership to the landing.
+a firewall-restricted landing node. NXR keeps client session keys on the line.
+With TCP Handoff, the line node completes the client handshake and
+authentication, then transfers sealed TLS session state and keys to the
+landing. The line node relays client TLS ciphertext.
+The landing can decrypt it and must be trusted. With Handoff XUDP, the line
+node retains the client session and sends authorized datagrams over a
+separate encrypted UDP channel to the landing.
 
 New contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
 [documentation index](docs/en/index.md); together they route development work
@@ -41,13 +41,19 @@ Xray-compatible client
   [the reference fixture](tools/fixtures/stock-xray.json).
 - In v2.4.2 a wildcard LANDING replies to each LINE from the IP address
   that received its Handoff UDP OPEN. This keeps replies reachable when
-  different LINE nodes contact different addresses on one LANDING.
+  different LINE nodes contact different addresses on one LANDING. LANDING
+  can also handle a first request that arrives just before its OPEN.
   If LANDING loses its session state, LINE can reopen the encrypted UDP
   channel to the same address while Xray stays connected. The public UDP
   source port can change. Use one XUDP association per outbound tag.
   See [Handoff configuration](docs/en/configuration/handoff.md)
   and the decisions on the [native channel](docs/adr/0069-native-udp-channel-for-handoff-xudp.md)
   and [channel recovery](docs/adr/0075-handoff-udp-channel-recovery.md).
+- LINE [shares unchanged GeoIP and GeoSite indexes](docs/adr/0077-share-unchanged-geo-labels.md)
+  across routing snapshots while existing connections keep their original
+  rules. After a connection burst subsides, glibc builds also
+  [ask the allocator to return free heap pages](docs/adr/0072-glibc-malloc-trim-after-connection-burst.md)
+  to the kernel.
 - Per-LINE Chrome 156.0.8078.74 and Firefox 159.0 ClientHello profiles in the
   unified client are verified against native Windows browser captures. See
   [client configuration](docs/en/configuration/client.md).
