@@ -301,12 +301,22 @@ impl PmtuProber {
         }
     }
 
+    /// A locally blocked send consumed no path attempt. Keep the retry
+    /// deadline and allow late ACKs for earlier transmissions of this probe.
+    pub(crate) fn on_probe_blocked(&mut self, id: u32) {
+        if let Some(probe) = &mut self.outstanding
+            && probe.id == id
+        {
+            probe.attempts = probe.attempts.saturating_sub(1);
+        }
+    }
+
     /// Applies one authenticated PROBE_ACK.
     pub fn on_probe_ack(&mut self, id: u32, size: usize, now: Instant) {
         let Some(outstanding) = self.outstanding else {
             return;
         };
-        if outstanding.id != id || outstanding.size != size {
+        if outstanding.attempts == 0 || outstanding.id != id || outstanding.size != size {
             return;
         }
         self.outstanding = None;

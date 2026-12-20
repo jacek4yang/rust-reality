@@ -270,7 +270,6 @@ impl VisionHandler {
         let mut uplink_bytes = 0_u64;
         let mut downlink_bytes = 0_u64;
         let mut downlink_frame = Vec::new();
-        let mut vision_frame = Vec::new();
         let idle = XUDP_ASSOCIATION_IDLE;
 
         // Keep one close path for both opening-batch and later errors.
@@ -326,18 +325,18 @@ impl VisionHandler {
                     }
                     recv = assoc.recv_downlink_frame(&mut downlink_frame, Instant::now()) => {
                         recv.map_err(VisionSessionError::Xudp)?;
-                        encoder
-                            .encode(
-                                &downlink_frame,
-                                VisionCommand::Continue,
-                                false,
-                                &mut vision_frame,
-                            )
+                        let plan = encoder
+                            .plan(downlink_frame.len(), VisionCommand::Continue, false)
                             .map_err(VisionSessionError::VisionEncode)?;
                         client_writer
-                            .write_application(&vision_frame, self.io_timeout)
+                            .write_assembled(
+                                plan.wire_len(),
+                                |out| encoder.assemble(&plan, &downlink_frame, out),
+                                self.io_timeout,
+                            )
                             .await
                             .map_err(VisionSessionError::Tls)?;
+                        encoder.commit(&plan);
                         downlink_bytes =
                             downlink_bytes.saturating_add(downlink_frame.len() as u64);
                         activity.progress();
@@ -413,7 +412,7 @@ impl XudpLandwardAssociation<'_> {
         match self {
             Self::Direct(assoc, buf) => assoc.recv_downlink_frame(buf, output, now).await,
             Self::Nxr(assoc) => assoc.recv_downlink_frame(output, now).await,
-            Self::Handoff(assoc) => assoc.recv_downlink_frame(output).await,
+            Self::Handoff(assoc) => assoc.recv_downlink_batch(output).await,
         }
     }
 

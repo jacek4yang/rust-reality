@@ -66,6 +66,55 @@ fn loads_xray_geosite_and_geoip_wire_shapes() {
 }
 
 #[test]
+fn reload_shares_unchanged_labels_without_retaining_the_previous_snapshot() {
+    let (config, directory) = fixture();
+    let store = AssetStore::new(&config).unwrap();
+    let initial = store.load();
+    let weak = Arc::downgrade(&initial);
+
+    // Change an unrelated label and the reverse bit on the requested IP
+    // label. Only the latter may invalidate an index.
+    let mut site = geosite_list();
+    let mut extra = Vec::new();
+    bytes_field(&mut extra, 1, b"UNUSED");
+    bytes_field(&mut site, 1, &extra);
+    fs::write(directory.join("geosite.dat"), site).unwrap();
+    fs::write(directory.join("geoip.dat"), geoip_with_reverse(true)).unwrap();
+    assert_eq!(store.reload(&config).unwrap(), 1);
+    let current = store.load();
+    assert!(Arc::ptr_eq(
+        &initial.domains[&AssetSource::GeoSite]["test"],
+        &current.domains[&AssetSource::GeoSite]["test"],
+    ));
+    assert_eq!(current.summary().domain_labels, 1);
+    let ip = Ipv4Addr::new(10, 0, 0, 1).into();
+    assert!(initial.matches_ip(&AssetSource::GeoIp, "private", ip));
+    assert!(!current.matches_ip(&AssetSource::GeoIp, "private", ip));
+    drop(initial);
+    assert!(weak.upgrade().is_none());
+
+    let mut changed = geosite_list();
+    let index = changed.windows(6).position(|w| w == b"needle").unwrap();
+    changed[index..index + 6].copy_from_slice(b"thread");
+    fs::write(directory.join("geosite.dat"), &changed).unwrap();
+    assert_eq!(store.reload(&config).unwrap(), 2);
+    let next = store.load();
+    assert!(Arc::ptr_eq(
+        &current.ips[&AssetSource::GeoIp]["private"],
+        &next.ips[&AssetSource::GeoIp]["private"],
+    ));
+    assert!(current.matches_domain(&AssetSource::GeoSite, "test", "needle.test"));
+    assert!(!next.matches_domain(&AssetSource::GeoSite, "test", "needle.test"));
+    assert!(next.matches_domain(&AssetSource::GeoSite, "test", "thread.test"));
+
+    changed.extend_from_within(..);
+    fs::write(directory.join("geosite.dat"), changed).unwrap();
+    assert!(store.reload(&config).is_err(), "duplicate reused label");
+    assert!(Arc::ptr_eq(&next, &store.load()));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn failed_reload_preserves_last_good_snapshot() {
     let (config, directory) = fixture();
     let store = AssetStore::new(&config).expect("initial assets must load");
@@ -432,6 +481,10 @@ fn geosite_list() -> Vec<u8> {
 }
 
 fn geoip_list() -> Vec<u8> {
+    geoip_with_reverse(false)
+}
+
+fn geoip_with_reverse(reverse: bool) -> Vec<u8> {
     let mut cidr = Vec::new();
     bytes_field(&mut cidr, 1, &[10, 0, 0, 0]);
     varint_field(&mut cidr, 2, 8);
@@ -442,6 +495,7 @@ fn geoip_list() -> Vec<u8> {
     bytes_field(&mut entry, 1, b"PRIVATE");
     bytes_field(&mut entry, 2, &cidr);
     bytes_field(&mut entry, 2, &ipv6);
+    varint_field(&mut entry, 3, u64::from(reverse));
     let mut list = Vec::new();
     bytes_field(&mut list, 1, &entry);
     list

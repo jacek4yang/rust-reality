@@ -677,13 +677,13 @@ jobs:
               if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "rust_reality":
                   print(m["executable"])' | tail -n1)
           test -x "$LIB"
-          T=server::handoff::udp::tests::netns_interface_mtu_drop_mid_session_repacketizes_without_loss
-          set +e
-          sudo env RR_NETNS_MTU_TESTS=1 unshare -n "$LIB" --exact "$T" --ignored --nocapture 2>&1 | tee -a "$LOG"
-          status=${PIPESTATUS[0]}
-          set -e
-          grep -F "test $T ... ok" "$LOG"
-          test "$status" -eq 0
+          for T in \
+            server::handoff::udp::tests::netns_blocked_egress_preserves_other_sessions \
+            server::handoff::udp::tests::netns_interface_mtu_drop_mid_session_repacketizes_without_loss \
+            server::handoff::udp::tests::netns_interface_mtu_drop_during_unconfirmed_retry; do
+            sudo env RR_NETNS_MTU_TESTS=1 unshare -n "$LIB" --exact "$T" --ignored --nocapture 2>&1 | tee -a "$LOG"
+            grep -F "test $T ... ok" "$LOG"
+          done
           mapfile -t HBINS < <(find target/debug/deps -maxdepth 1 -type f -name 'quic_h3_udp443_e2e-*' ! -name '*.d' | sort)
           HBIN="${HBINS[-1]}"
           for t in genuine_http3_over_handoff_xudp_udp443_no_tcp_fallback stock_xray_client_handoff_genuine_http3_udp443; do

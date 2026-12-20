@@ -45,6 +45,13 @@ session references. Expiry needs no table clone. Each egress buffer admits
 one extra byte to distinguish an oversized truncated datagram from a
 valid maximum payload.
 
+The listener also owns one reusable plaintext buffer across all its sessions.
+Authenticated DATA and sealed probe replies borrow this buffer until the
+listener finishes forwarding them. The endpoint lock protects authentication,
+reassembly and sealing and is released before either send. A rejected packet
+returns no borrow. LINE reuses one buffer for both directions. Both LANDING
+egress families share one encoding buffer per session, allocated lazily.
+
 ## Verification
 
 The Handoff UDP tests cover a dropped first flight, return loss after

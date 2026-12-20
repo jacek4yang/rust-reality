@@ -1,9 +1,9 @@
 //! Which production module is allowed to know which cryptographic provider.
 //!
-//! `src/crypto/` owns entropy and X25519. Everything else — hashing, HMAC,
-//! HKDF, the record AEAD, Ed25519, ML-KEM — is still called directly from the
-//! protocol module that needs it. That is the honest state of the tree, and
-//! this test writes it down so it can only shrink.
+//! `src/crypto/` owns entropy, key agreement and one-shot SHA-256.
+//! Protocol modules still call providers directly for transcript hashing,
+//! HMAC, HKDF, record AEAD, Ed25519 and ML-KEM. This test records those
+//! dependencies so the list can only shrink.
 //!
 //! The value is not the rule itself; it is that the v2 crypto migration
 //! (issue #225) becomes measurable. Each step deletes lines from
@@ -101,6 +101,9 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "crates/rr-crypto/src/x25519/aarch64.rs",
             "crates/rr-crypto/src/x25519/x86_64.rs",
+            // One-shot digests for Geo indexes, replay keys and cover diagnostics.
+            // ADR 0021 keeps SHA-256 on RustCrypto.
+            "src/crypto/mod.rs",
             "src/protocol/handoff/transfer.rs",
             // ADR 0069: handoff-udp HKDF/HMAC digest (key schedule, OPEN admission tag).
             "src/protocol/handoff/udp/wire.rs",
@@ -111,10 +114,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
             "src/protocol/reality/auth/tests.rs",
             "src/protocol/reality/client_hello.rs",
             "src/protocol/reality/client_verify.rs",
-            "src/protocol/reality/replay.rs",
             "src/protocol/reality/tls13/keys.rs",
             "src/protocol/reality/tls13/messages.rs",
-            "src/server/production/connection.rs",
         ],
     ),
     (

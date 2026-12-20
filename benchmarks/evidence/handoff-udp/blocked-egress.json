@@ -1,0 +1,227 @@
+{
+  "before_commit": "4d9bda1d68f6d6576f8b8ebf04fd888952552938",
+  "build": "cargo build --locked --release, strip=none, debug=line-tables-only, x86_64 Linux",
+  "server_sha256": {
+    "before": "f4a61b77b76095a8e5d7acfde8bb2bf179c8aabbe92506ba07993a22fc568fe8",
+    "after": "c43792e52c12026c44909114f3a686ba57e2c20d15ecac6713eb3a83a07dfc2a"
+  },
+  "client_v241_sha256": "c793d7741bf99b9f502a473ac94e0f78480df210b55ef27827e193b0442789a1",
+  "after_file_sha256": {
+    "src/server/handoff/udp/landing.rs": "35a5fafdf1f6bef689fbf6ea9cfd8ae07d27946553b7abd7c7c0aa4c1bca98b3",
+    "src/server/handoff/udp/endpoint.rs": "7b96e1807591f378f2aa424acd131b2914e125e0c3aca35c5e3b4abc94968985",
+    "src/protocol/handoff/udp/pmtu.rs": "d7ea34acfe6d2be0b23e5c2b67bea19568d6ceb29b882fe252941d83e2708fdf",
+    "crates/rr-linux/src/udp.rs": "d87e8072feb885a39070564c9289d24173126d65e474cc9232a5d7ed7dab3170"
+  },
+  "setup": "Separate network namespaces over veth. Each role pinned to a distinct logical CPU with a one-core quota, 1 GiB memory limit, 8192 descriptors. Both servers change together. Odd pairs before then after, even pairs reversed. Traces separate.",
+  "blocked_egress": {
+    "driver_sha256": "e35ee721f0fdd73ee7b93bafa4844c99c6f61e85e351651d29dc1b569916d9e6",
+    "method": "Wildcard listener, primary address. Two warmed associations. Control has no background. Load sends 140 x 1120 B toward two unresolved neighbours 1 ms apart, pauses 50 ms, samples sockets, then times one 64 B echo on the other association. Verify follow-up and new association. One observation per launch.",
+    "ctrl_before_ns": [
+      523136,
+      627724,
+      576784,
+      404486,
+      644480,
+      920190
+    ],
+    "ctrl_after_ns": [
+      353705,
+      633911,
+      492737,
+      556416,
+      717316,
+      253700
+    ],
+    "full_before_ns": [
+      2888823266,
+      2879866047,
+      2865269589,
+      2893782207,
+      2836129233,
+      2877623598
+    ],
+    "full_after_ns": [
+      1424278,
+      1368288,
+      1285634,
+      1154482,
+      1020838,
+      1544183
+    ],
+    "trace_before": {
+      "sendto_calls_including_retries": 141,
+      "sendto_eagain": 1,
+      "healthy_ns": 2848535168
+    },
+    "trace_after": {
+      "sendto_calls_including_retries": 140,
+      "sendto_eagain": 47,
+      "healthy_ns": 1447846
+    },
+    "codegen": "nm -SC and llvm-objdump: endpoint::send coroutine 2027 to 934 bytes. Connected retains Tokio send. Addressed path uses sendto syscall 44 with flags 0x4040 or sendmsg with packet info. No addressed Tokio send_to wait."
+  },
+  "kernel": "7.0.0-34-generic",
+  "healthy": {
+    "driver_sha256": "5e463f7a835e77ef84c1192c6504b9e183d6427a44345a95dc01cc7979777b8a",
+    "method": "Wildcard secondary address. Each launch 13557 verified echoes including 3 x (384 serial and 4096 window-16, 1252 B). Median of three rates per launch, nearest-rank pooled p99 per mode per launch. CPU microseconds per echo over all three rounds. All launches matched idle FD counts after teardown. No CPU throttling on either server.",
+    "columns": [
+      "window16_pps",
+      "window16_p99_us",
+      "serial_pps",
+      "serial_p99_us",
+      "entry_cpu_usec",
+      "landing_cpu_usec",
+      "entry_system_usec",
+      "landing_system_usec",
+      "client_cpu_usec"
+    ],
+    "before": [
+      [
+        69240.629597,
+        276.034,
+        16279.05074,
+        139.188,
+        14.684003,
+        15.533185,
+        4.614063,
+        6.974182,
+        8.852009
+      ],
+      [
+        68979.843521,
+        288.901,
+        14596.397632,
+        138.898,
+        14.620015,
+        15.509077,
+        5.076265,
+        6.835938,
+        8.78936
+      ],
+      [
+        68097.273564,
+        293.929,
+        16077.915589,
+        142.532,
+        14.636533,
+        15.595833,
+        5.684598,
+        7.429241,
+        8.902827
+      ],
+      [
+        68788.693745,
+        349.568,
+        16155.907877,
+        766.677,
+        14.695536,
+        15.407366,
+        5.737574,
+        7.549851,
+        8.574851
+      ],
+      [
+        69428.493491,
+        274.447,
+        16740.387584,
+        120.263,
+        14.551637,
+        15.386384,
+        5.845387,
+        6.694643,
+        8.839211
+      ],
+      [
+        69139.168402,
+        283.385,
+        16608.352176,
+        134.733,
+        14.280804,
+        15.111533,
+        4.951637,
+        6.947991,
+        8.526265
+      ]
+    ],
+    "after": [
+      [
+        69892.676689,
+        282.071,
+        16657.270202,
+        114.86,
+        14.536533,
+        15.286533,
+        3.800149,
+        6.79628,
+        8.813244
+      ],
+      [
+        69887.388996,
+        286.978,
+        16730.499622,
+        126.914,
+        14.636384,
+        15.387872,
+        5.217932,
+        7.638914,
+        8.819792
+      ],
+      [
+        69754.511802,
+        280.255,
+        16823.623627,
+        132.024,
+        14.71183,
+        15.456176,
+        4.972024,
+        8.010417,
+        8.839881
+      ],
+      [
+        69947.630639,
+        277.98,
+        16713.976506,
+        136.508,
+        14.627679,
+        15.344196,
+        5.957589,
+        6.619494,
+        8.788393
+      ],
+      [
+        69451.73552,
+        294.04,
+        16361.200079,
+        188.909,
+        14.567634,
+        15.348661,
+        4.622321,
+        6.89747,
+        8.755283
+      ],
+      [
+        69611.369209,
+        292.888,
+        16687.186692,
+        133.719,
+        14.588765,
+        15.34933,
+        4.656771,
+        6.207664,
+        8.75811
+      ]
+    ],
+    "paired_median_pct": [
+      1.13,
+      0.76,
+      2.89,
+      -8.0,
+      0.11,
+      -0.6,
+      -9.25,
+      0.24,
+      -0.05
+    ]
+  },
+  "limits": "Short local synthetic runs, no WAN or delivery guarantees. A separate cold 2x2 test lost a first datagram. A diagnostic trace showed DATA ahead of OPEN. This experiment measures isolation after establishment."
+}

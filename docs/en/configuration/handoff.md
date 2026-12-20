@@ -170,9 +170,30 @@ periodically). Datagrams larger than the path allows are fragmented and
 reassembled inside the channel, never IP-fragmented. Clients need no
 configuration.
 
-**Channel recovery.** LINE sends the first datagram immediately. Until
-LANDING confirms the channel, an OPEN retry includes the first datagram's
-original sealed packets. Once confirmed, unanswered uplink traffic triggers
+LINE can send up to four complete replies from one association in a single
+Vision write. It only reads packets that are ready and never waits to fill
+a batch. Each reply retains its own source address and datagram boundary.
+See [ADR 0076](../../adr/0076-batch-ready-handoff-replies.md).
+
+**Local congestion.** If a LANDING UDP send would block, LANDING skips
+that datagram and keeps the session open. Other sessions can continue
+using the listener. A locally blocked MTU probe does not count as path
+loss. See [ADR 0078](../../adr/0078-isolate-blocked-handoff-udp-egress.md).
+
+**Opening a channel.** LINE sends the first datagram immediately. If DATA
+or FRAG packets arrive before OPEN, LANDING can briefly hold their ciphertext
+for less than 250 ms (up to 32 packets and 32 KiB per listener).
+Only an authenticated OPEN on the same listener with
+the same session ID, source IP and port, and local destination IP can release
+those packets for the usual authentication, replay checks and reassembly.
+Early packets can still be lost if the buffer fills or they expire.
+
+OPEN_ACK confirms the channel only. Until LINE receives confirmation, it
+retries OPEN with the original sealed packets of the first nonempty datagram.
+If a path MTU reduction prevents that retry, LINE discards the cached
+packets. Later datagrams never replace them.
+
+**Channel recovery.** After confirmation, unanswered uplink traffic triggers
 small authenticated checks. After three unanswered checks, LINE tries a
 fresh channel to the same address using the existing client connection.
 This normally starts about 4.5 seconds after the first unanswered uplink.

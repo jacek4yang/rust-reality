@@ -9,6 +9,12 @@ All notable user-facing changes to this project are documented in this file.
 - Recover a Handoff UDP channel after silent LANDING state loss without
   waiting for Xray to reconnect. Retry the first sealed datagram with an
   unconfirmed OPEN. A replacement channel can change the UDP source port.
+- Handle a first Handoff UDP request that arrives just before its OPEN.
+  LANDING briefly buffers early ciphertext within fixed limits and applies
+  the usual authentication and replay checks once the session opens (#548).
+- Let LINE write up to four ready, complete Handoff UDP replies together
+  without waiting for more. If a local UDP send would block, LANDING skips
+  that datagram so other sessions can continue (#548).
 - Keep failed TCP refills and outage misses out of warm pool demand estimates.
 - Reserve a descriptor for each Direct and NXR UDP egress socket before bind.
   End stalled NXR UDP writes at the write-stall deadline.
@@ -26,6 +32,9 @@ All notable user-facing changes to this project are documented in this file.
   UDP traffic. These Handoff, XUDP and TCP pool fixes are part of #547.
 - Share the TCP dial deadline across candidate addresses so an unresponsive
   address leaves time for others when the budget allows (#508).
+- Reuse indexes for unchanged GeoIP and GeoSite labels across successive
+  LINE routing snapshots. Long-lived connections keep their original rules
+  without retaining separate copies of unchanged indexes (#548).
 - On glibc builds, ask the allocator to return unused heap pages to the
   kernel after a connection burst subsides (#512). The musl build is unchanged.
 - Reject authenticated NXR UDP frames whose destination domain is empty or

@@ -582,6 +582,161 @@ async fn silent_or_refusing_landing_fails_closed_with_open_timeout() {
 }
 
 #[tokio::test]
+async fn data_before_open_is_authenticated_once_on_the_same_path() {
+    let landing = start_landing_on((Ipv4Addr::UNSPECIFIED, 0).into(), policy(Some(1500), true));
+    let address = SocketAddr::from(([127, 0, 0, 2], landing.address.port()));
+    let (sink, seen, _task) = echo((Ipv4Addr::LOCALHOST, 0).into()).await;
+    let line = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    line.connect(address).await.unwrap();
+    let public = StaticX25519Key::new(&SECRET).public_key();
+    let mut open = Vec::new();
+    let mut channel = seal_open(&HandoffPsk::new(PSK), &public, USER, unix(), &mut open).unwrap();
+    let mut plain = Vec::new();
+    encode_data_plaintext(sink, b"one request", &mut plain).unwrap();
+    let mut data = Vec::new();
+    channel.seal(PacketType::Data, &plain, &mut data).unwrap();
+
+    // The first request overtakes OPEN. No application retransmission.
+    line.send(&data).await.unwrap();
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "ack").await;
+    let reply = recv_kind(&line, &mut channel, PacketType::Data, "first reply").await;
+    assert_eq!(reply, plain);
+    // A byte-identical retry must pass through the same replay window.
+    line.send(&open).await.unwrap();
+    line.send(&data).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "repeat ack").await;
+    wait_for(|| landing.stats.rejected_packets.load(Ordering::Relaxed) > 0).await;
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 1);
+}
+
+fn opening_channel() -> (UdpChannel, Vec<u8>) {
+    let public = StaticX25519Key::new(&SECRET).public_key();
+    let mut open = Vec::new();
+    let channel = seal_open(&HandoffPsk::new(PSK), &public, USER, unix(), &mut open).unwrap();
+    (channel, open)
+}
+
+#[tokio::test]
+async fn fragments_straddling_open_share_reassembly_and_replay_state() {
+    use crate::protocol::handoff::udp::{
+        FRAG_HEADER_LEN, HEADER_LEN, MAX_FRAGMENTS, MIN_PLPMTU, TAG_LEN, split_fragments,
+    };
+
+    let landing = start_landing(policy(Some(1500), true));
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let line = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    line.connect(landing.address).await.unwrap();
+    let (mut channel, open) = opening_channel();
+    let request = payload(0x51, MAX_UDP_PAYLOAD_LEN);
+    let mut plain = Vec::new();
+    encode_data_plaintext(sink.local_addr().unwrap(), &request, &mut plain).unwrap();
+    let chunk = MIN_PLPMTU - HEADER_LEN - TAG_LEN - FRAG_HEADER_LEN;
+    let mut packets = Vec::new();
+    for fragment in split_fragments(1, &plain, chunk).unwrap() {
+        let mut packet = Vec::new();
+        channel
+            .seal(PacketType::Frag, &fragment, &mut packet)
+            .unwrap();
+        packets.push(packet);
+    }
+    assert_eq!(packets.len(), MAX_FRAGMENTS);
+
+    // Only fragment zero arrives after OPEN, with the lowest counter.
+    for packet in packets[1..].iter().rev() {
+        line.send(packet).await.unwrap();
+    }
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "ack").await;
+    assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 0);
+    line.send(&packets[0]).await.unwrap();
+    let mut received = vec![0; MAX_UDP_PAYLOAD_LEN + 1];
+    let (length, _) = timeout(Duration::from_secs(2), sink.recv_from(&mut received))
+        .await
+        .expect("complete first request")
+        .unwrap();
+    assert_eq!(received[..length], request);
+
+    let before = landing.stats.rejected_packets.load(Ordering::Relaxed);
+    for packet in &packets {
+        line.send(packet).await.unwrap();
+    }
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "repeat ack").await;
+    assert_eq!(
+        landing.stats.rejected_packets.load(Ordering::Relaxed) - before,
+        u64::try_from(packets.len()).unwrap()
+    );
+    assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn invalid_data_before_open_does_not_consume_the_valid_counter() {
+    let landing = start_landing(policy(Some(1500), true));
+    let (sink, seen, _task) = echo((Ipv4Addr::LOCALHOST, 0).into()).await;
+    let line = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    line.connect(landing.address).await.unwrap();
+    let (mut channel, open) = opening_channel();
+    let mut plain = Vec::new();
+    encode_data_plaintext(sink, b"valid request", &mut plain).unwrap();
+    let mut data = Vec::new();
+    channel.seal(PacketType::Data, &plain, &mut data).unwrap();
+    let mut invalid = data.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+
+    line.send(&invalid).await.unwrap();
+    line.send(&data).await.unwrap();
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "ack").await;
+    let reply = recv_kind(&line, &mut channel, PacketType::Data, "valid reply").await;
+    assert_eq!(reply, plain);
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 1);
+    assert!(landing.stats.rejected_packets.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
+async fn data_before_open_on_another_path_cannot_forward_or_rebind() {
+    let landing = start_landing_on((Ipv4Addr::UNSPECIFIED, 0).into(), policy(Some(1500), true));
+    let address = SocketAddr::from(([127, 0, 0, 2], landing.address.port()));
+    let other_ip = SocketAddr::from(([127, 0, 0, 3], landing.address.port()));
+    let (sink, seen, _task) = echo((Ipv4Addr::LOCALHOST, 0).into()).await;
+    let line = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let other_peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (mut channel, open) = opening_channel();
+    let mut plain = Vec::new();
+    encode_data_plaintext(sink, b"path check", &mut plain).unwrap();
+    let mut wrong_peer = Vec::new();
+    let mut wrong_local = Vec::new();
+    channel
+        .seal(PacketType::Data, &plain, &mut wrong_peer)
+        .unwrap();
+    channel
+        .seal(PacketType::Data, &plain, &mut wrong_local)
+        .unwrap();
+    other_peer.send_to(&wrong_peer, address).await.unwrap();
+    line.send_to(&wrong_local, other_ip).await.unwrap();
+    line.connect(address).await.unwrap();
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "ack").await;
+
+    // Repeated OPEN is acknowledged only to the currently bound peer.
+    line.send(&open).await.unwrap();
+    recv_kind(&line, &mut channel, PacketType::OpenAck, "bound peer").await;
+    assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 0);
+    assert_eq!(seen.load(Ordering::Relaxed), 0);
+    // Neither out-of-path packet could have consumed its counter.
+    for packet in [&wrong_peer, &wrong_local] {
+        line.send(packet).await.unwrap();
+        let reply = recv_kind(&line, &mut channel, PacketType::Data, "bound reply").await;
+        assert_eq!(reply, plain);
+    }
+    assert_eq!(seen.load(Ordering::Relaxed), 2);
+    assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn landing_forwards_nothing_unauthenticated_and_follows_nat_rebinding() {
     let landing = start_landing(policy(None, true));
     let (echo_a, seen, _a) = echo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
@@ -961,6 +1116,90 @@ fn set_loopback_mtu(mtu: u32) {
     );
 }
 
+/// Pending neighbour resolution fills one egress socket's send buffer.
+/// Its write readiness must not suspend the listener shared by other users.
+#[tokio::test]
+#[ignore = "requires RR_NETNS_MTU_TESTS=1 in a fresh private network namespace"]
+async fn netns_blocked_egress_preserves_other_sessions() {
+    assert_eq!(std::env::var("RR_NETNS_MTU_TESTS").as_deref(), Ok("1"));
+    set_loopback_mtu(1_500);
+    for args in [
+        "link add rr-wait type veth peer name rr-empty",
+        "addr add 198.51.100.1/24 dev rr-wait",
+        "link set rr-wait up",
+        "link set rr-empty up",
+    ] {
+        assert!(
+            std::process::Command::new("ip")
+                .args(args.split_ascii_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let landing = start_landing_on((Ipv4Addr::UNSPECIFIED, 0).into(), policy(Some(1500), true));
+    let addr = (Ipv4Addr::LOCALHOST, landing.address.port()).into();
+    let handoff = line(addr, Some(1500), 2_000);
+    let (sink, _, _task) = echo((Ipv4Addr::LOCALHOST, 0).into()).await;
+    let target = Destination::from(sink);
+    let globals = XudpGlobalMap::new();
+    let budget = FdBudget::new(3);
+    let open = |user| {
+        XudpHandoffUdpAssociation::open(
+            &handoff,
+            &budget,
+            &target,
+            user,
+            None,
+            &globals,
+            Instant::now(),
+        )
+    };
+    let mut busy = open(USER).await.unwrap();
+    let mut other = open([2; 16]).await.unwrap();
+    for assoc in [&mut busy, &mut other] {
+        assert_eq!(round_trip(assoc, sink, vec![1]).await, (sink, vec![1]));
+    }
+    // Socket and neighbour queue limits vary by kernel. Stop as soon as
+    // the kernel reports pressure, well before neighbour resolution expires.
+    timeout(Duration::from_secs(1), async {
+        for _ in 0..128 {
+            for host in 2..18 {
+                let missing = (Ipv4Addr::new(198, 51, 100, host), 14505).into();
+                let packet = keep(missing, vec![host; 1120]);
+                busy.handle_uplink_packet(&packet, packet.destination.as_ref(), Instant::now())
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if landing.stats.blocked_datagrams.load(Ordering::Relaxed) > 0 {
+                return;
+            }
+        }
+        panic!("failed to fill the egress send buffer");
+    })
+    .await
+    .expect("generate local backpressure before neighbour timeout");
+    timeout(Duration::from_millis(750), async {
+        assert_eq!(round_trip(&mut other, sink, vec![2]).await, (sink, vec![2]));
+        let mut fresh = open([3; 16]).await.unwrap();
+        assert_eq!(round_trip(&mut fresh, sink, vec![3]).await, (sink, vec![3]));
+    })
+    .await
+    .expect("established and new users progress before neighbour timeout");
+    // Release the unresolved neighbours' buffers, then use the very same
+    // association. Temporary pressure must not turn into a sticky penalty.
+    assert!(
+        std::process::Command::new("ip")
+            .args(["link", "set", "rr-wait", "down"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(round_trip(&mut busy, sink, vec![4]).await, (sink, vec![4]));
+    assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 3);
+}
+
 /// The first DATA may already have been delivered. After a path change
 /// discard its unsendable retry, keeping the OPEN and later traffic viable.
 #[tokio::test]
@@ -1002,11 +1241,31 @@ async fn netns_interface_mtu_drop_during_unconfirmed_retry() {
     );
     assert_eq!(assoc.channel_stats().too_big_feedback, 1);
     assert!(assoc.plpmtu() <= 1_252);
+    let second = keep(peer, payload(2, 1_400));
     assoc
-        .handle_uplink_packet(&packet, Some(&dest), Instant::now())
+        .handle_uplink_packet(&second, Some(&dest), Instant::now())
         .await
         .unwrap();
     assert_eq!(assoc.channel_stats().fragmented_datagrams, 1);
+    // The discarded opening datagram must not free its slot for a
+    // different application datagram on the next OPEN retry.
+    idle(&mut assoc, Duration::from_millis(1_100)).await;
+    let mut wire = [0; 1_500];
+    let mut fragments = 0;
+    let mut retried = false;
+    silent.readable().await.unwrap();
+    while let Ok(n) = silent.try_recv(&mut wire) {
+        match crate::protocol::handoff::udp::parse_header(&wire[..n])
+            .unwrap()
+            .0
+        {
+            PacketType::Open if fragments != 0 => retried = true,
+            PacketType::Frag => fragments += 1,
+            _ => {}
+        }
+    }
+    assert!(retried);
+    assert_eq!(fragments, assoc.channel_stats().fragments_sent);
     set_loopback_mtu(65_536);
 }
 
@@ -1271,4 +1530,108 @@ async fn fixed_mtu_probes_keep_a_one_way_udp_flow_on_the_same_session() {
     assert_eq!(landing.stats.sessions_opened.load(Ordering::Relaxed), 1);
     assert_eq!(landing.stats.uplink_datagrams.load(Ordering::Relaxed), 7);
     assert_eq!(landing.stats.downlink_datagrams.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn ready_downlink_preserves_frame_limits_controls_and_overflow_across_uplink() {
+    timeout(Duration::from_secs(3), exercise_downlink_batch())
+        .await
+        .expect("downlink stalled");
+}
+
+async fn exercise_downlink_batch() {
+    use crate::protocol::handoff::{
+        HandoffReplayCache,
+        udp::{OPEN_LEN, accept_open, split_fragments},
+    };
+
+    // A manual LANDING lets us queue an exact burst before LINE starts reading.
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
+    let globals = XudpGlobalMap::new();
+    let mut assoc = XudpHandoffUdpAssociation::open(
+        &line(addr, Some(1_500), 3_000),
+        &FdBudget::new(1),
+        &Destination::from(addr),
+        USER,
+        None,
+        &globals,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let mut open = [0; OPEN_LEN];
+    let (_, peer) = socket.recv_from(&mut open).await.unwrap();
+    let replay = HandoffReplayCache::new(1, Duration::from_secs(61)).unwrap();
+    let (_, mut channel) =
+        accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+    let mut wire = Vec::new();
+    let mut send = async |kind, body: &[u8]| {
+        channel.seal(kind, body, &mut wire).unwrap();
+        socket.send_to(&wire, peer).await.unwrap();
+    };
+    let mut plain = Vec::new();
+    for id in 0..5 {
+        let source = if id % 2 == 0 { addr } else { v6 };
+        encode_data_plaintext(source, &[id], &mut plain).unwrap();
+        send(PacketType::Data, &plain).await;
+    }
+    send(PacketType::Probe, &0u32.to_be_bytes()).await;
+    for (source, size) in [(v6, 1_452), (addr, MAX_UDP_PAYLOAD_LEN)] {
+        encode_data_plaintext(source, &payload(9, size), &mut plain).unwrap();
+        for frag in
+            split_fragments(u32::try_from(size).unwrap(), &plain, 2_000.min(size - 1)).unwrap()
+        {
+            send(PacketType::Frag, &frag).await;
+        }
+    }
+    send(PacketType::Close, &[]).await;
+
+    let mut out = Vec::new();
+    for ids in [0..4, 4..5] {
+        let n = assoc.recv_downlink_batch(&mut out).await.unwrap();
+        assert_eq!(n, out.len());
+        let mut rest = out.as_slice();
+        for id in ids {
+            let (packet, used) = decode_xudp_packet(rest).unwrap();
+            assert_eq!(packet.payload, [id]);
+            let source = if id % 2 == 0 { addr } else { v6 };
+            assert_eq!(packet.destination, Some(Destination::from(source)));
+            rest = &rest[used..];
+        }
+        assert!(rest.is_empty());
+    }
+
+    // Probe belongs to the next turn. The following fragments complete two
+    // frames that cannot share a Vision record. Keep the second one intact.
+    for (source, size) in [(v6, 1_452), (addr, MAX_UDP_PAYLOAD_LEN)] {
+        let n = assoc.recv_downlink_batch(&mut out).await.unwrap();
+        let (packet, used) = decode_xudp_packet(&out).unwrap();
+        assert_eq!(n, used);
+        assert_eq!(packet.destination, Some(Destination::from(source)));
+        assert_eq!(packet.payload, payload(9, size));
+        assoc
+            .handle_uplink_packet(
+                &keep(addr, vec![8]),
+                Some(&Destination::from(addr)),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut ack = [0; 128];
+    let n = timeout(Duration::from_secs(1), socket.recv(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        channel.open(&ack[..n], &mut plain),
+        Ok(PacketType::ProbeAck)
+    );
+    assert_eq!(assoc.downlink_datagrams(), 7);
+    assert!(matches!(
+        assoc.recv_downlink_batch(&mut out).await,
+        Err(XudpSessionError::HandoffUdpClosed)
+    ));
 }

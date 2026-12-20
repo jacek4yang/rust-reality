@@ -353,6 +353,29 @@ fn run_search(prober: &mut PmtuProber, path: usize, start: Instant, steps: u32) 
 }
 
 #[test]
+fn blocked_probe_keeps_deadline_without_counting_path_loss() {
+    let mut now = Instant::now();
+    let timers = PmtuTimers::default();
+    let mut prober = PmtuProber::discover(1472, timers, now);
+    let first = prober.poll(now).unwrap();
+    for _ in 0..=timers.max_probes {
+        prober.on_probe_blocked(first.id);
+        prober.on_probe_ack(first.id, first.size, now);
+        assert!(prober.poll(now).is_none());
+        now += timers.probe_timeout;
+        assert_eq!(prober.poll(now), Some(first));
+    }
+    assert_eq!(prober.black_holes(), 0);
+    // This attempt went out, but its retry was blocked. A late ACK for
+    // the successful attempt must still let the search continue.
+    now += timers.probe_timeout;
+    assert_eq!(prober.poll(now), Some(first));
+    prober.on_probe_blocked(first.id);
+    prober.on_probe_ack(first.id, first.size, now);
+    assert!(prober.poll(now).unwrap().size > first.size);
+}
+
+#[test]
 fn pmtu_search_converges_to_path_limit() {
     let start = Instant::now();
     let mut prober = PmtuProber::discover(1472, PmtuTimers::default(), start);

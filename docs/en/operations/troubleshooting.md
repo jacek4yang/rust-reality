@@ -166,12 +166,11 @@ rust-reality doctor -c /etc/rust-reality/config.json
 { "assets": { "domainLabels": 0, "domainSources": 0, "ipLabels": 0, "ipSources": 0 } }
 ```
 
-Zero labels means nothing loaded. Either `assets` is absent, or the download
-failed — check the journal for an asset event, confirm the URL is `https://`
-and reachable from the server, and confirm the service account owns
-`cacheDirectory`.
-
-`geoip:private` is built in and works with no data files at all.
+Zero labels are expected when no rule needs a data file. If a rule names
+a label such as `geoip:private`, check the journal for asset errors.
+Verify the [configured or default URL](../configuration/reference.md#assets)
+is reachable, the file contains that label, and the service account can
+write to `cacheDirectory`.
 
 ## Line and landing problems
 
@@ -288,6 +287,28 @@ Then check `profile`. On a machine this process owns, `dedicated` raises the
 descriptor limit, sizes the thread pools from the real CPU view, and enables
 the memory pressure monitor. `auto` cannot tell that a VPS is dedicated when
 there is no cgroup boundary to observe.
+
+### The service memory peak is high
+
+On cgroup v2, sample the unit during the spike and again after traffic drains.
+Substitute the installed unit name if needed.
+
+```shell
+unit=rust-reality.service
+group=$(systemctl show "$unit" -p ControlGroup --value)
+if [ -n "$group" ] && [ "$group" != / ]; then
+    dir=/sys/fs/cgroup$group
+    grep -H . "$dir/memory.current" "$dir/memory.peak" "$dir/memory.events"
+    grep -E '^(anon|file|sock|kernel) ' "$dir/memory.stat"
+fi
+```
+
+The unit peak records a high-water mark. Its current breakdown cannot
+reconstruct that peak. A large `sock` value that falls when clients resume
+reading suggests queued network data. If `anon` grows across Geo refreshes,
+compare the active sessions and changed labels. Long-lived sessions keep
+their routing snapshots. Adjacent snapshots share unchanged indexes.
+Check `high`, `oom` and `oom_kill` in `memory.events` for signs of pressure.
 
 ## Reading the logs
 

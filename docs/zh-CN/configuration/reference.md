@@ -218,8 +218,8 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `geosite:cn` | 该 geo 列表里的名字 |
 | `ext:file.dat:tag` | 外部数据文件里的一个标签 |
 
-**IP 匹配器**——字面地址、CIDR 段，或 `geoip:标签`。`geoip:private` 内置，不需要数据
-文件。
+**IP 匹配器**——字面地址、CIDR 段，或 `geoip:标签`。`geoip:private` 需要 GeoIP
+文件中的 private 标签。
 
 **端口匹配器**——单个端口，或闭区间 `from-to`。
 
@@ -263,13 +263,14 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 
 ## Assets
 
-热。仅入口节点。只有当某条路由规则点名了 `geoip:` 或 `geosite:` 条件（内置的
-`geoip:private` 除外）时才会被读取。
+热。仅入口节点。路由规则引用某个标签时才加载相应文件，`geoip:private` 也适用。
+外部文件从缓存目录读取。刷新时，内容不变的标签复用上一代索引。已建立的连接
+保留原来的路由规则。
 
 | 字段 | 类型 | 必填 | 不写表示 |
 | --- | --- | --- | --- |
-| `geoip` | HTTPS URL | 否 | 没有 GeoIP 数据 |
-| `geosite` | HTTPS URL | 否 | 没有 GeoSite 数据 |
+| `geoip` | HTTPS URL | 否 | 通过 jsDelivr 获取 Loyalsoldier 的 `geoip.dat` |
+| `geosite` | HTTPS URL | 否 | 通过 jsDelivr 获取 Loyalsoldier 的 `geosite.dat` |
 | `cacheDirectory` | 路径 | 否 | `/var/lib/rust-reality/assets` |
 | `reloadIntervalSeconds` | 整数 | 否 | 一天 |
 

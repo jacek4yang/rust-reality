@@ -4,7 +4,7 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 
@@ -21,38 +21,22 @@ const MAX_SEND_ATTEMPTS: usize = 4;
 
 /// Where a sealed packet goes: the connected peer (LINE) or an explicit
 /// address on a shared listener socket (LANDING).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Target {
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
     Connected,
     /// For a wildcard listener, send from the OPEN's local address.
-    To(SocketAddr, Option<IpAddr>),
+    To(SocketAddr, Option<&'a rr_linux::udp::ReplySource>),
 }
 
-/// One received, authenticated packet's meaning for the owner.
-///
-/// [`ChannelEndpoint::receive`] lends the datagram (`P = &[u8]`) from the
-/// endpoint's own plaintext storage, so LINE encodes it without a copy. An
-/// owner that must release the endpoint first takes [`Received::into_owned`].
+/// Only the caller's reusable buffer is borrowed. LANDING can release its
+/// channel lock before sending an authenticated payload or probe response.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Received<P> {
-    /// A whole datagram with its destination (uplink) or source (downlink).
-    Data(SocketAddr, P),
+pub(super) enum Received<'a> {
+    Data(SocketAddr, &'a [u8]),
+    ProbeReply(&'a [u8]),
     OpenAck,
     Close,
-    /// Control traffic fully handled here, or an incomplete fragment group.
     Handled,
-}
-
-impl Received<&[u8]> {
-    /// Copies a lent datagram so the endpoint borrow can end.
-    pub(crate) fn into_owned(self) -> Received<Vec<u8>> {
-        match self {
-            Self::Data(address, payload) => Received::Data(address, payload.to_vec()),
-            Self::OpenAck => Received::OpenAck,
-            Self::Close => Received::Close,
-            Self::Handled => Received::Handled,
-        }
-    }
 }
 
 /// Builds the prober for one direction from the configured fixed MTU or
@@ -87,7 +71,7 @@ pub(crate) fn bind_dont_fragment(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket)
 }
 
-fn kernel_limit(socket: &UdpSocket, target: Target, ipv6: bool) -> Option<usize> {
+fn kernel_limit(socket: &UdpSocket, target: Target<'_>, ipv6: bool) -> Option<usize> {
     match target {
         Target::Connected => rr_linux::socket::udp_path_mtu(socket, ipv6)
             .ok()
@@ -111,16 +95,19 @@ fn is_too_big(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rr_linux::Errno::MSGSIZE.raw_os_error())
 }
 
-async fn send(socket: &UdpSocket, target: Target, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn locally_blocked(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(rr_linux::Errno::NOBUFS.raw_os_error())
+}
+
+pub(super) async fn send(socket: &UdpSocket, target: Target<'_>, bytes: &[u8]) -> io::Result<()> {
     let written = match target {
         Target::Connected => socket.send(bytes).await?,
-        Target::To(address, None) => socket.send_to(bytes, address).await?,
-        Target::To(address, Some(local)) => {
-            socket
-                .async_io(tokio::io::Interest::WRITABLE, || {
-                    rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)
-                })
-                .await?
+        // LANDING must not hold up the shared listener or a session lock
+        // waiting for a writer. A new socket can send even before Tokio
+        // first observes its writable readiness.
+        Target::To(address, local) => {
+            rr_linux::udp::send(socket, address, local, bytes).map_err(io::Error::from)?
         }
     };
     if written == bytes.len() {
@@ -150,7 +137,6 @@ pub(crate) struct ChannelEndpoint {
     reassembler: Reassembler,
     ipv6: bool,
     next_fragment_id: u32,
-    plain: Vec<u8>,
     wire: Vec<u8>,
     stats: EndpointStats,
 }
@@ -163,7 +149,6 @@ impl ChannelEndpoint {
             reassembler: Reassembler::new(ReassemblyLimits::default()),
             ipv6,
             next_fragment_id: 1,
-            plain: Vec::new(),
             wire: Vec::new(),
             stats: EndpointStats::default(),
         }
@@ -183,39 +168,12 @@ impl ChannelEndpoint {
 
     /// Seals and sends one datagram, fragmenting under the current limit and
     /// re-packetizing after local `EMSGSIZE` feedback. Never silently drops.
-    pub(crate) async fn send_datagram(
-        &mut self,
-        socket: &UdpSocket,
-        target: Target,
-        address: SocketAddr,
-        payload: &[u8],
-    ) -> io::Result<()> {
-        self.send_recording(socket, target, address, payload, None)
-            .await
-    }
-
-    /// Only the opening datagram can be retained. Its original ciphertext
+    /// Only the opening datagram can be recorded. Its original ciphertext
     /// and counters allow the live peer to reject a duplicate after ACK loss.
-    pub(crate) async fn send_recording(
+    pub(super) async fn send_datagram(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
-        address: SocketAddr,
-        payload: &[u8],
-        initial: Option<&mut Vec<Vec<u8>>>,
-    ) -> io::Result<()> {
-        let mut plain = std::mem::take(&mut self.plain);
-        let result = self
-            .send_datagram_inner(socket, target, address, payload, &mut plain, initial)
-            .await;
-        self.plain = plain;
-        result
-    }
-
-    async fn send_datagram_inner(
-        &mut self,
-        socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         address: SocketAddr,
         payload: &[u8],
         plain: &mut Vec<u8>,
@@ -255,7 +213,7 @@ impl ChannelEndpoint {
         ))
     }
 
-    fn send_too_big(&mut self, socket: &UdpSocket, target: Target, attempted: usize) {
+    fn send_too_big(&mut self, socket: &UdpSocket, target: Target<'_>, attempted: usize) {
         self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
         let kernel = kernel_limit(socket, target, self.ipv6);
         self.pmtu.on_send_too_big(attempted, kernel);
@@ -285,7 +243,7 @@ impl ChannelEndpoint {
     async fn send_fragments(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         plain: &[u8],
         limit: usize,
         mut initial: Option<&mut Vec<Vec<u8>>>,
@@ -328,7 +286,7 @@ impl ChannelEndpoint {
     pub(crate) async fn send_control(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         packet_type: PacketType,
     ) -> io::Result<()> {
         self.channel
@@ -341,7 +299,7 @@ impl ChannelEndpoint {
     pub(crate) async fn poll_probe(
         &mut self,
         socket: &UdpSocket,
-        target: Target,
+        target: Target<'_>,
         now: Instant,
     ) -> io::Result<()> {
         let Some(probe) = self.pmtu.poll(now) else {
@@ -356,6 +314,10 @@ impl ChannelEndpoint {
             )
             .map_err(invalid)?;
         match send(socket, target, &self.wire).await {
+            Err(error) if locally_blocked(&error) => {
+                self.pmtu.on_probe_blocked(probe.id);
+                Err(error)
+            }
             Err(error) if is_too_big(&error) => {
                 self.stats.too_big_feedback = self.stats.too_big_feedback.saturating_add(1);
                 self.pmtu.on_probe_too_big(probe.size);
@@ -370,39 +332,38 @@ impl ChannelEndpoint {
         self.pmtu.next_deadline(now)
     }
 
-    /// Authenticates one received packet and acts on control traffic.
+    /// Authenticates one packet and borrows the result from caller storage.
+    /// Send a returned probe reply to the authenticated peer after unlocking.
     ///
     /// # Errors
     ///
     /// Returns the closed packet error; the caller drops silently.
-    pub(crate) async fn receive(
+    pub(super) fn receive<'a>(
         &mut self,
-        socket: &UdpSocket,
-        target: Target,
         packet: &[u8],
         now: Instant,
-    ) -> Result<Received<&[u8]>, UdpPacketError> {
-        let packet_type = self.channel.open(packet, &mut self.plain)?;
+        plain: &'a mut Vec<u8>,
+    ) -> Result<Received<'a>, UdpPacketError> {
+        let packet_type = self.channel.open(packet, plain)?;
         match packet_type {
             PacketType::Data => {
-                let (address, payload) = decode_data(&self.plain)?;
+                let (address, payload) = decode_data(plain)?;
                 Ok(Received::Data(address, payload))
             }
-            PacketType::Frag => match self.reassembler.insert(&self.plain, now)? {
+            PacketType::Frag => match self.reassembler.insert(plain, now)? {
                 Some(whole) => {
                     self.stats.reassembled_datagrams =
                         self.stats.reassembled_datagrams.saturating_add(1);
                     // The reassembled group becomes the plaintext storage
                     // the datagram is lent from.
-                    self.plain = whole;
-                    let (address, payload) = decode_data(&self.plain)?;
+                    *plain = whole;
+                    let (address, payload) = decode_data(plain)?;
                     Ok(Received::Data(address, payload))
                 }
                 None => Ok(Received::Handled),
             },
             PacketType::Probe => {
-                let id: [u8; 4] = self
-                    .plain
+                let id: [u8; 4] = plain
                     .get(..4)
                     .ok_or(UdpPacketError::Length)?
                     .try_into()
@@ -411,23 +372,15 @@ impl ChannelEndpoint {
                 let mut ack = [0_u8; 6];
                 ack[..4].copy_from_slice(&id);
                 ack[4..].copy_from_slice(&size.to_be_bytes());
-                self.channel
-                    .seal(PacketType::ProbeAck, &ack, &mut self.wire)?;
-                // A lost acknowledgement is the probe's loss; nothing to do.
-                let _ = send(socket, target, &self.wire).await;
-                Ok(Received::Handled)
+                self.channel.seal(PacketType::ProbeAck, &ack, plain)?;
+                Ok(Received::ProbeReply(plain))
             }
             PacketType::ProbeAck => {
-                if self.plain.len() < 6 {
+                if plain.len() < 6 {
                     return Err(UdpPacketError::Length);
                 }
-                let id = u32::from_be_bytes([
-                    self.plain[0],
-                    self.plain[1],
-                    self.plain[2],
-                    self.plain[3],
-                ]);
-                let size = usize::from(u16::from_be_bytes([self.plain[4], self.plain[5]]));
+                let id = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+                let size = usize::from(u16::from_be_bytes([plain[4], plain[5]]));
                 self.pmtu.on_probe_ack(id, size, now);
                 Ok(Received::Handled)
             }

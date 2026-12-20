@@ -34,6 +34,7 @@ use super::{
 pub(super) struct RuntimeSnapshot {
     pub(super) generation: u64,
     pub(super) node: NodeConfig,
+    pub(super) assets: Option<Arc<AssetSnapshot>>,
     pub(super) connections: HashMap<SocketAddr, Arc<ConnectionRuntime>>,
     pub(super) logger: Logger,
     pub(super) pre_auth_generation: PreAuthGeneration,
@@ -49,6 +50,7 @@ impl RuntimeSnapshot {
         config: NodeConfig,
         policy: &EffectivePolicy,
         generation: u64,
+        previous_assets: Option<&AssetSnapshot>,
         replay: ReplayCache,
         listener_replays: &ListenerReplays,
         tcp_relay: TcpRelay,
@@ -62,17 +64,27 @@ impl RuntimeSnapshot {
         // One node, one role, so one handler shared by every bound address.
         // The role also decides what has to be built at all: only an entry
         // node compiles routing, and only routing can need geo assets.
+        let mut assets = None;
         let (handler, outbounds) = match &config {
-            NodeConfig::Entry(entry) => compile_entry_handler(
-                entry,
-                policy,
-                generation,
-                &replay,
-                &tcp_relay,
-                pressure,
-                authorities,
-                &network,
-            )?,
+            NodeConfig::Entry(entry) => {
+                let next = Arc::new(AssetSnapshot::load_generation(
+                    entry,
+                    generation,
+                    previous_assets,
+                )?);
+                assets = Some(Arc::clone(&next));
+                compile_entry_handler(
+                    entry,
+                    next,
+                    policy,
+                    generation,
+                    &replay,
+                    &tcp_relay,
+                    pressure,
+                    authorities,
+                    &network,
+                )?
+            }
             NodeConfig::Client(_) => {
                 return Err(RuntimeUpdateError::UnsupportedRole("client"));
             }
@@ -105,6 +117,7 @@ impl RuntimeSnapshot {
         Ok(Self {
             generation,
             node: config,
+            assets,
             connections,
             logger,
             pre_auth_generation,
@@ -259,6 +272,7 @@ pub(super) enum ConnectionHandler {
 )]
 fn compile_entry_handler(
     entry: &crate::config::node::EntryConfig,
+    assets: Arc<AssetSnapshot>,
     policy: &EffectivePolicy,
     generation: u64,
     replay: &ReplayCache,
@@ -267,7 +281,6 @@ fn compile_entry_handler(
     authorities: &ProcessAuthorities,
     network: &crate::config::node::network::NetworkConfig,
 ) -> Result<(ConnectionHandler, OutboundRegistry), RuntimeUpdateError> {
-    let assets = Arc::new(AssetSnapshot::load_generation(entry, generation)?);
     let vision = VisionHandler::from_config_with_pressure(
         entry,
         policy,

@@ -6,10 +6,7 @@
 //! from an authentication failure from a liveness timeout, and the protocol
 //! modules each have their own error vocabulary.
 
-use std::{error::Error, fmt, io, net::SocketAddr, sync::Arc};
-
-use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
+use std::{error::Error, fmt, fmt::Write as _, io, net::SocketAddr, sync::Arc};
 
 use crate::{
     logging::{LogEvent, Logger, RejectionReason},
@@ -45,7 +42,7 @@ pub(super) async fn run_connection(
                         if logger.debug_enabled()
                             && let Some(evidence) = established.take_cover_flight_evidence()
                         {
-                            let digest = Sha256::digest(&evidence.retained_prefix);
+                            let digest = crate::crypto::sha256(&evidence.retained_prefix);
                             let mut retained_prefix_sha256 = String::with_capacity(64);
                             for byte in digest {
                                 let _ = write!(&mut retained_prefix_sha256, "{byte:02x}");

@@ -214,8 +214,8 @@ ID：2 到 16 个十六进制字符，个数必须是偶数。当你想让不同
 }
 ```
 
-`geoip:private` 不需要下载任何数据——它是内置的。点名其它 `geoip:` 或 `geosite:`
-标签的规则才需要 geo 文件，见[路由](routing.md#geo-data)。
+这条规则从 `geoip.dat` 读取 `private` 标签。首次启动时需要能下载该文件，或已备好
+可用的本地缓存。详见[路由](routing.md#geo-data)。
 
 ## 你没必要写的那些
 

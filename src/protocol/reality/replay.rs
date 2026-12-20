@@ -17,8 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sha2::{Digest, Sha256};
-
 use super::ClientHello;
 use crate::runtime::policy::ResourceGovernorPolicy;
 use crate::runtime::{AdmissionKind, AdmissionPermit, ResourceGovernor};
@@ -51,10 +49,7 @@ struct ReplayKey([u8; 32]);
 
 impl ReplayKey {
     fn from_client_hello(hello: &ClientHello) -> Self {
-        let digest = Sha256::digest(hello.raw_message());
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&digest);
-        Self(key)
+        Self(crate::crypto::sha256(hello.raw_message()))
     }
 }
 
