@@ -463,6 +463,17 @@ that is the consensus rule working, and relaxing it is a separate decision.
 The before/after binaries were built from the same tree with only
 `src/protocol/reality/tls13/cover_profile.rs` differing.
 
+## v2.4.2 release evidence
+
+v2.4.2 reuses NXR UDP frame storage. Each Handoff UDP egress receiver
+reserves one byte beyond the XUDP payload limit to detect oversized replies.
+LANDING checks idle sessions without copying the session table.
+On glibc builds, the resource monitor asks the allocator to
+release unused heap pages after a connection burst subsides
+([ADR 0072](../adr/0072-glibc-malloc-trim-after-connection-burst.md)).
+The historical measurements below apply to the builds and hosts identified
+in each section. This patch makes no new throughput, latency or CPU claim.
+
 ## v2.4.1 release evidence
 
 v2.4.1 fixes Direct XUDP losing every datagram after the first domain
