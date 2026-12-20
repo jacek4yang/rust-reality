@@ -13,8 +13,8 @@
 
 ## 顶层
 
-`role` 字段决定整份文档的形状。存在两种形状，除了 `role` 和 `listeners` 之外它们没有
-共同的必填字段。
+`role` 决定配置文件的结构。下文列出两种服务端角色。
+`role: "client"` 见[客户端配置](client.md)。三种角色都可以设置 [`log`](#log)。
 
 ### `role: "entry"`
 
@@ -314,19 +314,28 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 
 ## Log
 
-热。
+`entry` 和 `landing` 重载成功后，已有会话和 UDP 监听器也会采用新的日志设置，
+已有会话的路由规则保持不变。客户端修改日志设置后需要重启。
 
 | 字段 | 类型 | 不写表示 |
 | --- | --- | --- |
 | `level` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` | `"info"` |
+| `format` | `"text"` \| `"json"` | `stderr` 连接交互终端时用文本，其他情况用 JSON |
 | `output` | `"stderr"` \| `"journald"` \| `"file"` \| `"none"` | `"stderr"` |
 | `file` | [FileLog](#filelog) | — |
 
-`stderr` 是 systemd 无需额外配置就能收进 journal 的那个；`journald` 是同一路输出，
-但按 journald 自己的解析格式排版。`none` 在任何编码和 I/O 之前就丢弃所有事件，因此也
-会把 warn 级的拒绝和准入信号一并静音——除非日志本身不可接受，否则优先用 `level` 过滤。
+`text` 显示事件摘要，包含 UTC 时间、级别和节点角色。需要日志采集或完整诊断字段时，
+将 `format` 设为 `"json"`，每行输出一个完整的 JSON 事件。
 
-`file` 由 `output: "file"` 要求，也只对它有意义，两者互为条件。
+`stderr` 和 `journald` 都写入标准错误。省略 `format` 时，只有 `output: "stderr"`
+且标准错误连接到终端才会输出文本。重定向标准错误、使用项目提供的 systemd 单元、
+选择 `journald` 或写入文件时，默认都输出 JSON。
+
+使用 `output: "file"` 时必须设置 `log.file`，其他输出方式不能设置该字段。
+两种格式采用相同的轮转限制。切换格式时会保留旧记录。如果采集器要求整个文件
+格式一致，请同时更换文件路径。
+`none` 在编码前丢弃所有日志事件，包括警告。命令行错误和单独输出的重载诊断仍可能
+出现在标准错误中。
 
 ### FileLog
 

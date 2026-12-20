@@ -371,8 +371,14 @@ accept 错误按原始 `errno` 分类：
 
 ## 可观测性
 
+同一服务端的多代配置共用一个日志写入器，见
+[ADR 0080](../adr/0080-share-live-log-output.md)。资源监控任务定期读取现有计数器。
+客户端也通过同一套事件和输出机制记录监听启动和故障。
+
 | 事件 | 时机 |
 |---|---|
+| `server_ready` | 启动时完成本地监听绑定后 |
+| `runtime_status`、`handoff_udp_status` | 在 info 级别约每分钟输出一次，分别按服务端和每个 Handoff UDP 监听器统计 |
 | `relay_backend_report` | 启动一次：每个后端一行（已配置/受支持/运行时就绪/拒绝原因） |
 | `descriptor_budget_report` | 启动一次；打印推荐软限制 |
 | `machine_report` | 启动一次，仅专用资源模式 |

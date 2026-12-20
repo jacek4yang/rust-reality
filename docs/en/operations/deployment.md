@@ -171,16 +171,22 @@ service as root to avoid granting it.
 
 ### Logging
 
-For a normal installation use `log.output: "stderr"` or `"journald"` and let
-the journal handle retention. Both write to standard error; `journald`
-formats for journald's own parsing.
+With the supplied systemd unit, the journal captures standard error and
+manages retention. To follow plain text summaries with
+`sudo journalctl -u rust-reality -o cat -f`, set this top-level
+[`log`](../configuration/reference.md#log) section.
 
-With `"file"`, `log.file` is required, and `maxBytes`, `maxFiles`, and
-`maxTotalBytes` are all enforced.
+```json
+{"log":{"format":"text","output":"journald"}}
+```
 
-`"none"` drops every event before encoding. It also silences warn-level
-rejection and admission signal, so prefer a `level` filter unless logging
-itself is unacceptable.
+For automated collection, set `log.format` to `"json"`. Keep the default
+`info` level for startup and periodic status events. A `warn` filter hides
+both, and `none` also hides rejections and admission limits. For file
+logging, give the service account write access to the log directory and
+choose rotation limits that retain enough history for an investigation.
+Log writes are synchronous. Keep redirected stderr draining even while the
+server is idle. A stalled reader or slow storage can delay enabled writes.
 
 ### Read-only library telemetry
 
@@ -235,7 +241,8 @@ ceiling or promise fair allocation between pools.
 
 ### Verify the start
 
-On every start, confirm in the journal:
+After starting the service, check these events in the journal. The table
+uses JSON event names.
 
 | event | what it tells you |
 | --- | --- |
@@ -245,6 +252,7 @@ On every start, confirm in the journal:
 | `listener_topology_active` | which sockets actually bound, per listener |
 | `listener_started` | a socket is accepting |
 | `configuration_published` | generation 0 went live |
+| `server_ready` | version, role, protocol, generation and bound TCP/UDP socket counts after startup |
 
 `listener_topology_active` reflects **bind results, not reachability**: a
 bound IPv6 socket does not prove public IPv6 ingress works. Under

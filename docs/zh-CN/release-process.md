@@ -161,6 +161,11 @@ stop/symlink/start 窗口切换，
 
 ## 双 VPS 主动 canary
 
+LINE 与 LANDING 的 canary 服务都应将 JSON 写入 journal。`log.output` 选
+`"stderr"` 或 `"journald"`，`log.level` 选 `"info"` 或 `"debug"`。
+自动采集时将 `log.format` 固定为 `"json"`。评估器读取 LINE 的连接池摘要和
+LANDING 的连接拒绝事件，还会检查 LANDING 受控重启后的 `listener_started` 事件。
+
 LANDING 的 443 只允许 LINE 公网 IPv4 `/32`，22 永不改变；origin 仅监听 loopback。
 主拓扑为：
 

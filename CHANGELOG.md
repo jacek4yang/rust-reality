@@ -4,6 +4,12 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Show UTC text summaries on interactive stderr. Redirected stderr, journald
+  and files default to JSON. Set `log.format` to `text` or `json` to choose.
+  The client now uses `log` for listener and connection diagnostics.
+- Report server readiness after binding and resource usage about once a
+  minute at `info`. Reloaded log settings also apply to live sessions.
+
 ## [2.4.2] - 2026-12-19
 
 - Recover a Handoff UDP channel after silent LANDING state loss without

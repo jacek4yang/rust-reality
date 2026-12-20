@@ -149,14 +149,14 @@ rust-reality format -c config.json --write  # 原地改写
 
 ## 热更新：哪些热，哪些冷
 
-`SIGHUP` 重载文件。大部分是热的：
+`SIGHUP` 可重载 `entry` 或 `landing` 的配置。`client` 需要重启才能应用更改。
 
 | 热——重载即生效 | 冷——需要重启 |
 | --- | --- |
 | `users` | `role` |
 | `routing` 和 `outbounds` | `listeners` |
 | `dns` 服务器 | `network` |
-| `log` 等级和目的地 | `runtime`（profile、tuning、limits、statusFile） |
+| `log` 级别、格式和输出位置 | `runtime`（profile、tuning、limits、statusFile） |
 | `assets` | `dns`（解析器策略） |
 | 落地节点密钥，包括轮换 | |
 

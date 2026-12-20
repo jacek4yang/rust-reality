@@ -317,3 +317,80 @@ async fn reload_cannot_reset_the_direct_dial_rate_gate() {
     );
     held.clear();
 }
+
+#[test]
+fn live_log_handles_follow_publication_and_survive_a_failed_sink_change() {
+    use crate::{config::NodeConfig, logging::LogEvent, runtime::AdmissionDenied};
+    let dir = std::env::temp_dir().join(format!("rr-log-reload-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("events.log");
+    let next = |format, file: &std::path::Path| {
+        let mut config = entry_config(8443).into_node();
+        let NodeConfig::Entry(entry) = &mut config else {
+            unreachable!()
+        };
+        entry.log = Some(
+            serde_json::from_value(serde_json::json!({
+                "format":format,"level":"debug","output":"file","file":{"path":file}
+            }))
+            .unwrap(),
+        );
+        config
+    };
+    let server = ProductionServer::from_config(entry_config(8443)).unwrap();
+    let runtime = &server.runtime;
+    let existing = runtime.load().logger.clone();
+    assert!(!existing.debug_enabled());
+    runtime.publish(next("text", &path)).unwrap();
+    assert!(existing.debug_enabled());
+    let event = LogEvent::ConnectionClosed {
+        peer: "127.0.0.1:443".parse().unwrap(),
+    };
+    existing.emit(&event).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Closed connection from 127.0.0.1:443")
+    );
+    // A directory cannot serve as the next log file.
+    assert!(matches!(
+        runtime.publish(next("json", &dir)),
+        Err(RuntimeUpdateError::Log(_))
+    ));
+    assert_eq!(runtime.load().generation, 1);
+    existing.emit(&event).unwrap();
+    let previous = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(previous.matches("Closed connection from").count(), 2);
+    runtime.publish(next("json", &path)).unwrap();
+    existing.emit(&event).unwrap();
+    super::super::event::emit_admission(
+        &existing,
+        AdmissionDenied::Limit(AdmissionKind::DnsLookup),
+    );
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let appended: Vec<serde_json::Value> = contents
+        .strip_prefix(&previous)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(appended.iter().any(|v| v["event"] == "connection_closed"));
+    assert!(
+        appended
+            .iter()
+            .any(|v| v["event"] == "admission_limited" && v["resource"] == "dns_lookups")
+    );
+    let archived = dir.join("archived.log");
+    std::fs::rename(&path, &archived).unwrap();
+    runtime.publish(next("json", &path)).unwrap();
+    existing.emit(&event).unwrap();
+    assert_eq!(std::fs::read_to_string(archived).unwrap(), contents);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("connection_closed")
+    );
+    drop(server);
+    drop(existing);
+    std::fs::remove_dir_all(dir).unwrap();
+}

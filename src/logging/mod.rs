@@ -2,10 +2,11 @@
 
 mod failure;
 mod sink;
+mod text;
 
 pub use failure::{FailureCause, FailureDetail, FailureStage};
 
 pub use sink::{
-    AdmissionResource, BackendStatus, HandoffUdpEndReason, LogEvent, LogWriteError, Logger,
-    RejectionReason,
+    AdmissionResource, BackendStatus, ClientFailure, HandoffUdpEndReason, LogEvent, LogWriteError,
+    Logger, RejectionReason,
 };

@@ -50,7 +50,9 @@ rust-reality run -c /etc/rust-reality/config.json
 绑定所有配置的监听器，然后一直服务到 SIGINT 或 SIGTERM。它留在前台，这正是 systemd
 和其它任何进程守护需要的形态。
 
-**信号**
+**线路节点和落地节点的信号**
+
+客户端修改配置后需要重启。
 
 | 信号 | 效果 |
 | --- | --- |

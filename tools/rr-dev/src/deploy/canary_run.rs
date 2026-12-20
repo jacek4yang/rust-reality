@@ -493,9 +493,16 @@ pub struct JournalEvidence {
     pub pool_summary_events: usize,
 }
 
-/// Aggregates JSON journal lines; unrelated/non-JSON lines are inert.
-#[must_use]
-pub fn aggregate_journals(line_journal: &str, landing_journal: &str) -> JournalEvidence {
+/// Aggregates JSON events collected since the active canary began.
+///
+/// # Errors
+///
+/// A mandatory LANDING restart must leave a JSON listener event. Without it
+/// a text-only or missing journal would look like zero rejected connections.
+pub fn aggregate_journals(
+    line_journal: &str,
+    landing_journal: &str,
+) -> Result<JournalEvidence, String> {
     let mut evidence = JournalEvidence::default();
     for value in json_records(line_journal) {
         if value.optional("event").and_then(string) == Some("transport_pool_summary")
@@ -513,8 +520,14 @@ pub fn aggregate_journals(line_journal: &str, landing_journal: &str) -> JournalE
                 .max(integer_field(&value, "pool_connecting"));
         }
     }
+    let mut landing_listener_seen = false;
     for value in json_records(landing_journal) {
-        if value.optional("event").and_then(string) == Some("connection_rejected") {
+        let event = value.optional("event").and_then(string);
+        if event == Some("listener_started")
+            && value.optional("tag").and_then(string) == Some("landing")
+        {
+            landing_listener_seen = true;
+        } else if event == Some("connection_rejected") {
             evidence.landing_rejections += 1;
             if matches!(
                 value.optional("reason").and_then(string),
@@ -524,7 +537,10 @@ pub fn aggregate_journals(line_journal: &str, landing_journal: &str) -> JournalE
             }
         }
     }
-    evidence
+    if !landing_listener_seen {
+        return Err("LANDING restart has no JSON listener_started event in the canary journal. Check journal capture and use log.format=json at info or debug level.".to_owned());
+    }
+    Ok(evidence)
 }
 
 fn json_records(text: &str) -> impl Iterator<Item = Value> + '_ {
@@ -903,7 +919,7 @@ fn run_inner(plan: &Plan, topology: &Topology) -> Result<RunOutcome, String> {
         .map_err(|error| format!("write LINE journal: {error}"))?;
     std::fs::write(plan.out_dir.join("landing-journal.jsonl"), &landing_journal)
         .map_err(|error| format!("write LANDING journal: {error}"))?;
-    let journals = aggregate_journals(&line_journal, &landing_journal);
+    let journals = aggregate_journals(&line_journal, &landing_journal)?;
 
     let mut checks = Report::checks(false);
     for name in [
@@ -1579,6 +1595,32 @@ mod tests {
     }
 
     #[test]
+    fn landing_restart_requires_json_before_zero_rejections_are_credible() {
+        let line =
+            r#"{"event":"transport_pool_summary","transport":"handoff","pool_checkout_hit":10}"#;
+        for landing in [
+            "",
+            "2026-12-20T10:00:00.000Z info  [landing] Listening on 127.0.0.1:443",
+            r#"{"event":"listener_started","tag":"entry","address":"127.0.0.1:443"}"#,
+            r#"{"event":"listener_started","tag":"landing/udp","address":"127.0.0.1:443"}"#,
+        ] {
+            let error = aggregate_journals(line, landing).unwrap_err();
+            assert!(error.contains("listener_started"));
+        }
+        let listener = rust_reality::logging::LogEvent::ListenerStarted {
+            tag: "landing".to_owned(),
+            address: "127.0.0.1:443".parse().unwrap(),
+        };
+        let landing = format!(
+            "Started service.\n{}",
+            serde_json::to_string(&listener).unwrap()
+        );
+        let evidence = aggregate_journals(line, &landing).unwrap();
+        assert_eq!(evidence.landing_rejections, 0);
+        assert_eq!(evidence.authentication_rejections, 0);
+    }
+
+    #[test]
     fn journal_aggregation_matches_the_legacy_fields() {
         let line = r#"
 not json
@@ -1586,11 +1628,12 @@ not json
 {"event":"transport_pool_summary","transport":"handoff","pool_checkout_hit":5,"pool_checkout_miss":1,"pool_cold_fallback":0,"pool_target_ready":4,"pool_connecting":7}
 "#;
         let landing = r#"
+{"event":"listener_started","tag":"landing","address":"127.0.0.1:443"}
 {"event":"connection_rejected","reason":"overload"}
 {"event":"connection_rejected","reason":"authentication"}
 "#;
         assert_eq!(
-            aggregate_journals(line, landing),
+            aggregate_journals(line, landing).unwrap(),
             JournalEvidence {
                 checkout_hit: 15,
                 checkout_miss: 3,
