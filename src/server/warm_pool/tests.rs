@@ -642,6 +642,11 @@ async fn expiry_and_generation_shutdown_release_speculative_resources() {
     assert!(old.activate());
     assert!(new.activate());
     wait_for(|| old.snapshot().ready == 1 && new.snapshot().ready == 1).await;
+    // Force a late controller wake, past both the early renewal and the
+    // hard lifetime. A healthy proactive replacement is not a stale discard.
+    time::pause();
+    time::advance(Duration::from_millis(policy.idle_timeout_ms + 1)).await;
+    time::resume();
     wait_for(|| old.snapshot().stale_discard > 0).await;
 
     old.deactivate();
@@ -923,4 +928,188 @@ fn global_ready_saturation_defers_speculative_dials_until_capacity_returns() {
     super::cancel_speculative_dials(&pool.inner, &mut dials);
     pool.deactivate();
     assert_eq!(authority.counts(), (0, 0));
+}
+
+/// Drive the real dial and admission code with a controlled clock between
+/// completions. No controller task can race assertions about the ready set.
+async fn primed_pool(policy: &WarmConnectionPolicy) -> (CoverFixture, AdaptiveTcpPool) {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    let fixture = CoverFixture::start().await;
+    let authority = WarmPoolAuthority::new(policy, 1, PressureGauge::new());
+    let pool = pool(&fixture, 101, policy, authority, FdBudget::new(64));
+    pool.inner
+        .lifecycle
+        .store(super::LIFECYCLE_ACTIVE, Ordering::Release);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(&pool.inner, &mut dials);
+    let mut completed = Vec::new();
+    while let Some(mut outcome) = dials.next().await {
+        assert!(outcome.result.is_ok());
+        outcome.elapsed = Duration::from_millis(200);
+        completed.push(outcome);
+    }
+    time::pause();
+    for outcome in completed {
+        super::handle_dial_completion(&pool.inner, outcome);
+    }
+    assert_eq!(pool.snapshot().ready, policy.min_ready);
+    (fixture, pool)
+}
+
+#[tokio::test]
+async fn renewal_covers_a_simultaneous_expiry_without_consuming_ready_slots() {
+    use futures_util::StreamExt;
+    // The pool owns every READY permit. Renewal must transfer these
+    // permits without requiring a spare slot or raising the ceiling.
+    let policy = WarmConnectionPolicy {
+        min_ready: 4,
+        max_ready: 4,
+        max_connecting: 4,
+        refill_batch: 4,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let inner = &pool.inner;
+    let start = time::Instant::now();
+    let expiry = start + Duration::from_millis(policy.idle_timeout_ms);
+    let wake = super::next_maintenance_deadline(inner, start);
+    assert!(wake > start + Duration::from_secs(29));
+    assert!(wake + Duration::from_millis(200) < expiry);
+    time::advance(wake - start).await;
+    super::prune_and_adjust(inner, wake);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    super::reconcile(inner, &mut dials);
+    let floor = policy.min_ready;
+    assert_eq!(
+        inner.authority.counts(),
+        (u64::from(floor), u64::from(floor))
+    );
+    assert_eq!(pool.snapshot().connecting, floor);
+    assert!(super::next_maintenance_deadline(inner, wake) > wake);
+    // An arrival during renewal uses an old socket. The first completion
+    // must fill this vacancy before replacing any remaining idle socket.
+    let checked_out = pool.checkout().expect("still within the original lifetime");
+    assert_eq!(pool.snapshot().ready, floor - 1);
+    time::resume();
+    while let Some(outcome) = dials.next().await {
+        assert!(outcome.result.is_ok());
+        super::handle_dial_completion(inner, outcome);
+        assert_eq!(pool.snapshot().ready, floor);
+    }
+    time::pause();
+    time::advance(expiry + Duration::from_millis(2) - wake).await;
+    super::prune_and_adjust(inner, time::Instant::now());
+    assert_eq!(pool.snapshot().ready, floor);
+    assert_eq!(inner.authority.counts(), (u64::from(floor), 0));
+    for _ in 0..floor {
+        drop(
+            pool.checkout()
+                .expect("replacement ready past the original expiry"),
+        );
+    }
+    drop(checked_out);
+    pool.deactivate();
+    assert_eq!(inner.fd_budget.in_use(), 0);
+    assert_eq!(inner.fd_budget.underflows(), 0);
+}
+
+#[tokio::test]
+async fn failed_renewal_keeps_live_sockets_but_never_extends_the_shorter_lifetime() {
+    let policy = WarmConnectionPolicy {
+        max_lifetime_ms: 5_000,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let inner = &pool.inner;
+    let start = time::Instant::now();
+    let wake = super::next_maintenance_deadline(inner, start);
+    assert!(wake < start + Duration::from_secs(5));
+    time::advance(wake - start).await;
+    timeout_refill(&pool);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    assert!(dials.is_empty());
+    assert!(super::next_maintenance_deadline(inner, wake) > wake);
+    drop(
+        pool.checkout()
+            .expect("failed replacements leave the old socket usable"),
+    );
+    time::advance(start + Duration::from_millis(5_001) - wake).await;
+    assert!(pool.checkout().is_none());
+    assert_eq!(pool.snapshot().ready, 0);
+    assert_eq!(pool.snapshot().stale_discard, 3);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn renewal_yields_before_it_would_trigger_descriptor_pressure() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let inner = &pool.inner;
+    let active = inner.fd_budget.try_acquire(55).expect("other users");
+    assert_eq!(inner.fd_budget.in_use(), 59);
+    assert_eq!(inner.fd_budget.pressure(), FdPressure::Normal);
+    let start = time::Instant::now();
+    let wake = super::next_maintenance_deadline(inner, start);
+    time::advance(wake - start).await;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    assert!(
+        dials.is_empty(),
+        "do not cross the high watermark to overlap dials"
+    );
+    assert!(super::next_maintenance_deadline(inner, wake) > wake);
+    assert_eq!(pool.snapshot().ready, 4);
+    assert_eq!(inner.fd_budget.pressure_transitions(), 0);
+    drop(active);
+    super::reconcile(inner, &mut dials);
+    assert_eq!(dials.len(), 4);
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.fd_budget.in_use(), 0);
+    assert_eq!(inner.authority.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn renewal_overlaps_only_the_floor_and_shrink_keeps_the_newest() {
+    let policy = WarmConnectionPolicy {
+        min_ready: 8,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, mut pool) = primed_pool(&policy).await;
+    // Simulate a pool that grew to eight before an idle period. The
+    // ordinary controller would otherwise shrink while we advance time.
+    let inner = Arc::get_mut(&mut pool.inner).expect("no controller task");
+    inner.policy.min_ready = 2;
+    inner.policy.shrink_delay = Duration::from_secs(30);
+    let start = time::Instant::now();
+    let wake = super::next_maintenance_deadline(inner, start);
+    time::advance(wake - start).await;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(&pool.inner, &mut dials);
+    assert_eq!(dials.len(), 2);
+    super::cancel_speculative_dials(&pool.inner, &mut dials);
+    let inner = Arc::get_mut(&mut pool.inner).unwrap();
+    inner.policy.shrink_delay = Duration::from_secs(1);
+    let newest = {
+        let mut state = super::lock(&inner.state);
+        let newest = state.ready.back_mut().unwrap();
+        newest.expires_at = wake + Duration::from_secs(30);
+        newest.renew_at = newest.expires_at - Duration::from_millis(250);
+        newest.expires_at
+    };
+    super::prune_and_adjust(&pool.inner, wake);
+    assert_eq!(pool.snapshot().ready, 2);
+    assert_eq!(
+        super::lock(&pool.inner.state)
+            .ready
+            .back()
+            .unwrap()
+            .expires_at,
+        newest
+    );
+    pool.deactivate();
 }

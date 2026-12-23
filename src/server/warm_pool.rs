@@ -6,7 +6,7 @@
 //! checkout.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{VecDeque, hash_map::DefaultHasher},
     future::Future,
     hash::{Hash, Hasher},
     pin::Pin,
@@ -200,8 +200,7 @@ struct PoolPolicy {
     max_ready: u32,
     max_connecting: u32,
     refill_batch: u32,
-    idle_timeout: Duration,
-    max_lifetime: Duration,
+    lifetime: Duration,
     shrink_delay: Duration,
 }
 
@@ -212,15 +211,16 @@ impl From<&WarmConnectionPolicy> for PoolPolicy {
             max_ready: policy.max_ready,
             max_connecting: policy.max_connecting,
             refill_batch: policy.refill_batch,
-            idle_timeout: Duration::from_millis(policy.idle_timeout_ms),
-            max_lifetime: Duration::from_millis(policy.max_lifetime_ms),
+            // A READY socket is single-use. Both clocks start at admission
+            // and neither can be refreshed by returning it to the pool.
+            lifetime: Duration::from_millis(policy.idle_timeout_ms.min(policy.max_lifetime_ms)),
             shrink_delay: Duration::from_millis(policy.shrink_delay_ms),
         }
     }
 }
 
 struct PoolState {
-    ready: Vec<ReadySocket>,
+    ready: VecDeque<ReadySocket>,
     connecting: u32,
     target_ready: u32,
     arrivals_window: u64,
@@ -238,9 +238,21 @@ struct PoolState {
 
 struct ReadySocket {
     connection: AccountedTcpStream,
-    _ready_permit: CounterPermit,
-    connected_at: Instant,
-    idle_since: Instant,
+    ready_permit: CounterPermit,
+    expires_at: Instant,
+    renew_at: Instant,
+}
+
+impl PoolState {
+    // Only the steady reserve merits overlapping a dial with a live socket.
+    // Leave excess burst capacity to normal expiry and shrink.
+    fn reserve(&self, policy: PoolPolicy) -> impl Iterator<Item = &ReadySocket> {
+        self.ready.iter().rev().take(policy.min_ready as usize)
+    }
+
+    fn due_for_renewal(&self, policy: PoolPolicy, now: Instant) -> u32 {
+        saturating_u32(self.reserve(policy).filter(|s| s.renew_at <= now).count())
+    }
 }
 
 /// Fixed-cardinality dial outcomes, updated under the existing pool lock.
@@ -373,7 +385,7 @@ impl AdaptiveTcpPool {
                 policy,
                 lifecycle: AtomicU8::new(LIFECYCLE_CREATED),
                 state: Mutex::new(PoolState {
-                    ready: Vec::new(),
+                    ready: VecDeque::new(),
                     connecting: 0,
                     target_ready: policy.min_ready,
                     arrivals_window: 0,
@@ -466,7 +478,7 @@ impl AdaptiveTcpPool {
                     state.arrivals_window = state.arrivals_window.saturating_add(1);
                     state.last_demand = now;
                 }
-                let candidate = state.ready.pop();
+                let candidate = state.ready.pop_back();
                 let ready_after = saturating_u32(state.ready.len());
                 self.inner
                     .metrics
@@ -477,10 +489,7 @@ impl AdaptiveTcpPool {
             let Some(candidate) = candidate else {
                 break;
             };
-            if now.duration_since(candidate.idle_since) > self.inner.policy.idle_timeout
-                || now.duration_since(candidate.connected_at) > self.inner.policy.max_lifetime
-                || !candidate.connection.idle_healthy()
-            {
+            if now > candidate.expires_at || !candidate.connection.idle_healthy() {
                 self.inner
                     .metrics
                     .stale_discard
@@ -492,6 +501,8 @@ impl AdaptiveTcpPool {
                 .checkout_hit
                 .fetch_add(1, Ordering::Relaxed);
             self.inner.metrics.in_use.fetch_add(1, Ordering::AcqRel);
+            // Publish capacity before waking a controller on another worker.
+            drop(candidate.ready_permit);
             if ready_after <= low_watermark(target_ready) {
                 self.inner.notify.notify_one();
             }
@@ -676,8 +687,9 @@ fn defer_pressure_refill(state: &mut PoolState, now: Instant) {
 }
 
 /// Schedules only work that can change state. A stable minimum pool wakes for
-/// its earliest socket expiry (normally 30 seconds), not every socket and not
-/// on a fixed subsecond polling tick.
+/// renewal or expiry, without a periodic polling tick. Once renewal is due,
+/// reconciliation owns it. Never rearm a past renewal while a dial is pending,
+/// blocked by capacity, or backing off.
 fn next_maintenance_deadline(inner: &PoolInner, now: Instant) -> Instant {
     let state = lock(&inner.state);
     let mut next = now + QUIET_RECHECK;
@@ -692,12 +704,20 @@ fn next_maintenance_deadline(inner: &PoolInner, now: Instant) -> Instant {
             shrink_at
         });
     }
-    if let Some(backoff_until) = state.backoff_until.max(state.pressure_resume_at) {
-        next = next.min(backoff_until.max(now + Duration::from_millis(1)));
+    if let Some(until) = state
+        .backoff_until
+        .max(state.pressure_resume_at)
+        .filter(|&t| t > now)
+    {
+        next = next.min(until);
     }
-    for ready in &state.ready {
-        next = next.min(ready.idle_since + inner.policy.idle_timeout + Duration::from_millis(1));
-        next = next.min(ready.connected_at + inner.policy.max_lifetime + Duration::from_millis(1));
+    if let Some(oldest) = state.ready.front() {
+        next = next.min(oldest.expires_at + Duration::from_millis(1));
+    }
+    for socket in state.reserve(inner.policy) {
+        if socket.renew_at > now {
+            next = next.min(socket.renew_at);
+        }
     }
     next.max(now)
 }
@@ -713,31 +733,22 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
     let mut state = lock(&inner.state);
     let pressure =
         inner.fd_budget.pressure() != FdPressure::Normal || !inner.authority.speculative_allowed();
-    let before = state.ready.len();
-    let mut expired = 0_usize;
     if pressure {
         defer_pressure_refill(&mut state, now);
         state.ready.clear();
     } else {
-        state.ready.retain(|ready| {
-            // FIN, RST, and unsolicited data are checked exactly once before
-            // checkout. Repeating a recv syscall for every ready socket on
-            // every controller tick costs CPU while providing no additional
-            // authorization boundary.
-            let healthy = now.duration_since(ready.idle_since) <= inner.policy.idle_timeout
-                && now.duration_since(ready.connected_at) <= inner.policy.max_lifetime;
-            expired += usize::from(!healthy);
-            healthy
-        });
-    }
-    if expired > 0 {
-        inner.metrics.stale_discard.fetch_add(
-            u64::try_from(expired).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-    if !pressure {
-        debug_assert_eq!(before - state.ready.len(), expired);
+        // Admission order is expiry order. FIN, RST and unsolicited data
+        // still get their single health check immediately before checkout.
+        let before = state.ready.len();
+        while state.ready.front().is_some_and(|s| now > s.expires_at) {
+            state.ready.pop_front();
+        }
+        if state.ready.len() != before {
+            inner.metrics.stale_discard.fetch_add(
+                u64::try_from(before - state.ready.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     let elapsed = now.duration_since(state.last_tick).as_secs_f64().max(0.001);
@@ -795,7 +806,7 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
         inner.metrics.shrink.fetch_add(1, Ordering::Relaxed);
     }
     while state.ready.len() > usize::try_from(state.target_ready).unwrap_or(usize::MAX) {
-        state.ready.pop();
+        state.ready.pop_front();
     }
     inner
         .metrics
@@ -811,10 +822,6 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
     if inner.lifecycle.load(Ordering::Acquire) != LIFECYCLE_ACTIVE
         || inner.fd_budget.pressure() != FdPressure::Normal
         || !inner.authority.speculative_allowed()
-        // Hot reload can add pools without increasing process-lifetime limits.
-        // Do not establish sockets that cannot enter any ready slot. Capacity
-        // may race with an in-flight dial; completion still owns admission.
-        || !inner.authority.ready_capacity_available()
     {
         return;
     }
@@ -829,8 +836,27 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
     }
     state.backoff_until = None;
     state.pressure_resume_at = None;
-    let occupied = saturating_u32(state.ready.len()).saturating_add(state.connecting);
-    let deficit = state.target_ready.saturating_sub(occupied);
+    // Existing dials can cover either a vacancy or a renewal. When other
+    // pools hold all spare READY permits we may only replace our own slots.
+    let ready = saturating_u32(state.ready.len());
+    let (vacancies, missing_reserve) = if inner.authority.ready_capacity_available() {
+        (
+            state.target_ready.saturating_sub(ready),
+            inner.policy.min_ready.saturating_sub(ready),
+        )
+    } else {
+        (0, 0)
+    };
+    let reserve = missing_reserve.saturating_add(state.due_for_renewal(inner.policy, now));
+    // Keep ordinary refills unchanged. Only overlap old and new connections
+    // when there is room for both candidate addresses of each speculative dial.
+    let wanted =
+        if reserve > vacancies && inner.fd_budget.below_pressure_with(u64::from(reserve) * 2) {
+            reserve
+        } else {
+            vacancies
+        };
+    let deficit = wanted.saturating_sub(state.connecting);
     let local_slots = inner.policy.max_connecting.saturating_sub(state.connecting);
     let to_spawn = deficit.min(local_slots).min(inner.policy.refill_batch);
     for _ in 0..to_spawn {
@@ -882,10 +908,21 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
         Ok(connection)
             if inner.lifecycle.load(Ordering::Acquire) == LIFECYCLE_ACTIVE
                 && inner.fd_budget.pressure() == FdPressure::Normal
-                && saturating_u32(state.ready.len()) < state.target_ready
-                && saturating_u32(state.ready.len()) < inner.policy.max_ready =>
+                && inner.authority.speculative_allowed() =>
         {
-            let Some(ready_permit) = inner.authority.try_ready() else {
+            // Checkout, shrink or another completion may have changed the
+            // deficit during the dial. Fill real vacancies first. Replace a
+            // still-usable socket only after the new TCP connection succeeds.
+            let vacant = saturating_u32(state.ready.len()) < state.target_ready;
+            let permit = vacant.then(|| inner.authority.try_ready()).flatten();
+            let ready_permit = if let Some(permit) = permit {
+                permit
+            } else if state.due_for_renewal(inner.policy, now) > 0 {
+                let Some(retired) = state.ready.pop_front() else {
+                    return;
+                };
+                retired.ready_permit
+            } else {
                 return;
             };
             if state.failure_streak != 0 {
@@ -896,11 +933,20 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
                 state.failure_streak = 0;
             }
             state.backoff_until = None;
-            state.ready.push(ReadySocket {
+            // Allow the observed setup time plus a quarter for jitter
+            // (at least 5 ms for the controller). Bound the overlap even
+            // after a slow dial or with a short configured lifetime.
+            let lead = outcome
+                .elapsed
+                .saturating_add((outcome.elapsed / 4).max(Duration::from_millis(5)))
+                .min(inner.policy.lifetime / 10)
+                .min(Duration::from_secs(1));
+            let expires_at = now + inner.policy.lifetime;
+            state.ready.push_back(ReadySocket {
                 connection,
-                _ready_permit: ready_permit,
-                connected_at: now,
-                idle_since: now,
+                ready_permit,
+                expires_at,
+                renew_at: expires_at - lead,
             });
             inner
                 .metrics

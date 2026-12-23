@@ -272,6 +272,11 @@ accounts for demand rate, measured connect latency, recent burst, and existing
 ready/connecting work; pressure and immutable-generation replacement drain
 unused speculative state first.
 
+The controller starts replacing the minimum reserve shortly before it
+expires. Each original socket stays available until checkout, replacement
+or its hard expiry. [ADR 0083](../adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
+describes the schedule and the limits on overlapping dials.
+
 Handoff and NXR LANDING listeners deliberately accept those quiet sockets in
 a separate bounded phase:
 

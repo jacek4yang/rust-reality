@@ -4,6 +4,11 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Renew the minimum TCP reserve before idle sockets expire together. Keep
+  usable connections available during replacement within the existing limits.
+- Reuse the server's TLS record buffer and timer when a compatibility
+  ChangeCipherSpec precedes ClientFinished.
+
 ## [2.5.0] - 2026-12-23
 
 - Resolve XUDP destinations on the node sending the datagram, as for TCP.

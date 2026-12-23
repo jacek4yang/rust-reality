@@ -176,6 +176,11 @@ mistake.
 established TCP connections to that outbound ready before anyone asks. It
 removes a round trip from the start of a session that uses it.
 
+To reduce gaps when several idle connections expire together, the pool can
+start replacements a little early. The peer may briefly see both old and
+new idle connections. The original expiry still applies. A miss immediately
+starts a cold connection.
+
 The pool's size is derived from the machine — how many to keep ready, how
 many may be connecting at once, how fast to grow and shrink — and there is
 no field for any of it. Turn the whole thing off for an outbound where a
