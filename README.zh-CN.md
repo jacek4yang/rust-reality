@@ -34,8 +34,8 @@
   [有限的落地配置兼容范围](docs/adr/0027-preserve-the-existing-v18-handoff-landing.md)。
 - 公网 VLESS + REALITY + Vision 入站以未经修改的 stock Xray 客户端做端到端门禁；
   当前资格验证版本统一记录于[参考 fixture](tools/fixtures/stock-xray.json)。
-- v2.4.2 修复多条 LINE 通过不同 IP 连接同一台 LANDING 时可能收不到 Handoff UDP
-  回包的问题。通配监听的 LANDING 使用收到 OPEN 的本地 IP 回复对应的 LINE。
+- 多条 LINE 通过不同 IP 连接同一台 LANDING 时，通配监听的 LANDING 使用收到
+  Handoff UDP OPEN 的本地 IP 回复对应的 LINE。
   首个请求比 OPEN 略早到达时，LANDING 也能处理该请求。
   若 LANDING 丢失会话状态，LINE 可以在保留 Xray 连接的同时向原地址重建
   加密 UDP 通道。公网 UDP 源端口可能变化。每个出站标签使用独立的 XUDP 关联。参见
@@ -55,6 +55,8 @@
   这不是原生 QUIC，也不是已测量的加速。
 - TCP 和 XUDP 都由实际出网的节点[解析目标域名](docs/zh-CN/configuration/dns-and-network.md#路由与-dns)。
   Direct 由 LINE 解析，NXR 和 Handoff 由 LANDING 解析。IP 分流规则需要时，LINE 也会查询。
+  **升级到 v2.5.0 时，先升级 LANDING，再升级 LINE。** 旧版接收端可能丢弃以域名
+  为目标的数据报。升级后请分别使用 IP 地址和域名测试 XUDP 回包。
 - 方向级 Vision Direct：每个方向在认证完成的瞬间就切换到 raw 内核 relay
   （优先 `splice`），分裂脑从结构上不可能发生。
 - 可选 Handoff 拓扑：线路机可以通过一条已认证的密封信道，把已接受会话的
@@ -87,7 +89,7 @@
 
 ## 与 Xray-core 的性能对比
 
-v2.4.2 保留下表的历史测量结果及其原始硬件信息。
+v2.5.0 保留下表的历史测量结果及其原始硬件信息。
 当前密码学实现选择及证据边界见
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md)。
 

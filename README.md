@@ -39,7 +39,7 @@ Xray-compatible client
 - Public VLESS + REALITY + Vision ingress is gated end to end with an
   unmodified stock Xray client. Current qualification pins live in
   [the reference fixture](tools/fixtures/stock-xray.json).
-- In v2.4.2 a wildcard LANDING replies to each LINE from the IP address
+- A wildcard LANDING replies to each LINE from the IP address
   that received its Handoff UDP OPEN. This keeps replies reachable when
   different LINE nodes contact different addresses on one LANDING. LANDING
   can also handle a first request that arrives just before its OPEN.
@@ -62,6 +62,8 @@ Xray-compatible client
 - [Destination DNS](docs/en/configuration/dns-and-network.md#routing-and-dns)
   follows the exit for TCP and XUDP. LINE resolves for Direct, and LANDING
   resolves for NXR and Handoff. IP routing rules can still require a LINE lookup.
+  **Upgrade LANDING before LINE for v2.5.0.** Test XUDP with both an IP
+  address and a domain name. Older receivers can drop domain datagrams.
 - Authenticated REALITY setup uses a validated prebuilt cover profile when an
   exact conservative ClientHello class is ready, otherwise a warm live-cover
   TCP socket and then the ordinary cold live-cover path. Unauthenticated,
@@ -107,7 +109,7 @@ Xray-compatible client
 
 ## Performance vs Xray-core
 
-v2.4.2 keeps the original measurements and hardware attribution in these
+v2.5.0 keeps the original measurements and hardware attribution in these
 historical tables. For current provider decisions and the limits of the
 evidence, see
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md).

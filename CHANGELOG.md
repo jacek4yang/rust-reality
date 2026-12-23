@@ -4,10 +4,13 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-23
+
 - Resolve XUDP destinations on the node sending the datagram, as for TCP.
   Direct uses LINE. NXR and Handoff carry the original name to LANDING.
   LINE uses its configured DNS only when routing requires an IP lookup.
-  Upgrade LANDING before LINE for XUDP domain support.
+  Upgrade LANDING before LINE for XUDP domain support. An older LANDING
+  can accept the channel and still drop datagrams addressed by name.
 - Keep Handoff UDP bursts together during DNS lookup within fixed byte
   and packet limits. Reuse the selected address for an unchanged target
   until expiry, up to 60 seconds for the default TTL-less system resolver.
