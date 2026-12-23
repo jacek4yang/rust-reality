@@ -360,6 +360,15 @@ failure。顺序 collector 和会重复排队正在收集 class 的 controller �
 ClientHello class 会有意留在 warm-live 路径。这是保守的已验证 class 优化，
 不是对所有 TLS 行为都完全相同的声明。
 
+## v2.5.0 发布证据
+
+v2.5.0 的 Handoff 将等待相同 DNS 结果的数据报分组，并限制[每个会话和监听器的排队量](../adr/0082-bound-handoff-dns-by-target-and-bytes.md)。
+客户端复用握手缓冲区，收到 Vision End 后一次最多交付四条已就绪的 TCP 记录。
+服务端的大流量上行缓冲区现在可以容纳四条完整记录。
+[PR #551](https://github.com/jacek4yang/rust-reality/pull/551) 记录了同一台主机上开发版本的回环对比结果，
+包括 Handoff 下载时 LINE 的 CPU 开销增加，以及高并发建连的尾延迟上升。
+下方 Xray 对比表保留历史数据。
+
 ## v2.4.2 发布证据
 
 v2.4.2 复用 NXR UDP 帧缓冲区。Handoff UDP 的每个出口接收缓冲区比

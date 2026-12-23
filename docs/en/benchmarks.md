@@ -434,6 +434,15 @@ and RSS growth over the soak with zero transfer failures.
 - Results are measurements of this host and are not a universal
   performance claim.
 
+## v2.5.0 release comparison evidence
+
+The v2.5.0 DNS tests give LINE and LANDING different answers for one
+name and verify which address receives the traffic. The Handoff burst
+test holds a DNS response until a numeric round trip completes, then
+checks every queued reply. See [the test cases](../../tests/support/egress_dns.rs).
+The historical Xray comparisons retain their original build and host
+identities. The release interoperability pin is in `tools/fixtures/stock-xray.json`.
+
 ## v2.4.2 release comparison evidence
 
 The v2.4.2 release gates cover Handoff UDP reply addresses and channel

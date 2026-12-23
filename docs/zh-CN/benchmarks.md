@@ -358,6 +358,14 @@ soak 期间的描述符、线程与 RSS 增长均平坦，零传输失败。
 - DNS 各阶段使用 loopback 上游（RTT 约 0 ms）。
 - 这些是本机测量结果，不是普遍性能结论。
 
+## v2.5.0 发布对比证据
+
+v2.5.0 的 DNS 测试让 LINE 和 LANDING 对同一个域名返回不同地址，再验证流量
+实际到达的地址。Handoff 突发测试等到 IP 目标完成一次往返后才放行 DNS 应答，
+随后逐一核对排队数据报的回包。详见[测试用例](../../tests/support/egress_dns.rs)。
+历史 Xray 对比表保留原始构建和主机信息。本次发布的互操作参考版本见
+`tools/fixtures/stock-xray.json`。
+
 ## v2.4.2 发布对比证据
 
 v2.4.2 的发布检查覆盖 Handoff UDP 回包源地址和通道恢复、XUDP 路由及资源归属。

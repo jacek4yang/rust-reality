@@ -463,6 +463,17 @@ that is the consensus rule working, and relaxing it is a separate decision.
 The before/after binaries were built from the same tree with only
 `src/protocol/reality/tls13/cover_profile.rs` differing.
 
+## v2.5.0 release evidence
+
+In v2.5.0, Handoff groups datagrams awaiting the same DNS answer within
+[per-session and listener limits](../adr/0082-bound-handoff-dns-by-target-and-bytes.md).
+The client reuses handshake storage and can deliver up to four ready
+TCP records together after Vision End. The server's bulk upload buffer
+can now hold four full records. [PR #551](https://github.com/jacek4yang/rust-reality/pull/551)
+records loopback results, including higher LINE CPU cost on Handoff downloads
+and higher setup tail latency under load. These measurements compare
+development builds on one host. The Xray tables below remain historical.
+
 ## v2.4.2 release evidence
 
 v2.4.2 reuses NXR UDP frame storage. Each Handoff UDP egress receiver
