@@ -17,10 +17,10 @@ use super::{
         verify_finished, verify_server_certificate,
     },
     tls13::{
-        CipherSuite, ContentType, EstablishedTls, RealityHandshakeError, ServerFlight,
-        ServerHelloError, ServerHelloTemplate, Tls13KeySchedule, Tls13RecordError,
+        CipherSuite, ContentType, EstablishedTls, IdleDeadline, RealityHandshakeError,
+        ServerFlight, ServerHelloError, ServerHelloTemplate, Tls13KeySchedule, Tls13RecordError,
         Tls13RecordLayer, TlsRecordReadError, TlsRecordReadErrorKind, TranscriptHasher,
-        change_cipher_spec_record, finished_message, read_tls_record,
+        change_cipher_spec_record, finished_message, read_tls_record_into, record_storage,
     },
 };
 
@@ -197,10 +197,7 @@ where
 {
     let client = ClientHello::parse_message(hello.message())
         .map_err(|_| ClientHandshakeError::Protocol("client hello parse"))?;
-    let mut scratch = Vec::new();
-    scratch
-        .try_reserve_exact(RECORD_HEADER_LEN + 16 * 1024)
-        .map_err(|_| ClientHandshakeError::BufferAllocation)?;
+    let mut scratch = HandshakeReader::new()?;
 
     let server_hello = read_server_hello(stream, &client, &mut scratch).await?;
     let shared = keys
@@ -367,23 +364,48 @@ pub async fn establish_with_server_flight(
     Ok((session, established))
 }
 
+/// Reuse one record buffer and timer through the entire server flight.
+struct HandshakeReader {
+    wire: Vec<u8>,
+    idle: IdleDeadline,
+}
+
+impl HandshakeReader {
+    fn new() -> Result<Self, ClientHandshakeError> {
+        Ok(Self {
+            wire: record_storage().map_err(|_| ClientHandshakeError::BufferAllocation)?,
+            idle: IdleDeadline::new(),
+        })
+    }
+
+    async fn read(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> Result<&mut [u8], ClientHandshakeError> {
+        self.idle
+            .reset(HANDSHAKE_TIMEOUT)
+            .map_err(|_| ClientHandshakeError::Timeout)?;
+        let length = read_tls_record_into(stream, &mut self.wire, &mut self.idle).await?;
+        // A shorter record leaves the previous record's tail in storage.
+        Ok(&mut self.wire[..length])
+    }
+}
+
 async fn read_server_hello<S>(
     stream: &mut S,
     client: &ClientHello,
-    scratch: &mut Vec<u8>,
+    scratch: &mut HandshakeReader,
 ) -> Result<ServerHelloTemplate, ClientHandshakeError>
 where
     S: AsyncRead + Unpin,
 {
-    let record = read_tls_record(stream, HANDSHAKE_TIMEOUT).await?;
-    if record.outer_content_type() != OUTER_HANDSHAKE {
+    let record = scratch.read(stream).await?;
+    if record[0] != OUTER_HANDSHAKE {
         return Err(ClientHandshakeError::Protocol(
             "server hello was not a plaintext handshake record",
         ));
     }
-    scratch.clear();
-    scratch.extend_from_slice(record.wire());
-    let body = scratch
+    let body = record
         .get(RECORD_HEADER_LEN..)
         .ok_or(ClientHandshakeError::Protocol("server hello record"))?;
     Ok(ServerHelloTemplate::parse(body, client)?)
@@ -391,7 +413,7 @@ where
 
 async fn next_message<S>(
     stream: &mut S,
-    scratch: &mut Vec<u8>,
+    scratch: &mut HandshakeReader,
     server_records: &mut Tls13RecordLayer,
     flight: &mut MessageBuffer,
 ) -> Result<Vec<u8>, ClientHandshakeError>
@@ -402,19 +424,17 @@ where
         if let Some(message) = flight.take_message()? {
             return Ok(message);
         }
-        let record = read_tls_record(stream, HANDSHAKE_TIMEOUT).await?;
-        scratch.clear();
-        scratch.extend_from_slice(record.wire());
-        match record.outer_content_type() {
+        let record = scratch.read(stream).await?;
+        match record[0] {
             OUTER_CHANGE_CIPHER_SPEC => {
-                if scratch.as_slice() != change_cipher_spec_record().as_slice() {
+                if record != change_cipher_spec_record().as_slice() {
                     return Err(ClientHandshakeError::Protocol(
                         "invalid change cipher spec record",
                     ));
                 }
             }
             OUTER_APPLICATION_DATA => {
-                let opened = server_records.open_in_place(scratch).map_err(|_| {
+                let opened = server_records.open_in_place(record).map_err(|_| {
                     // Handshake keys come from the REALITY agreement; a record
                     // that will not open was not produced by our node.
                     ClientHandshakeError::Certificate(CertificateError::Binding)

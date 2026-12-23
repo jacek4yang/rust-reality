@@ -292,6 +292,72 @@ fn rejects_wrong_server_public_key_at_authenticator() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn fragmented_flight_reuses_record_storage_and_leaves_the_next_record_unread() {
+    use std::task::{Context, Poll, Waker};
+
+    let suite = CipherSuite::Aes128GcmSha256;
+    let schedule =
+        Tls13KeySchedule::new(suite, &[0x31; 32], &suite.hash().digest(b"handshake")).unwrap();
+    let records = || {
+        let keys = schedule
+            .traffic_keys(schedule.server_handshake_secret())
+            .unwrap();
+        Tls13RecordLayer::new(suite, keys).unwrap()
+    };
+    let (mut write, mut read) = (records(), records());
+    let message = [8, 0, 0, 2, 0, 0];
+    let mut wire = change_cipher_spec_record().to_vec();
+    let mut record = Vec::new();
+    for (fragment, padding) in [(&message[..4], 1024), (&message[4..], 0)] {
+        write
+            .seal_into(ContentType::Handshake, fragment, padding, &mut record)
+            .unwrap();
+        wire.extend_from_slice(&record);
+    }
+    wire.extend_from_slice(b"next");
+    let mut stream = wire.as_slice();
+    let measured = allocation_counter::measure(|| {
+        let mut scratch = HandshakeReader::new().unwrap();
+        let mut flight = MessageBuffer::new();
+        let mut next = std::pin::pin!(next_message(
+            &mut stream,
+            &mut scratch,
+            &mut read,
+            &mut flight
+        ));
+        let Poll::Ready(Ok(decoded)) = next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("all records were available");
+        };
+        assert_eq!(decoded, message);
+    });
+    assert_eq!(stream, b"next");
+    // One wire buffer, one timer, the fragment queue and the returned message.
+    assert!(measured.count_total <= 4, "{measured:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_timeout_resets_between_records_and_covers_header_and_body_together() {
+    let (mut peer, mut stream) = tokio::io::duplex(32);
+    let mut reader = HandshakeReader::new().unwrap();
+    let ccs = change_cipher_spec_record();
+    peer.write_all(&ccs).await.unwrap();
+    assert_eq!(reader.read(&mut stream).await.unwrap(), ccs);
+
+    // Start the next record near the first record's deadline. Deliver just its
+    // header halfway through the new window and leave the body pending.
+    tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_secs(1)).await;
+    let start = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(reader.read(&mut stream), async {
+        tokio::time::sleep(HANDSHAKE_TIMEOUT / 2).await;
+        peer.write_all(&ccs[..RECORD_HEADER_LEN]).await.unwrap();
+    });
+    assert!(matches!(result, Err(ClientHandshakeError::Timeout)));
+    assert!(start.elapsed() >= HANDSHAKE_TIMEOUT);
+    assert!(start.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn positional_flight_shape_still_establishes() {
     let (authenticator, server_public) = authenticator([0x42; 32]);
     let keys = ClientKeyAgreement::generate().expect("keys");

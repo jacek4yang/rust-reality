@@ -1,7 +1,7 @@
 //! ClientHello construction carrying a REALITY authenticator.
 //!
-//! Assembles the message twice: first with a zeroed session ID (the server's
-//! AEAD AAD form), then patches the sealed 32-byte ciphertext into that slot.
+//! Assembles the message with a zeroed session ID (the server's AEAD AAD
+//! form), then patches the sealed 32-byte ciphertext into that slot.
 
 use std::fmt;
 
@@ -207,28 +207,27 @@ impl ClientKeyAgreement {
         &self.x25519_public
     }
 
-    fn key_shares(&self, grease: u16) -> Result<Vec<u8>, HelloError> {
-        let mut output = Vec::with_capacity(1_332);
+    fn push_key_shares(&self, output: &mut Vec<u8>, grease: u16) -> Result<(), HelloError> {
         if self.profile == BrowserFingerprint::Chrome {
-            push_u16(&mut output, usize::from(grease))?;
+            push_u16(output, usize::from(grease))?;
             output.extend_from_slice(&[0, 1, 0]);
         }
-        push_u16(&mut output, usize::from(X25519_MLKEM768_GROUP))?;
+        push_u16(output, usize::from(X25519_MLKEM768_GROUP))?;
         push_u16(
-            &mut output,
+            output,
             self.hybrid_encap.len() + self.hybrid_x25519_public.len(),
         )?;
         output.extend_from_slice(&self.hybrid_encap);
         output.extend_from_slice(&self.hybrid_x25519_public);
-        push_u16(&mut output, usize::from(X25519_GROUP))?;
-        push_u16(&mut output, self.x25519_public.len())?;
+        push_u16(output, usize::from(X25519_GROUP))?;
+        push_u16(output, self.x25519_public.len())?;
         output.extend_from_slice(&self.x25519_public);
         if let Some(key) = &self.p256 {
-            push_u16(&mut output, usize::from(P256_GROUP))?;
-            push_u16(&mut output, 65)?;
+            push_u16(output, usize::from(P256_GROUP))?;
+            push_u16(output, 65)?;
             output.extend_from_slice(&key.public_key());
         }
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -363,12 +362,49 @@ fn assemble(
     let chrome = keys.profile == BrowserFingerprint::Chrome;
     let seeds = entropy::bytes::<6>().map_err(|_| HelloError::Entropy)?;
     let grease = seeds.map(|seed| u16::from(seed & 0xf0 | 0x0a) * 0x0101);
+    let suites = keys.profile.ciphers();
+    let suites_len = (suites.len() + usize::from(chrome)) * 2;
+    // Allow for the SNI both on the wire and in Firefox's ECH padding.
+    // This is a capacity hint only. The wire limits are checked below.
+    let mut message = Vec::with_capacity(2_048 + 2 * server_name.len());
+    message.extend_from_slice(&[HANDSHAKE_CLIENT_HELLO, 0, 0, 0]);
+    message.extend_from_slice(&LEGACY_VERSION);
+    message.extend_from_slice(random);
+    message.push(u8::try_from(SESSION_ID_LEN).map_err(|_| HelloError::TooLarge)?);
+    message.resize(message.len() + SESSION_ID_LEN, 0);
+    push_u16(&mut message, suites_len)?;
+    if chrome {
+        push_u16(&mut message, usize::from(grease[0]))?;
+    }
+    for suite in suites {
+        push_u16(&mut message, usize::from(*suite))?;
+    }
+    message.extend_from_slice(&[1, 0]);
+    push_length_prefixed(&mut message, |extensions| {
+        push_extensions(extensions, server_name, alpn, keys, &grease)
+    })?;
+    if message.len() > MAX_CLIENT_HELLO_BYTES || message.len() > usize::from(u16::MAX) {
+        return Err(HelloError::TooLarge);
+    }
+    let length = u32::try_from(message.len() - 4).map_err(|_| HelloError::TooLarge)?;
+    message[1..4].copy_from_slice(&length.to_be_bytes()[1..]);
+    Ok(message)
+}
+
+fn push_extensions(
+    extensions: &mut Vec<u8>,
+    server_name: &str,
+    alpn: &[&[u8]],
+    keys: &ClientKeyAgreement,
+    grease: &[u16; 6],
+) -> Result<(), HelloError> {
+    let chrome = keys.profile == BrowserFingerprint::Chrome;
     let mut order = if chrome {
-        vec![
+        [
             0, 23, 65281, 10, 11, 35, 16, 5, 18, 51, 43, 13, 45, 27, 65037, 17613, 51764,
         ]
     } else {
-        vec![
+        [
             0, 23, 65281, 10, 11, 35, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037,
         ]
     };
@@ -378,12 +414,11 @@ fn assemble(
             order.swap(i, j);
         }
     }
-    let mut extensions = Vec::with_capacity(1_900);
     if chrome {
-        push_extension(&mut extensions, grease[4], |_| Ok(()))?;
+        push_extension(extensions, grease[4], |_| Ok(()))?;
     }
     for kind in order {
-        push_extension(&mut extensions, kind, |body| {
+        push_extension(extensions, kind, |body| {
             match kind {
                 0 => {
                     push_u16(body, 3 + server_name.len())?;
@@ -394,12 +429,17 @@ fn assemble(
                 23 | 35 | 18 => {}
                 65281 => body.push(0),
                 10 => {
-                    let mut groups = vec![X25519_MLKEM768_GROUP, X25519_GROUP, P256_GROUP, 24];
-                    if chrome {
-                        groups.insert(0, grease[1]);
+                    let groups = if chrome {
+                        [
+                            grease[1],
+                            X25519_MLKEM768_GROUP,
+                            X25519_GROUP,
+                            P256_GROUP,
+                            24,
+                        ]
                     } else {
-                        groups.push(25);
-                    }
+                        [X25519_MLKEM768_GROUP, X25519_GROUP, P256_GROUP, 24, 25]
+                    };
                     push_vector(body, &groups)?;
                 }
                 11 => body.extend_from_slice(&[1, 0]),
@@ -413,9 +453,7 @@ fn assemble(
                 5 => body.extend_from_slice(&[1, 0, 0, 0, 0]),
                 34 => body.extend_from_slice(&[0, 8, 4, 3, 5, 3, 6, 3, 2, 3]),
                 51 => {
-                    let entries = keys.key_shares(grease[1])?;
-                    push_u16(body, entries.len())?;
-                    body.extend_from_slice(&entries);
+                    push_length_prefixed(body, |entries| keys.push_key_shares(entries, grease[1]))?
                 }
                 43 => {
                     body.push(if chrome { 6 } else { 4 });
@@ -458,37 +496,12 @@ fn assemble(
         } else {
             grease[5]
         };
-        push_extension(&mut extensions, last, |body| {
+        push_extension(extensions, last, |body| {
             body.push(0);
             Ok(())
         })?;
     }
-    let suites = keys.profile.ciphers();
-    let suites_len = (suites.len() + usize::from(chrome)) * 2;
-    let body_len = 2 + 32 + 1 + SESSION_ID_LEN + 2 + suites_len + 1 + 1 + 2 + extensions.len();
-    let message_len = body_len + 4;
-    if message_len > MAX_CLIENT_HELLO_BYTES || message_len > usize::from(u16::MAX) {
-        return Err(HelloError::TooLarge);
-    }
-    let mut message = Vec::with_capacity(message_len);
-    message.push(HANDSHAKE_CLIENT_HELLO);
-    let length = u32::try_from(body_len).map_err(|_| HelloError::TooLarge)?;
-    message.extend_from_slice(&length.to_be_bytes()[1..]);
-    message.extend_from_slice(&LEGACY_VERSION);
-    message.extend_from_slice(random);
-    message.push(u8::try_from(SESSION_ID_LEN).map_err(|_| HelloError::TooLarge)?);
-    message.resize(message.len() + SESSION_ID_LEN, 0);
-    push_u16(&mut message, suites_len)?;
-    if chrome {
-        push_u16(&mut message, usize::from(grease[0]))?;
-    }
-    for suite in suites {
-        push_u16(&mut message, usize::from(*suite))?;
-    }
-    message.extend_from_slice(&[1, 0]);
-    push_u16(&mut message, extensions.len())?;
-    message.extend_from_slice(&extensions);
-    Ok(message)
+    Ok(())
 }
 
 fn push_vector(body: &mut Vec<u8>, values: &[u16]) -> Result<(), HelloError> {
@@ -541,11 +554,21 @@ fn push_extension(
     extension_type: u16,
     write: impl FnOnce(&mut Vec<u8>) -> Result<(), HelloError>,
 ) -> Result<(), HelloError> {
-    let mut body = Vec::new();
-    write(&mut body)?;
     output.extend_from_slice(&extension_type.to_be_bytes());
-    push_u16(output, body.len())?;
-    output.extend_from_slice(&body);
+    push_length_prefixed(output, write)
+}
+
+// Append a TLS vector directly to the message. A failed write discards the
+// entire offer, so no partially filled length can reach the peer.
+fn push_length_prefixed(
+    output: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), HelloError>,
+) -> Result<(), HelloError> {
+    let offset = output.len();
+    output.extend_from_slice(&[0, 0]);
+    write(output)?;
+    let length = u16::try_from(output.len() - offset - 2).map_err(|_| HelloError::TooLarge)?;
+    output[offset..offset + 2].copy_from_slice(&length.to_be_bytes());
     Ok(())
 }
 
@@ -655,6 +678,42 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn browser_offer_assembly_allocates_only_the_message() {
+        let long_name = "a".repeat(253);
+        for profile in [BrowserFingerprint::Chrome, BrowserFingerprint::Firefox] {
+            let keys = ClientKeyAgreement::for_profile(profile).unwrap();
+            for name in [NAME, &long_name] {
+                let mut message = Vec::new();
+                let measured = allocation_counter::measure(|| {
+                    message = assemble(name, ALPN, &keys, &[0x42; 32]).unwrap();
+                });
+                assert_eq!(
+                    measured.count_total,
+                    1,
+                    "{profile:?}, SNI length {}",
+                    name.len()
+                );
+                ClientHello::parse_message(&message).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nested_lengths_survive_growth_and_reject_oversized_extensions() {
+        let keys = ClientKeyAgreement::generate().unwrap();
+        let protocol = &[b'x'; 253][..];
+        let message = assemble(NAME, &[protocol; 2], &keys, &[0x42; 32]).unwrap();
+        ClientHello::parse_message(&message).unwrap();
+
+        // The ALPN list alone fits in u16 (258 * 254 bytes), but the
+        // enclosing extension vector does not.
+        assert!(matches!(
+            assemble(NAME, &[protocol; 258], &keys, &[0x42; 32]),
+            Err(HelloError::TooLarge)
+        ));
     }
 
     #[test]
