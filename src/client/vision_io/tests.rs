@@ -177,16 +177,14 @@ fn response_addons_and_vision_prefix_survive_every_fragment_boundary() {
     }
 }
 
-#[tokio::test]
-async fn two_full_buffered_plaintext_records_share_one_delivery() {
+async fn after_vision_end(pending: Vec<u8>, read: Tls13RecordLayer) -> (VisionIo, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (client, accepted) = tokio::join!(
         TcpStream::connect(listener.local_addr().unwrap()),
         listener.accept()
     );
-    let (_peer, _) = accepted.unwrap();
+    let (peer, _) = accepted.unwrap();
     let (reader, writer) = client.unwrap().into_split();
-    let (mut downlink, read) = record_pair();
     let (write, _) = record_pair();
     let user = UserId::new([0x11; 16]);
     let mut encoder = VisionEncoder::new(user).unwrap();
@@ -196,14 +194,6 @@ async fn two_full_buffered_plaintext_records_share_one_delivery() {
         .encode(&[], VisionCommand::End, false, &mut frame)
         .unwrap();
     decoder.decode_append(&frame, &mut Vec::new()).unwrap();
-    let payload = vec![0x42; MAX_PLAINTEXT_LEN];
-    let mut pending = Vec::new();
-    for _ in 0..2 {
-        downlink
-            .seal_into(ContentType::ApplicationData, &payload, 0, &mut frame)
-            .unwrap();
-        pending.extend_from_slice(&frame);
-    }
     let (reader, writer) = application_halves(
         reader,
         pending,
@@ -213,7 +203,7 @@ async fn two_full_buffered_plaintext_records_share_one_delivery() {
         false,
         crate::protocol::vless::VISION_FRAME_SIZE,
     );
-    let mut io = VisionIo {
+    let io = VisionIo {
         reader: ReadDirection::Tls(reader),
         writer,
         response: None,
@@ -223,6 +213,22 @@ async fn two_full_buffered_plaintext_records_share_one_delivery() {
         readable_at: 0,
         activity: Arc::new(crate::io_activity::SessionActivity::default()),
     };
+    (io, peer)
+}
+
+#[tokio::test]
+async fn two_full_buffered_plaintext_records_share_one_delivery() {
+    let (mut downlink, read) = record_pair();
+    let payload = vec![0x42; MAX_PLAINTEXT_LEN];
+    let mut pending = Vec::new();
+    let mut frame = Vec::new();
+    for _ in 0..2 {
+        downlink
+            .seal_into(ContentType::ApplicationData, &payload, 0, &mut frame)
+            .unwrap();
+        pending.extend_from_slice(&frame);
+    }
+    let (mut io, _peer) = after_vision_end(pending, read).await;
     tokio::time::timeout(Duration::from_secs(1), io.poll_fill_readable())
         .await
         .unwrap()
@@ -230,6 +236,108 @@ async fn two_full_buffered_plaintext_records_share_one_delivery() {
     assert_eq!(io.readable.len(), 2 * MAX_PLAINTEXT_LEN);
     assert!(io.readable.iter().all(|byte| *byte == 0x42));
     assert_eq!(io.readable.capacity(), 2 * MAX_PLAINTEXT_LEN);
+}
+
+#[tokio::test]
+async fn tcp_batch_borrows_four_records_and_preserves_partial_input_on_cancellation() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let (mut downlink, read) = record_pair();
+    let mut pending = Vec::new();
+    let mut frame = Vec::new();
+    let mut expected = Vec::new();
+    for tag in 0..4 {
+        let payload = vec![tag; MAX_PLAINTEXT_LEN];
+        downlink
+            .seal_into(ContentType::ApplicationData, &payload, 0, &mut frame)
+            .unwrap();
+        pending.extend_from_slice(&frame);
+        expected.extend_from_slice(&payload);
+    }
+    downlink
+        .seal_into(ContentType::ApplicationData, b"fifth", 0, &mut frame)
+        .unwrap();
+    pending.extend_from_slice(&frame);
+    downlink
+        .seal_into(ContentType::ApplicationData, b"tail", 7, &mut frame)
+        .unwrap();
+    pending.extend_from_slice(&frame[..7]);
+    let (mut io, mut peer) = after_vision_end(pending, read).await;
+    io.readable.extend_from_slice(b"staged");
+    assert_eq!(io.read_tcp().await.unwrap(), (b"staged".as_slice(), false));
+    io.readable_at = io.readable.len();
+    {
+        let next = io.read_tcp();
+        tokio::pin!(next);
+        let allocations = allocation_counter::measure(|| {
+            let Poll::Ready(Ok((payload, false))) =
+                next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("a complete buffered batch must not await a refill");
+            };
+            assert_eq!(payload, expected);
+        });
+        assert_eq!(allocations.count_total, 0);
+    }
+    assert_eq!(io.readable.capacity(), MAX_PLAINTEXT_LEN);
+    assert_eq!(io.read_tcp().await.unwrap(), (b"fifth".as_slice(), false));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), io.read_tcp())
+            .await
+            .is_err()
+    );
+    peer.write_all(&frame[7..]).await.unwrap();
+    let tail = tokio::time::timeout(Duration::from_secs(1), io.read_tcp())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail, (b"tail".as_slice(), false));
+}
+
+#[tokio::test]
+async fn tcp_batch_honors_key_update_and_delivers_payload_before_close_notify() {
+    let (mut downlink, read) = record_pair();
+    let mut pending = Vec::new();
+    let mut frame = Vec::new();
+    for (kind, data) in [
+        (ContentType::ApplicationData, b"one".as_slice()),
+        (ContentType::Handshake, &[24, 0, 0, 1, 1]),
+        (ContentType::ApplicationData, b"two"),
+        (ContentType::Alert, &[1, 0]),
+    ] {
+        downlink.seal_into(kind, data, 0, &mut frame).unwrap();
+        pending.extend_from_slice(&frame);
+        if kind == ContentType::Handshake {
+            downlink.update_traffic_secret().unwrap();
+        }
+    }
+    let (mut io, _peer) = after_vision_end(pending, read).await;
+    assert_eq!(io.read_tcp().await.unwrap(), (b"onetwo".as_slice(), true));
+    assert!(io.writer.into_handoff_parts().2);
+}
+
+#[tokio::test]
+async fn tcp_batch_rejects_a_later_record_that_fails_authentication() {
+    let (mut downlink, read) = record_pair();
+    let mut pending = Vec::new();
+    let mut frame = Vec::new();
+    for data in [b"first".as_slice(), b"second"] {
+        downlink
+            .seal_into(ContentType::ApplicationData, data, 0, &mut frame)
+            .unwrap();
+        pending.extend_from_slice(&frame);
+    }
+    *pending.last_mut().unwrap() ^= 1;
+    let (mut io, _peer) = after_vision_end(pending, read).await;
+    assert!(matches!(
+        io.read_tcp().await,
+        Err(VisionTunnelError::Tls(
+            crate::protocol::reality::tls13::TlsApplicationIoError::Record(_)
+        ))
+    ));
 }
 
 #[tokio::test]

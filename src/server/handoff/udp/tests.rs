@@ -43,6 +43,7 @@ fn policy(fixed_mtu: Option<u16>, direct_egress: bool) -> LandingUdpPolicy {
         maximum_time_difference: 30,
         fixed_mtu,
         direct_egress,
+        connector: crate::server::connector::DestinationConnector::new(Duration::from_secs(2)),
     }
 }
 
@@ -619,9 +620,85 @@ fn opening_channel() -> (UdpChannel, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn names_follow_authorized_keep_rewrites_and_cannot_identify_replies() {
+    use crate::protocol::{
+        handoff::{
+            HandoffReplayCache,
+            udp::{DataAddress, OPEN_LEN, accept_open, decode_data},
+        },
+        vless::Address,
+    };
+
+    // A manual peer observes the authorized address without consulting DNS.
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let globals = XudpGlobalMap::new();
+    let first = Destination::new(Address::Domain("first.test".into()), 53);
+    let second = Destination::new(Address::Domain("second.test".into()), 443);
+    let mut assoc = XudpHandoffUdpAssociation::open(
+        &line(addr, Some(1500), 3000),
+        &FdBudget::new(1),
+        &first,
+        USER,
+        None,
+        &globals,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let mut open = [0; OPEN_LEN];
+    let (_, peer) = socket.recv_from(&mut open).await.unwrap();
+    let replay = HandoffReplayCache::new(1, Duration::from_secs(61)).unwrap();
+    let (_, mut channel) =
+        accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+
+    let mut packet = keep(addr, vec![7]);
+    packet.destination = Some(second.clone());
+    assert!(matches!(
+        assoc
+            .handle_uplink_packet(&packet, None, Instant::now())
+            .await,
+        Err(XudpSessionError::UnauthorizedRewrite)
+    ));
+    for (rewrite, expected) in [(None, &first), (Some(&second), &second), (None, &second)] {
+        packet.destination = rewrite.cloned();
+        assoc
+            .handle_uplink_packet(&packet, rewrite, Instant::now())
+            .await
+            .unwrap();
+        let plain = recv_kind(&socket, &mut channel, PacketType::Data, "uplink").await;
+        assert_eq!(
+            decode_data(&plain).unwrap(),
+            (expected.into(), packet.payload.as_slice())
+        );
+    }
+
+    // Even a properly sealed name from LANDING must be rejected. The next
+    // legitimate datagram still supplies its actual IP source to the client.
+    let mut plain = Vec::new();
+    let mut wire = Vec::new();
+    for address in [DataAddress::from(&first), DataAddress::Ip(addr)] {
+        encode_data_plaintext(address, b"reply", &mut plain).unwrap();
+        channel.seal(PacketType::Data, &plain, &mut wire).unwrap();
+        socket.send_to(&wire, peer).await.unwrap();
+    }
+    let mut frame = Vec::new();
+    timeout(
+        Duration::from_secs(2),
+        assoc.recv_downlink_frame(&mut frame),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (reply, _) = decode_xudp_packet(&frame).unwrap();
+    assert_eq!(reply.destination, Some(Destination::from(addr)));
+    assert_eq!(assoc.channel_stats().rejected_packets, 1);
+}
+
+#[tokio::test]
 async fn fragments_straddling_open_share_reassembly_and_replay_state() {
     use crate::protocol::handoff::udp::{
-        FRAG_HEADER_LEN, HEADER_LEN, MAX_FRAGMENTS, MIN_PLPMTU, TAG_LEN, split_fragments,
+        FRAG_HEADER_LEN, HEADER_LEN, MIN_PLPMTU, TAG_LEN, split_fragments,
     };
 
     let landing = start_landing(policy(Some(1500), true));
@@ -641,7 +718,7 @@ async fn fragments_straddling_open_share_reassembly_and_replay_state() {
             .unwrap();
         packets.push(packet);
     }
-    assert_eq!(packets.len(), MAX_FRAGMENTS);
+    assert_eq!(packets.len(), 16, "maximum IPv4 datagram at the MTU floor");
 
     // Only fragment zero arrives after OPEN, with the lowest counter.
     for packet in packets[1..].iter().rev() {

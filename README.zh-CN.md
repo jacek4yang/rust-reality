@@ -53,6 +53,8 @@
   live-cover 路径。未认证、畸形、不支持及重放流量始终看到真实 cover。
 - 统一客户端将 SOCKS5 UDP ASSOCIATE 作为 XUDP 承载于 Direct、NXR 与 Handoff。
   这不是原生 QUIC，也不是已测量的加速。
+- TCP 和 XUDP 都由实际出网的节点[解析目标域名](docs/zh-CN/configuration/dns-and-network.md#路由与-dns)。
+  Direct 由 LINE 解析，NXR 和 Handoff 由 LANDING 解析。IP 分流规则需要时，LINE 也会查询。
 - 方向级 Vision Direct：每个方向在认证完成的瞬间就切换到 raw 内核 relay
   （优先 `splice`），分裂脑从结构上不可能发生。
 - 可选 Handoff 拓扑：线路机可以通过一条已认证的密封信道，把已接受会话的

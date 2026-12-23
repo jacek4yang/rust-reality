@@ -16,8 +16,8 @@ See Issue [#254](https://github.com/jacek4yang/rust-reality/issues/254) for pin 
 | Outbound | UDP via XUDP |
 | --- | --- |
 | Direct | Supported (local Direct UDP sockets) |
-| NXR | **Authorized** as a distinct egress capability ([ADR 0060](../../adr/0060-xudp-over-nxr-and-handoff.md)). Landward carrier: authenticated `FLAG_UDP` open + length-prefixed session-MAC frames over LINE→LANDING TCP (`protocol::nxr_udp`). LANDING owns UDP sockets. Vision→NXR session wiring lands datagrams on LANDING via the framed carrier; Vision fails closed after authorization without opening Direct sockets on LINE. |
-| Handoff | **Authorized** as a distinct egress capability. Landward carrier: the native `handoff-udp` channel of [ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md) (superseding the TLS-transfer design of ADR 0060 Option B). LINE keeps TLS/Vision/XUDP, authorizes and resolves every New/Keep destination with its own routing (DNS, GeoIP/GeoSite, policy), and sends only authorized datagrams over an AEAD UDP session with replay protection, path MTU discovery and in-channel fragmentation. LANDING forwards and returns replies; it evaluates no rules. Block never reaches LANDING. Same no-silent-Direct rule; an unanswered open fails closed. |
+| NXR | LINE sends an authenticated `FLAG_UDP` OPEN and length-prefixed frames with a session MAC over TCP. LANDING owns the UDP sockets ([ADR 0060](../../adr/0060-xudp-over-nxr-and-handoff.md)). |
+| Handoff | LINE keeps TLS/Vision/XUDP and sends authorized datagrams over the native encrypted UDP channel with replay protection, path MTU discovery and fragmentation ([ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md)). |
 | Block | Rejected by routing / authorization as usual |
 | Other (e.g. SOCKS5) | Fail closed (`Unsupported`) |
 
@@ -35,6 +35,22 @@ Handoff authorize as themselves and must never be silently remapped to Direct.
 The opening frame binds the association to its outbound tag. Both the opening
 batch and subsequent frames must match that tag even when two routes use the
 same protocol. A mismatch closes the association before forwarding.
+
+## Destination resolution
+
+LINE looks up a destination name only for [routing](../configuration/routing.md#strategy)
+or Direct egress. NXR and Handoff carry the authorized name to LANDING,
+which resolves it locally under [ADR 0081](../../adr/0081-resolve-destinations-at-egress.md).
+Replies always identify the actual source IP and port.
+
+- NXR resolves the authenticated OPEN destination and each explicit
+  destination change. An omitted address reuses the last selection. A failed
+  lookup closes the carrier so a later datagram cannot use a stale target.
+- Handoff names the destination in each DATA plaintext, including after an
+  addressless Keep. A 253-byte name with the maximum 7526-byte payload needs
+  17 fragments at the 512-byte packetization floor. LANDING bounds pending
+  datagrams per listener and per session. Lookup failure or queue pressure
+  drops the affected datagram. LANDING discards answers for closed or replaced sessions.
 
 ## Carrier
 

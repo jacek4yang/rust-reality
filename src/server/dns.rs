@@ -1,7 +1,7 @@
-//! Shared DNS resolution front-end for every connector-side lookup path.
+//! Shared DNS resolution for routing and egress.
 //!
 //! One [`DnsResolver`] serves fallback cover targets, fixed SOCKS5/NXR/Handoff
-//! peers, and per-session destinations. It provides a TTL-bounded positive
+//! peers, routing rules, and per-session destinations. It provides a TTL-bounded positive
 //! cache, a bounded negative cache, singleflight coalescing of concurrent
 //! identical lookups, one absolute timeout, and upstream concurrency governed
 //! by the same `DnsLookup` admission pool as the routing path.
@@ -27,8 +27,7 @@
 //! task holding one `DnsLookup` permit. Dropping a waiter never disturbs the
 //! flight; dropping a hickory query cancels it and releases the permit at
 //! once; a system getaddrinfo call cannot be cancelled, so its permit is held
-//! inside the blocking task until the call actually returns — the same
-//! documented trade-off as `routing::resolve_domain_with`.
+//! inside the blocking task until the call actually returns.
 
 use std::{
     collections::HashMap,
@@ -193,7 +192,7 @@ trait DnsBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<UpstreamAnswer, UpstreamError>> + Send + 'a>>;
 }
 
-/// getaddrinfo on a blocking thread, governed exactly like the routing path:
+/// getaddrinfo on a blocking thread for both routing and egress:
 /// the permit is held inside the blocking task, so an abandoned wait can
 /// never abandon the accounting.
 struct SystemBackend;
@@ -204,30 +203,33 @@ impl DnsBackend for SystemBackend {
         name: &'a str,
         permit: AdmissionPermit,
     ) -> Pin<Box<dyn Future<Output = Result<UpstreamAnswer, UpstreamError>> + Send + 'a>> {
-        Box::pin(async move {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let result = system_lookup(&name);
-                drop(permit);
-                let _ignored = sender.send(result);
-            });
-            receiver
-                .await
-                .map_err(|_| UpstreamError::Failed(Arc::from("system resolver task failed")))?
-        })
+        use std::net::ToSocketAddrs;
+        let name = name.to_owned();
+        Box::pin(system_lookup_with(permit, move || {
+            (name, 0_u16).to_socket_addrs()
+        }))
     }
 }
 
-fn system_lookup(name: &str) -> Result<UpstreamAnswer, UpstreamError> {
-    use std::net::ToSocketAddrs;
-    let addresses = (name, 0_u16)
-        .to_socket_addrs()
-        .map_err(|error| UpstreamError::Failed(Arc::from(error.to_string())))?;
+async fn system_lookup_with<I>(
+    permit: AdmissionPermit,
+    lookup: impl FnOnce() -> std::io::Result<I> + Send + 'static,
+) -> Result<UpstreamAnswer, UpstreamError>
+where
+    I: IntoIterator<Item = SocketAddr> + Send + 'static,
+{
+    let addresses = tokio::task::spawn_blocking(move || {
+        let result = lookup();
+        drop(permit);
+        result
+    })
+    .await
+    .map_err(|_| UpstreamError::Failed(Arc::from("system resolver task failed")))?
+    .map_err(|error| UpstreamError::Failed(Arc::from(error.to_string())))?;
     let mut ips = Vec::new();
     ips.try_reserve_exact(MAX_RESOLVED_IPS)
         .map_err(|_| UpstreamError::Allocation)?;
-    for ip in addresses.map(|address| address.ip()) {
+    for ip in addresses.into_iter().map(|address| address.ip()) {
         push_unique(&mut ips, ip)?;
     }
     if ips.is_empty() {
@@ -343,8 +345,9 @@ fn push_unique(ips: &mut Vec<IpAddr>, ip: IpAddr) -> Result<(), UpstreamError> {
     Ok(())
 }
 
-/// The shared outcome of one coalesced flight.
-type FlightResult = Result<Arc<[IpAddr]>, DnsError>;
+/// Keep the original absolute expiration when handing a selected address
+/// to an active UDP flow. A TTL-less system result has no cache deadline.
+type FlightResult = Result<(Arc<[IpAddr]>, Option<Instant>), DnsError>;
 
 enum Slot {
     Positive {
@@ -459,6 +462,46 @@ pub struct DnsResolver {
 }
 
 impl DnsResolver {
+    /// Production installs the node's resolver before routing compilation.
+    /// Standalone routing tables retain the caller's own admission budget.
+    pub(super) fn for_routing(governor: ResourceGovernor) -> Self {
+        SHARED
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Self::system(governor, Duration::MAX, &DnsCacheConfig::default()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_lookup<F, I>(governor: ResourceGovernor, lookup: F) -> Self
+    where
+        F: FnOnce() -> std::io::Result<I> + Send + 'static,
+        I: IntoIterator<Item = SocketAddr> + Send + 'static,
+    {
+        struct Once<F>(std::sync::Mutex<Option<F>>);
+        impl<F, I> DnsBackend for Once<F>
+        where
+            F: FnOnce() -> std::io::Result<I> + Send + 'static,
+            I: IntoIterator<Item = SocketAddr> + Send + 'static,
+        {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+                permit: AdmissionPermit,
+            ) -> Pin<Box<dyn Future<Output = Result<UpstreamAnswer, UpstreamError>> + Send + 'a>>
+            {
+                let lookup = self.0.lock().unwrap().take().expect("single DNS request");
+                Box::pin(system_lookup_with(permit, lookup))
+            }
+        }
+        Self::with_backend(
+            Box::new(Once(std::sync::Mutex::new(Some(lookup)))),
+            governor,
+            Duration::MAX,
+            &DnsCacheConfig::default(),
+            None,
+        )
+    }
+
     /// Builds a resolver on the operating system resolver (getaddrinfo).
     ///
     /// Dynamic answers carry no TTL and are never cached, unless the optional
@@ -572,6 +615,17 @@ impl DnsResolver {
         family: IpFamily,
         budget: Duration,
     ) -> Result<Arc<[IpAddr]>, DnsError> {
+        self.resolve_with_expiry(name, family, budget)
+            .await
+            .map(|(ips, _)| ips)
+    }
+
+    pub(super) async fn resolve_with_expiry(
+        &self,
+        name: &str,
+        family: IpFamily,
+        budget: Duration,
+    ) -> FlightResult {
         self.resolve_class(name, family, budget, QueryClass::Dynamic)
             .await
     }
@@ -592,6 +646,7 @@ impl DnsResolver {
     ) -> Result<Arc<[IpAddr]>, DnsError> {
         self.resolve_class(name, family, budget, QueryClass::Static)
             .await
+            .map(|(ips, _)| ips)
     }
 
     async fn resolve_class(
@@ -600,14 +655,14 @@ impl DnsResolver {
         family: IpFamily,
         budget: Duration,
         class: QueryClass,
-    ) -> Result<Arc<[IpAddr]>, DnsError> {
+    ) -> FlightResult {
         self.inner.metrics.bump(&self.inner.metrics.requests);
         let key = CacheKey {
             class,
             name: normalize_name(name)?,
         };
         if let Ok(ip) = key.name.parse::<IpAddr>() {
-            return filter_family(&Arc::from([ip]), family);
+            return Ok((filter_family(&Arc::from([ip]), family)?, None));
         }
         let effective = budget.min(self.inner.timeout);
         if effective.is_zero() {
@@ -621,7 +676,7 @@ impl DnsResolver {
                 match slots.get(&key) {
                     Some(Slot::Positive { ips, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.cache_hits);
-                        return filter_family(ips, family);
+                        return Ok((filter_family(ips, family)?, Some(*expires)));
                     }
                     Some(Slot::Negative { nxdomain, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.negative_hits);
@@ -672,7 +727,10 @@ impl DnsResolver {
                 }
             };
             match time::timeout(effective, receiver.recv()).await {
-                Ok(Ok(outcome)) => return outcome.and_then(|ips| filter_family(&ips, family)),
+                Ok(Ok(outcome)) => {
+                    let (ips, expires) = outcome?;
+                    return Ok((filter_family(&ips, family)?, expires));
+                }
                 // The leader task vanished without publishing (shutdown or
                 // panic): loop once more to lead or join a fresh flight.
                 Ok(Err(_)) => continue,
@@ -746,13 +804,16 @@ impl DnsResolver {
                             .ttl
                             .map(|ttl| ttl.clamp(inner.bounds.min_ttl, inner.bounds.max_ttl))
                             .or(inner.system_reuse),
-                    }
-                    .filter(|ttl| !ttl.is_zero());
-                    let slot = ttl.map(|ttl| Slot::Positive {
-                        ips: Arc::clone(&ips),
-                        expires: now + ttl,
-                    });
-                    (slot, Ok(ips))
+                    };
+                    let expires = ttl.map(|ttl| now + ttl);
+                    let slot =
+                        expires
+                            .filter(|deadline| *deadline > now)
+                            .map(|expires| Slot::Positive {
+                                ips: Arc::clone(&ips),
+                                expires,
+                            });
+                    (slot, Ok((ips, expires)))
                 }
             };
             match slot {
@@ -1014,7 +1075,7 @@ fn bootstrap_host(host: &str) -> Result<Vec<IpAddr>, String> {
         .to_socket_addrs()
         .map_err(|error| error.to_string())?;
     let mut ips = Vec::new();
-    for ip in addresses.map(|address| address.ip()) {
+    for ip in addresses.into_iter().map(|address| address.ip()) {
         if !ips.contains(&ip) {
             ips.push(ip);
         }
@@ -1055,13 +1116,22 @@ pub fn install_shared(resolver: DnsResolver) -> Result<(), DnsResolver> {
 /// server installed a configured resolver (tests, embedding).
 #[must_use]
 pub fn shared() -> DnsResolver {
+    // A standalone connector may run before a server is started. Its
+    // fallback must not preempt installation of the configured authority
+    // or override the governor of an independently compiled routing table.
+    static DEFAULT: OnceLock<DnsResolver> = OnceLock::new();
     SHARED
-        .get_or_init(|| {
-            DnsResolver::system(
-                ResourceGovernor::new(&ResourceGovernorPolicy::default()),
-                Duration::from_millis(crate::config::node::dns::DnsConfig::default().timeout_ms()),
-                &DnsCacheConfig::default(),
-            )
+        .get()
+        .unwrap_or_else(|| {
+            DEFAULT.get_or_init(|| {
+                DnsResolver::system(
+                    ResourceGovernor::new(&ResourceGovernorPolicy::default()),
+                    Duration::from_millis(
+                        crate::config::node::dns::DnsConfig::default().timeout_ms(),
+                    ),
+                    &DnsCacheConfig::default(),
+                )
+            })
         })
         .clone()
 }

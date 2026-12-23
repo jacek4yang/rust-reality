@@ -192,8 +192,8 @@ consequential line in the file, and it is never inferred.
 | `strategy` | behaviour |
 | --- | --- |
 | `asIs` | never resolve for routing; `ip` rules match only literal addresses |
-| `resolveIfNoMatch` | resolve only when no domain rule matched and an `ip` rule exists |
-| `resolveOnDemand` | resolve whenever an `ip` rule could apply |
+| `resolveIfNoMatch` | resolve if no rule matches without DNS and an `ip` rule passes its other conditions |
+| `resolveOnDemand` | resolve if an `ip` condition can change the first matching rule |
 
 ### Policy
 
@@ -307,7 +307,8 @@ Cold. The resolver is installed once for the process.
 
 Exactly `["system"]` uses the operating system resolver through
 `getaddrinfo`, honouring `/etc/resolv.conf`. `"system"` may not be mixed with
-other entries.
+other entries. Each node uses its own servers. See [Routing and DNS](dns-and-network.md#routing-and-dns)
+for the distinction between LINE's route selection and LANDING's egress address.
 
 ### DnsCache
 

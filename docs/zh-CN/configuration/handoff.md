@@ -141,13 +141,19 @@ rust-reality generate x25519    # 落地节点自己的一对
 
 ## 通过原生通道传输 UDP（XUDP）
 
-TCP 连接按上文所述转移。UDP 不再转移：自
-[ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md) 起，路由到
-Handoff 出站的 XUDP 关联留在线路节点上。线路节点继续解密 REALITY/Vision/XUDP，
-并像 Direct 一样，为每个数据报完成全部 DNS、GeoIP/GeoSite、路由与 Block 判定。
-它只把已授权、已解析的数据报通过一条独立的加密 UDP 通道发给落地节点。落地节点
-只负责转发并回传响应，不评估任何路由规则，也不需要资产文件。被阻止的目标永远
-不会到达落地节点，也不会回退到 Direct。
+XUDP 关联保留在线路节点（LINE）。LINE 处理 REALITY/Vision/XUDP，按路由规则
+对每个新增或变更的目标执行授权，包括 GeoIP、GeoSite 和 Block 判定。
+[原生 UDP 通道](../../adr/0069-native-udp-channel-for-handoff-xudp.md) 只传递
+已授权的数据报。落地节点（LANDING）无需加载路由资产。
+
+目标是域名时，LANDING 通过本机的 [`dns.servers`](dns-and-network.md#路由与-dns)
+解析原始域名。同一会话中发往相同域名和端口的数据报共用一次待完成的解析。
+每个会话最多同时等待 16 个查询、64 个数据报，载荷合计不超过 120,416 字节。
+每个监听器的上限为 128 个查询、512 个数据报和 963,328 字节载荷。
+LANDING 丢弃超出上限的数据报，解析失败时丢弃等待该结果的整组数据报。
+其他流量可继续转发。详见 [ADR 0082](../../adr/0082-bound-handoff-dns-by-target-and-bytes.md)。
+回包携带真实来源 IP 和端口。
+被阻止的目标不会到达 LANDING，LINE 也不会回退到 Direct。
 
 该通道使用与 TCP 相同的 `psk` 和落地密钥对，但采用独立的密钥派生。每个关联
 用新的临时密钥打开一个会话。数据报使用 ChaCha20-Poly1305 封装并带重放保护。
@@ -204,10 +210,9 @@ UDP。Handoff XUDP 要求落地节点直接出站；出站为 SOCKS5 或 NXR 的
 同一关联可以通过同一出站标签访问多个目标。若新目标命中其他出站标签，
 线路节点会在转发该数据报前关闭关联。要使用另一条路由，需新建关联。
 
-**升级。** 线路节点和落地节点都必须运行带原生通道的版本。面对旧版落地节点，
-Handoff UDP 会在 `connectTimeoutMs` 后失败关闭；旧版线路节点的 XUDP 转移会被
-新版落地节点拒绝。TCP Handoff 在两种情况下都继续可用，但请成对升级每一组
-LINE→LANDING。
+**升级。** 先升级 LANDING，再升级 LINE。只支持 IP 目标的旧版接收端可能会
+确认 OPEN，随后丢弃以域名为目标的数据报。升级后分别用 IP 和域名验证通道。
+TCP Handoff 和客户端配置保持不变。
 
 ## 必须对上的东西
 

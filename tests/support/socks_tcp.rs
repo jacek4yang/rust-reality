@@ -9,6 +9,10 @@ use std::{
 };
 
 pub(super) fn assert_echo(socks_port: u16) {
+    assert_echo_at(socks_port, None);
+}
+
+pub(super) fn assert_echo_at(socks_port: u16, domain: Option<&str>) {
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = origin.local_addr().unwrap().port();
     origin.set_nonblocking(true).unwrap();
@@ -53,7 +57,13 @@ pub(super) fn assert_echo(socks_port: u16) {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).unwrap();
     assert_eq!(greeting, [5, 0]);
-    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    let mut request = vec![5, 1, 0];
+    if let Some(name) = domain {
+        request.extend_from_slice(&[3, u8::try_from(name.len()).unwrap()]);
+        request.extend_from_slice(name.as_bytes());
+    } else {
+        request.extend_from_slice(&[1, 127, 0, 0, 1]);
+    }
     request.extend_from_slice(&port.to_be_bytes());
     client.write_all(&request).unwrap();
     let mut reply = [0; 10];

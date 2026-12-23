@@ -182,7 +182,8 @@ impl NxrLandingHandler {
             FLAG_UDP => {
                 let (open, session) = self.authenticator.authenticate_udp(&request, now)?;
                 drop(authentication);
-                self.handle_udp_association(inbound, open.destination().clone(), session)
+                let (_, destination, _) = open.into_parts();
+                self.handle_udp_association(inbound, destination, session)
                     .await
             }
             _ => Err(NxrLandingError::Protocol(NxrProtocolError::Flags)),

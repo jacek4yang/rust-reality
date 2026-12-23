@@ -1,11 +1,11 @@
 //! LANDING side of an authenticated NXR UDP association: framed datagrams
-//! on the NXR TCP stream, one UDP socket owned for the association life.
+//! on the NXR TCP stream, one UDP socket per active address family.
 
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::TcpStream,
 };
 
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
         },
         vless::{Address, Destination},
     },
+    server::xudp::{UdpEgressSocket, egress_bind_address, recv_either},
     transport::relay::RelayStats,
 };
 
@@ -53,6 +54,24 @@ pub(crate) async fn write_nxr_udp_frame(
 }
 
 impl NxrLandingHandler {
+    /// Resolve only authenticated OPEN and rewrite fields. An omitted field
+    /// reuses the address selected on this LANDING for the last such field.
+    async fn udp_destination(
+        &self,
+        destination: Destination,
+    ) -> Result<SocketAddr, NxrLandingError> {
+        match destination.address() {
+            Address::Ipv4(addr) => Ok(SocketAddr::from((*addr, destination.port()))),
+            Address::Ipv6(addr) => Ok(SocketAddr::from((*addr, destination.port()))),
+            Address::Domain(_) => self
+                .connector
+                .resolve_udp_destination(&destination, self.relay.fd_budget())
+                .await
+                .map(|(address, _)| address)
+                .map_err(NxrLandingError::from),
+        }
+    }
+
     /// Authenticated NXR UDP association: framed datagrams on `inbound`, UDP
     /// sockets owned here. Destination changes are accepted only when covered
     /// by the session MAC (LINE is routing authority).
@@ -62,24 +81,16 @@ impl NxrLandingHandler {
         initial_destination: Destination,
         session: NxrUdpSessionKey,
     ) -> Result<RelayStats, NxrLandingError> {
-        let mut current = socket_addr_for_udp(&initial_destination)?;
-        // Bind the UDP socket to the same local IP the NXR TCP listener accepted
-        // on so echo peers observe LANDING's address (not LINE's) on loopback
-        // multi-address topologies (e.g. LANDING on 127.0.0.2).
-        let bind = inbound
+        let mut current = self.udp_destination(initial_destination).await?;
+        // Keep the accepted local address for its own family. A DNS answer
+        // or rewrite may require the other family, independently of TCP.
+        let local = inbound
             .local_addr()
-            .map(|addr| std::net::SocketAddr::new(addr.ip(), 0))
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-        // Reserve before bind and drop the socket before its permit, including
-        // when a stalled carrier write aborts the association.
-        let _udp_permit = self
-            .relay
-            .fd_budget()
-            .try_acquire(crate::transport::UNITS_OUTBOUND_SOCKET)
-            .ok_or(NxrLandingError::DescriptorBudget)?;
-        let udp = UdpSocket::bind(bind)
-            .await
-            .map_err(NxrLandingError::UdpIo)?;
+            .map_err(NxrLandingError::UdpIo)?
+            .ip()
+            .to_canonical();
+        let mut v4: Option<UdpEgressSocket> = None;
+        let mut v6: Option<UdpEgressSocket> = None;
 
         let mut inbound_buf = Vec::new();
         let mut udp_buf = vec![0_u8; 64 * 1024];
@@ -119,14 +130,28 @@ impl NxrLandingHandler {
                         if frame.frame_type != FRAME_TYPE_DATAGRAM {
                             return Err(NxrLandingError::UdpProtocol(NxrUdpError::FrameType));
                         }
-                        if let Some(dest) = frame.destination.as_ref() {
-                            current = socket_addr_for_udp(dest)?;
-                        }
                         if frame.payload.len() > NXR_UDP_MAX_PAYLOAD {
                             return Err(NxrLandingError::UdpProtocol(NxrUdpError::Payload));
                         }
+                        if let Some(dest) = frame.destination {
+                            // A failed rewrite closes this carrier. Subsequent
+                            // frames must never use the previous destination.
+                            current = self.udp_destination(dest).await?;
+                        }
                         if !frame.payload.is_empty() {
-                            nxr_udp_write_step(udp.send_to(frame.payload, current), self.write_stall)
+                            let slot = if current.is_ipv6() { &mut v6 } else { &mut v4 };
+                            let udp = match slot {
+                                Some(bound) => bound,
+                                None => {
+                                    let bind = egress_bind_address(Some(local), current.is_ipv6());
+                                    let bound = UdpEgressSocket::try_bind(bind, self.relay.fd_budget())
+                                        .await
+                                        .map_err(NxrLandingError::UdpIo)?
+                                        .ok_or(NxrLandingError::DescriptorBudget)?;
+                                    slot.insert(bound)
+                                }
+                            };
+                            nxr_udp_write_step(udp.socket.send_to(frame.payload, current), self.write_stall)
                                 .await
                                 .map_err(NxrLandingError::UdpIo)?;
                             uplink = uplink.saturating_add(frame.payload.len() as u64);
@@ -134,7 +159,11 @@ impl NxrLandingHandler {
                     }
                     inbound_buf.drain(..consumed);
                 }
-                recv = udp.recv_from(&mut udp_buf) => {
+                recv = recv_either(
+                    v4.as_ref().map(|bound| &bound.socket),
+                    v6.as_ref().map(|bound| &bound.socket),
+                    &mut udp_buf,
+                ) => {
                     let (n, from) = recv.map_err(NxrLandingError::UdpIo)?;
                     let source = Destination::from(from);
                     if n > NXR_UDP_MAX_PAYLOAD {
@@ -168,14 +197,6 @@ impl NxrLandingHandler {
 
 /// Bound on unreassembled TCP buffer bytes for NXR UDP framing.
 const MAX_FRAME_BUFFER: usize = 256 * 1024;
-
-fn socket_addr_for_udp(destination: &Destination) -> Result<std::net::SocketAddr, NxrLandingError> {
-    match destination.address() {
-        Address::Ipv4(addr) => Ok(std::net::SocketAddr::from((*addr, destination.port()))),
-        Address::Ipv6(addr) => Ok(std::net::SocketAddr::from((*addr, destination.port()))),
-        Address::Domain(_) => Err(NxrLandingError::UdpProtocol(NxrUdpError::Address)),
-    }
-}
 
 #[cfg(test)]
 mod tests {

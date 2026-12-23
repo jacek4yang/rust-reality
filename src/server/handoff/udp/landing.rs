@@ -14,6 +14,8 @@
 //! session. Before OPEN only a bounded queue of DATA/FRAG ciphertext
 //! can be retained. Unauthenticated packets are never answered.
 
+mod dns;
+
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -25,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::StreamExt;
 use rr_linux::udp::ReplySource;
 use tokio::{
     net::UdpSocket,
@@ -39,7 +42,9 @@ use crate::protocol::handoff::{
     HandoffLandingKeys, HandoffReplayCache,
     udp::{MAX_UDP_PAYLOAD_LEN, OPEN_LEN, PacketType, SESSION_ID_LEN, accept_open, parse_header},
 };
+use crate::server::connector::DestinationConnector;
 use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
+use dns::{DnsReply, PendingDns};
 
 /// Most concurrent native UDP sessions one landing address serves.
 pub const MAX_LANDING_UDP_SESSIONS: usize = 4096;
@@ -74,6 +79,8 @@ pub struct LandingUdpPolicy {
     /// LANDING forwards UDP only through direct egress; a configured egress
     /// outbound (SOCKS5/NXR) cannot carry it, so OPENs are refused.
     pub direct_egress: bool,
+    /// Use the same local network policy and deadline as LANDING TCP.
+    pub connector: DestinationConnector,
 }
 
 // Both egress families already serialize sealing through this mutex. Keep
@@ -84,6 +91,8 @@ struct LandingChannel {
 }
 
 struct Session {
+    id: [u8; SESSION_ID_LEN],
+    connector: DestinationConnector,
     channel: Mutex<LandingChannel>,
     peer: StdMutex<SocketAddr>,
     open_packet: Vec<u8>,
@@ -212,6 +221,8 @@ pub struct LandingUdpStats {
     pub downlink_datagrams: AtomicU64,
     /// Data datagrams skipped because a local send buffer was full.
     pub blocked_datagrams: AtomicU64,
+    /// Authenticated datagrams lost to DNS failure or queue pressure.
+    pub dns_drops: AtomicU64,
     pub rejected_packets: AtomicU64,
     pub refused_opens: AtomicU64,
 }
@@ -310,6 +321,7 @@ pub async fn run_landing_udp<P>(
         return;
     };
     let mut sessions = Sessions::new();
+    let mut queries = PendingDns::default();
     let mut early = EarlyQueue::default();
     let mut buffer = vec![0_u8; 65_536];
     // One receive task processes all sessions serially on this listener.
@@ -328,11 +340,14 @@ pub async fn run_landing_udp<P>(
             // A continuously readable socket must not starve expiry or probes.
             deadline = sweep.tick() => {
                 early.expire(Instant::now(), &stats);
-                sweep_sessions(&socket, &mut sessions, &stats, &logger).await;
+                sweep_sessions(&socket, &mut sessions, &mut queries, &stats, &logger).await;
                 // Give reads a turn even if a sweep took an entire period.
                 if deadline.elapsed() >= SWEEP_INTERVAL {
                     sweep.reset();
                 }
+            }
+            Some(reply) = queries.jobs.next(), if !queries.jobs.is_empty() => {
+                reply.deliver(&mut queries, &sessions, &socket, &fd_budget, &stats).await;
             }
             received = receive_channel(&socket, &mut buffer, receiver.as_ref()) => {
                 let Ok((length, source, reply_ip)) = received else {
@@ -343,7 +358,7 @@ pub async fn run_landing_udp<P>(
                 let packet = &buffer[..length];
                 handle_packet(
                     packet, &mut plain, source, &socket, bind_ip, reply_ip, &policy, &replay, &mut sessions, &mut early,
-                    &fd_budget, &stats, &logger,
+                    &mut queries, &fd_budget, &stats, &logger,
                 ).await;
             }
         }
@@ -364,6 +379,7 @@ pub async fn run_landing_udp<P>(
 async fn sweep_sessions(
     socket: &Arc<UdpSocket>,
     sessions: &mut Sessions,
+    queries: &mut PendingDns,
     stats: &LandingUdpStats,
     logger: &Logger,
 ) {
@@ -371,6 +387,7 @@ async fn sweep_sessions(
     for (_, session) in
         sessions.extract_if(|_, session| session.idle_for(now) >= LANDING_UDP_SESSION_IDLE)
     {
+        queries.forget(session.id);
         stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
         session_ended(logger, &session, HandoffUdpEndReason::Idle).await;
     }
@@ -402,6 +419,7 @@ async fn handle_packet<P>(
     replay: &HandoffReplayCache,
     sessions: &mut Sessions,
     early: &mut EarlyQueue,
+    queries: &mut PendingDns,
     fd_budget: &FdBudget,
     stats: &Arc<LandingUdpStats>,
     logger: &Logger,
@@ -454,9 +472,10 @@ async fn handle_packet<P>(
                     && p.received.elapsed() < EARLY_TTL
                 {
                     // Only DATA and FRAG enter the queue. Neither can close a session.
-                    let _ =
-                        receive_session(&p.wire, plain, source, socket, session, fd_budget, stats)
-                            .await;
+                    let _ = receive_session(
+                        &p.wire, plain, source, socket, session, fd_budget, stats, queries,
+                    )
+                    .await;
                 } else {
                     stats.rejected_packets.fetch_add(1, Ordering::Relaxed);
                 }
@@ -472,12 +491,67 @@ async fn handle_packet<P>(
         }
         return;
     };
-    if let SessionAction::Close =
-        receive_session(packet, plain, source, socket, session, fd_budget, stats).await
+    if let SessionAction::Close = receive_session(
+        packet, plain, source, socket, session, fd_budget, stats, queries,
+    )
+    .await
         && let Some(session) = sessions.remove(&session_id)
     {
+        queries.forget(session.id);
         stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
         session_ended(logger, &session, HandoffUdpEndReason::Close).await;
+    }
+}
+
+impl DnsReply {
+    async fn deliver(
+        self,
+        queries: &mut PendingDns,
+        sessions: &Sessions,
+        socket: &Arc<UdpSocket>,
+        budget: &FdBudget,
+        stats: &Arc<LandingUdpStats>,
+    ) {
+        // A lingering pump or a reused session ID must never authorize a
+        // late answer after CLOSE, expiry or replacement.
+        let Some(session) = sessions.get(&self.id) else {
+            return;
+        };
+        if !self.owner.ptr_eq(&Arc::downgrade(session)) {
+            return;
+        }
+        let Some(packets) = queries.complete(&self) else {
+            return;
+        };
+        let Some((destination, _)) = self.address else {
+            stats
+                .dns_drops
+                .fetch_add(packets.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        for payload in packets {
+            forward(session, destination, &payload, socket, budget, stats).await;
+        }
+    }
+}
+
+async fn forward(
+    session: &Arc<Session>,
+    destination: SocketAddr,
+    payload: &[u8],
+    socket: &Arc<UdpSocket>,
+    fd_budget: &FdBudget,
+    stats: &Arc<LandingUdpStats>,
+) {
+    let Some(egress) = egress_for(session, destination, socket, fd_budget, stats).await else {
+        return;
+    };
+    // A full destination socket costs one datagram. Other sessions
+    // on this listener and later sends on this socket can progress.
+    let sent = send(&egress.socket, Target::To(destination, None), payload).await;
+    if stats.forwarded(sent) {
+        stats.uplink_datagrams.fetch_add(1, Ordering::Relaxed);
+        session.uplink.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -486,6 +560,10 @@ enum SessionAction {
     Close,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the listener owns DNS work alongside its socket and session table"
+)]
 async fn receive_session(
     packet: &[u8],
     plain: &mut Vec<u8>,
@@ -494,6 +572,7 @@ async fn receive_session(
     session: &Arc<Session>,
     fd_budget: &FdBudget,
     stats: &Arc<LandingUdpStats>,
+    queries: &mut PendingDns,
 ) -> SessionAction {
     let now = Instant::now();
     let peer = session.peer();
@@ -520,16 +599,18 @@ async fn receive_session(
     session.touch(now);
     match received {
         Received::Data(destination, payload) => {
-            let Some(egress) = egress_for(session, destination, socket, fd_budget, stats).await
-            else {
-                return SessionAction::Keep;
-            };
-            // A full destination socket costs one datagram. Other sessions
-            // on this listener and later sends on this socket can progress.
-            let sent = send(&egress.socket, Target::To(destination, None), payload).await;
-            if stats.forwarded(sent) {
-                stats.uplink_datagrams.fetch_add(1, Ordering::Relaxed);
-                session.uplink.fetch_add(1, Ordering::Relaxed);
+            queries.numeric(session.id);
+            forward(session, destination, payload, socket, fd_budget, stats).await;
+        }
+        Received::Domain(name, port, payload) => {
+            match queries.submit(session, name, port, payload, fd_budget) {
+                Ok(Some(destination)) => {
+                    forward(session, destination, payload, socket, fd_budget, stats).await
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    stats.dns_drops.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         Received::ProbeReply(reply) => {
@@ -590,6 +671,8 @@ async fn open_session<P>(
         now,
     );
     let session = Arc::new(Session {
+        id: open.session_id,
+        connector: policy.connector,
         channel: Mutex::new(LandingChannel {
             endpoint: ChannelEndpoint::new(channel, prober, source.is_ipv6()),
             downlink: Vec::new(),
@@ -744,7 +827,7 @@ mod tests {
         );
     }
 
-    async fn loopback_session(
+    pub(super) async fn loopback_session(
         stats: &LandingUdpStats,
     ) -> (Arc<UdpSocket>, Arc<Session>, UdpChannel) {
         let channel = Arc::new(
@@ -779,6 +862,7 @@ mod tests {
                     maximum_time_difference: 30,
                     fixed_mtu: Some(9_000),
                     direct_egress: true,
+                    connector: DestinationConnector::new(Duration::from_secs(2)),
                 })
             },
             &replay,
@@ -788,6 +872,96 @@ mod tests {
         .await;
         let session = sessions.remove(&line.session_id()).expect("accepted OPEN");
         (channel, session, line)
+    }
+
+    #[tokio::test]
+    async fn pending_dns_is_bounded_and_does_not_block_ip_traffic() {
+        use crate::protocol::handoff::udp::{DataAddress, encode_data_plaintext};
+
+        let stats = Arc::new(LandingUdpStats::default());
+        let (channel, session, mut line) = loopback_session(&stats).await;
+        let budget = FdBudget::new(1);
+        let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = sink.local_addr().unwrap();
+        let mut queries = PendingDns::default();
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        let mut scratch = Vec::new();
+        let domain = DataAddress::Domain("pending.test", target.port());
+        // Hold DNS futures unpolled, so this test never uses external DNS.
+        for _ in 0..dns::MAX_LOOKUPS {
+            queries.jobs.push(Box::pin(std::future::pending()));
+        }
+        encode_data_plaintext(domain, b"waiting", &mut plain).unwrap();
+        for i in 0..=dns::SESSION_PACKETS + 1 {
+            line.seal(PacketType::Data, &plain, &mut wire).unwrap();
+            receive_session(
+                &wire,
+                &mut scratch,
+                session.peer(),
+                &channel,
+                &session,
+                &budget,
+                &stats,
+                &mut queries,
+            )
+            .await;
+            if i == 0 {
+                assert_eq!(queries.jobs.len(), dns::MAX_LOOKUPS);
+                assert_eq!(queries.queued(), 0);
+                queries.jobs.clear();
+            }
+        }
+        assert_eq!(queries.queued(), dns::SESSION_PACKETS);
+        assert_eq!(queries.jobs.len(), 1);
+        assert_eq!(stats.dns_drops.load(Ordering::Relaxed), 2);
+        assert!(budget.try_acquire(1).is_some());
+        assert!(session.channel.try_lock().is_ok());
+
+        encode_data_plaintext(target, b"ready", &mut plain).unwrap();
+        line.seal(PacketType::Data, &plain, &mut wire).unwrap();
+        receive_session(
+            &wire,
+            &mut scratch,
+            session.peer(),
+            &channel,
+            &session,
+            &budget,
+            &stats,
+            &mut queries,
+        )
+        .await;
+        let mut response = [0; 16];
+        let size = time::timeout(Duration::from_secs(2), sink.recv(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response[..size], b"ready");
+    }
+
+    #[tokio::test]
+    async fn late_dns_cannot_send_after_close_or_session_replacement() {
+        let stats = Arc::new(LandingUdpStats::default());
+        let (channel, original, _) = loopback_session(&stats).await;
+        let (_, replacement, _) = loopback_session(&stats).await;
+        let budget = FdBudget::new(1);
+        let mut queries = PendingDns::default();
+        assert_eq!(
+            queries.submit(&original, "localhost", 8888, b"late", &budget),
+            Ok(None)
+        );
+        let late = queries.reply_for(&original, 0, Some((channel.local_addr().unwrap(), None)));
+        let mut sessions = Sessions::new();
+        late.clone()
+            .deliver(&mut queries, &sessions, &channel, &budget, &stats)
+            .await;
+        sessions.insert(original.id, replacement);
+        late.deliver(&mut queries, &sessions, &channel, &budget, &stats)
+            .await;
+        queries.forget(original.id);
+        assert_eq!(queries.queued(), 0);
+        assert_eq!(stats.uplink_datagrams.load(Ordering::Relaxed), 0);
+        assert!(budget.try_acquire(1).is_some());
     }
 
     #[test]
@@ -805,6 +979,7 @@ mod tests {
             .unwrap();
         let target = sink.local_addr().unwrap();
         let mut early = EarlyQueue::default();
+        let mut queries = PendingDns::default();
         let mut sessions = Sessions::from([(line.session_id(), Arc::clone(&session))]);
         let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).unwrap();
         let budget = FdBudget::new(1);
@@ -832,6 +1007,7 @@ mod tests {
                 &replay,
                 &mut sessions,
                 &mut early,
+                &mut queries,
                 &budget,
                 &stats,
                 &logger,
@@ -873,14 +1049,27 @@ mod tests {
         let logger = Logger::new(&Default::default()).expect("logger");
         let (channel, active, line) = runtime.block_on(loopback_session(&stats));
         let (_, mut idle, other) = runtime.block_on(loopback_session(&stats));
+        let mut queries = PendingDns::default();
         Arc::get_mut(&mut idle).expect("sole owner").epoch -= LANDING_UDP_SESSION_IDLE;
         let mut sessions =
             Sessions::from([(line.session_id(), active), (other.session_id(), idle)]);
-        runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+        runtime.block_on(sweep_sessions(
+            &channel,
+            &mut sessions,
+            &mut queries,
+            &stats,
+            &logger,
+        ));
         assert_eq!(sessions.len(), 1);
         assert!(sessions.contains_key(&line.session_id()));
         let measured = allocation_counter::measure(|| {
-            runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+            runtime.block_on(sweep_sessions(
+                &channel,
+                &mut sessions,
+                &mut queries,
+                &stats,
+                &logger,
+            ));
         });
         assert_eq!(measured.count_total, 0);
         assert_eq!(stats.sessions_closed.load(Ordering::Relaxed), 1);
@@ -923,7 +1112,7 @@ mod tests {
         }
         assert_eq!(
             decode_data(&plain).expect("DATA"),
-            (source, full.as_slice())
+            (source.into(), full.as_slice())
         );
         assert_eq!(stats.downlink_datagrams.load(Ordering::Relaxed), 1);
     }

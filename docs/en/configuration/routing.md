@@ -140,18 +140,18 @@ The strategy decides when to resolve it:
 
 | value | behaviour |
 | --- | --- |
-| `resolveIfNoMatch` (default) | try the domain rules first; resolve only if none matched and an `ip` rule exists |
-| `asIs` | never resolve for routing; `ip` rules only match a destination that was already an address |
-| `resolveOnDemand` | resolve whenever an `ip` rule could apply |
+| `resolveIfNoMatch` (default) | Prefer a rule that matches without DNS. Resolve only if none matches and an `ip` rule passes its other conditions. |
+| `asIs` | Skip routing DNS. Only literal addresses can match `ip` rules. |
+| `resolveOnDemand` | Preserve rule order. Resolve only if an `ip` condition could change which rule matches first. |
 
-The default is a deliberate compromise: a rule set that decides everything by
-domain never pays for a lookup, and one that needs an address gets one.
+For example, put a `geoip:private` block before a domain allow rule and use
+`resolveOnDemand` to check LINE's answer before allowing the name.
+`resolveIfNoMatch` would take the domain match without looking it up.
+If the block applies only to port 443, a request to port 80 skips that
+lookup under either strategy.
 
-Use `asIs` when DNS is slow or untrusted and you accept that `ip` rules will
-not see domain destinations. Use `resolveOnDemand` when an `ip` rule is a
-security boundary that must apply even to a name — a `block` rule for private
-address space, for instance, where `resolveIfNoMatch` would let a hostname
-resolving into your LAN slip past a domain rule that matched first.
+These checks govern route selection on LINE. A remote egress can resolve
+the name differently. See [Routing and DNS](dns-and-network.md#routing-and-dns).
 
 ## Per-user policies
 

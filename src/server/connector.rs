@@ -64,6 +64,35 @@ pub(crate) async fn connect_target(target: &str) -> io::Result<TcpStream> {
         .map_err(DestinationConnectError::into_io)
 }
 
+/// Direct follows resolver order. A LANDING may prefer a family, but only
+/// among locally usable answers. Probe only for mixed-family responses.
+pub(super) fn udp_egress_ip(
+    ips: &[IpAddr],
+    prefer_ipv4: Option<bool>,
+    routable: impl Fn(IpAddr) -> bool,
+) -> Option<IpAddr> {
+    let first = ips.first().copied()?;
+    if !ips.iter().any(|ip| ip.is_ipv4() != first.is_ipv4()) {
+        return Some(first);
+    }
+    let mut usable = ips.iter().copied().filter(|ip| routable(*ip));
+    match prefer_ipv4 {
+        None => usable.next().or(Some(first)),
+        Some(v4) => ips
+            .iter()
+            .copied()
+            .filter(|ip| ip.is_ipv4() == v4)
+            .find(|ip| routable(*ip))
+            .or_else(|| {
+                ips.iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv4() != v4)
+                    .find(|ip| routable(*ip))
+            })
+            .or(Some(first)),
+    }
+}
+
 /// Establishes outbound TCP connections for authorized VLESS requests.
 #[derive(Clone, Debug)]
 pub struct DestinationConnector {
@@ -247,6 +276,34 @@ impl DestinationConnector {
                 Self::collect_ips(&ips, destination.port())
             }
         }
+    }
+
+    /// Resolve an authenticated UDP target at the node that owns the
+    /// egress socket. Use dynamic TTLs, never the fixed-peer cache.
+    pub(crate) async fn resolve_udp_destination(
+        &self,
+        destination: &Destination,
+        budget: &FdBudget,
+    ) -> Result<(SocketAddr, Option<tokio::time::Instant>), DestinationConnectError> {
+        let Address::Domain(name) = destination.address() else {
+            return Err(DestinationConnectError::NoAddressesForPolicy);
+        };
+        let policy = self.planner.policy();
+        let family = match policy {
+            crate::config::node::network::DialPolicy::Ipv4Only => super::dns::IpFamily::Ipv4,
+            crate::config::node::network::DialPolicy::Ipv6Only => super::dns::IpFamily::Ipv6,
+            _ => super::dns::IpFamily::Any,
+        };
+        let (ips, expires) = super::dns::shared()
+            .resolve_with_expiry(name, family, self.connect_timeout)
+            .await
+            .map_err(|error| self.map_dns_error(error))?;
+        let ip = udp_egress_ip(&ips, Some(policy.prefers_ipv4().unwrap_or(true)), |ip| {
+            super::xudp::udp_route_available(ip, budget)
+        })
+        .filter(|ip| !ip.is_unspecified() && destination.port() != 0)
+        .ok_or(DestinationConnectError::NoAddressesForPolicy)?;
+        Ok((SocketAddr::new(ip, destination.port()), expires))
     }
 
     /// UDP can try another local route only before it transmits any OPEN.

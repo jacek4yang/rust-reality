@@ -134,8 +134,10 @@ DestinationConnector（一个截止时间 + 每候选 FD permit；回收落败�
 ```
 
 Direct、REALITY target/fallback、SOCKS5/NXR/Handoff 服务器拨号、landing 直接
-egress，以及 `doctor` 和 `check-cover` 执行的检查，共享同一进程生命周期环境。路由 DNS 快照原样进入 planner，
-不会触发第二次查询；有意交给远端代理的目标不会在本地解析；数字字面量直接进入 planner。
+egress，以及 `doctor` 和 `check-cover` 执行的检查，共享同一进程生命周期环境。
+Direct 复用已有的路由 DNS 快照。对于 NXR 和 Handoff，即使 LINE 需要解析地址来
+选择路由，也会把已授权的原始域名传给 LANDING，由后者直接出站时使用自己的解析器。
+IP 字面量直接进入 planner。
 
 启动路由/源地址选择只计算并缓存一次。运行期工作只发生在连接建立阶段：普通计划执行
 固定原子读取，周期执行仅限内核的刷新，并在 connect 完成后按错误类别被动更新。强地址
@@ -145,13 +147,14 @@ relay 读写、framing、crypto 和 splice 都不会触碰它。每个入站的�
 
 ## 共享 DNS 解析
 
-一个进程生命周期的解析器（`src/server/dns.rs`）挡在所有 connector 侧查询之前：
-路由 `domainStrategy` 决策、direct 出站拨号、REALITY 伪装目标，以及
-SOCKS5/NXR/Handoff 服务器名。数字字面量不会进入它。两种后端共用一个前端：
+每个节点的路由策略（`routing.strategy`）、TCP 和 UDP 直接出站、REALITY 伪装目标
+和 SOCKS5/NXR/Handoff 服务器名查询，共用进程级解析器（`src/server/dns.rs`）。
+路由阶段只有在 IP 条件可能影响判定时才查询。详见
+[ADR 0081](../adr/0081-resolve-destinations-at-egress.md)。
 
 - **system**（默认，`dns.servers: ["system"]`）：操作系统解析器（getaddrinfo），
-  运行在有界阻塞池上。因为 getaddrinfo 不提供 TTL，该模式绝不缓存动态应答——
-  只有 singleflight 合并、绝对超时和准入治理生效。
+  运行在有界阻塞池上。getaddrinfo 不提供 TTL，因此已完成的动态查询结果仅能
+  在 `systemReuseMs` 时间窗口内复用。
 - **上游列表**：内置 DNS 协议解析器（hickory，UDP 加 TCP 回退）面向配置的服务器；
   主机名条目在启动时经系统解析器引导解析一次。缓存的阳性和阴性应答携带按
   `dns.cache` 钳制后的真实上游 TTL（`minTtlSeconds`/`maxTtlSeconds`；阴性应答只有
@@ -192,7 +195,7 @@ Aho-Corasick 扫描覆盖目标域名的全部 keyword 匹配器。域名组无�
 | REALITY 认证 | 连接任务 | ClientHello + 目标缓冲；一个连续 server-flight wire 缓冲区 | 握手/密码学 CAS 许可、重放缓存分片锁 | 1–3 次读，flight 写 | hello/ALPN 借用解析；直接密封 transcript 尾部 |
 | fallback | 连接任务 | 前缀 vec（有界） | fallback CAS、FD CAS ×2、connect | connect、前缀写，然后 relay | 仅前缀写 |
 | VLESS 请求 | 连接任务 | 初始 533 B；仅为同记录载荷增长；接受后域名拥有一次 | 0 | TLS 记录 | Addons/域名/预取均借用解析 |
-| 路由 | 连接任务 | 无 DNS 命中路径 0 | 一次 UUID 查找；组策略由 Arc 共享 | 可选有界 DNS（spawn_blocking，信号量槽持有到操作结束） | 0 |
+| 路由 | 连接任务 | 无 DNS 命中路径 0 | 一次 UUID 查找；组策略由 Arc 共享 | 必要时通过共享解析器做有界查询 | 0 |
 | 出站连接 | 连接任务 | 一个有界地址计划；数字/单地址族跳过 DNS 与任务生成 | 一次 tag 查找；warm checkout 或每候选一次 FD CAS；无锁速率 + 并发 CAS | checkout 或 connect | 0 |
 | Vision framed 上行 | 方向任务 | socket 缓冲区一次（只增） | 循环内 0 | 每次补充 1 读（≤64 KiB）、每记录 1 写 | AEAD 原地 open；Vision 借用解码（0） |
 | Vision framed 下行 | 方向任务 | socket 缓冲区一次 | 循环内 0 | 每次补充 1 读、每组打包记录 1 写 | AEAD 原地 seal；Vision 帧打包 |
@@ -410,10 +413,11 @@ VLESS 响应由版本和带长度前缀的 Addons protobuf 构成，第二个字
 [ADR 0032](../adr/0032-client-candidates-stop-before-destination-open.md) 与
 [客户端配置](configuration/client.md)。
 
-Handoff 出站的 XUDP 不再转移 TLS：LINE 保留 REALITY/Vision/XUDP，完成全部 DNS、
-GeoIP/GeoSite、路由与授权判定，只把已授权的数据报经原生 UDP 通道发给 LANDING，
-LANDING 只负责转发（[ADR 0069](../adr/0069-native-udp-channel-for-handoff-xudp.md)）。
-TCP Handoff 不变。通配监听的 UDP 通道固定回包源地址，内核接口边界见
+XUDP 支持 Direct、NXR 和 Handoff 出站。LINE 保留 REALITY/Vision/XUDP，
+负责路由并对每次目标变更重新授权。[NXR](../adr/0060-xudp-over-nxr-and-handoff.md)
+在 LANDING 的关联内解析域名。[Handoff](../adr/0069-native-udp-channel-for-handoff-xudp.md)
+分别限制每个监听器和每个会话等待 DNS 的数据报数量，使共享 UDP 监听器能继续服务
+其他会话。两条路径都不会回退到 Direct。通配监听的 UDP 通道固定回包源地址，内核接口边界见
 [ADR 0074](../adr/0074-handoff-udp-local-reply-address.md)。
 
 XUDP 关联从建立过程到销毁始终拥有自己的 GlobalID 租约。失败和取消会自动释放

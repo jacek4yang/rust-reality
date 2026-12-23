@@ -1,6 +1,6 @@
 //! LINE authorizes each XUDP destination and owns the Vision-framed association.
 
-use std::{net::IpAddr, ops::Range, sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -24,46 +24,12 @@ use super::VisionHandler;
 use super::error::VisionSessionError;
 use super::stats::VisionRelayStats;
 
-/// Picks the address XUDP egress uses for a resolved domain.
-///
-/// Direct egress keeps the resolver order of the LINE host but skips
-/// addresses this host has no route to: `getaddrinfo` lists AAAA first on a
-/// host with any global IPv6 address even when IPv6 egress is unusable, so
-/// the first answer alone can name a family the host cannot send. NXR and
-/// Handoff egress happens on LANDING, whose address families LINE cannot
-/// observe, so an IPv4 address is preferred when one exists (an IPv6-first
-/// answer would otherwise strand IPv4-only LANDING hosts).
-pub(super) fn preferred_udp_egress_ip(
-    capability: XudpEgressCapability,
-    ips: &[IpAddr],
-    routable: impl Fn(IpAddr) -> bool,
-) -> Option<IpAddr> {
-    match capability {
-        XudpEgressCapability::Direct => {
-            let mixed = ips.iter().any(IpAddr::is_ipv4) && ips.iter().any(IpAddr::is_ipv6);
-            if mixed {
-                ips.iter()
-                    .copied()
-                    .find(|ip| routable(*ip))
-                    .or_else(|| ips.first().copied())
-            } else {
-                ips.first().copied()
-            }
-        }
-        XudpEgressCapability::Nxr | XudpEgressCapability::Handoff => ips
-            .iter()
-            .copied()
-            .find(IpAddr::is_ipv4)
-            .or_else(|| ips.first().copied()),
-    }
-}
-
 impl VisionHandler {
     /// Authorize an XUDP New/Keep destination: canonical routing, DNS, egress class.
     ///
     /// Keep rewrites MUST call this again; a prior decision must not be inherited
     /// when the new destination routes to Block or another outbound. Returns a
-    /// distinct [`XudpEgressCapability`] (Direct / NXR / Handoff), the resolved
+    /// distinct [`XudpEgressCapability`] (Direct / NXR / Handoff), the authorized
     /// destination, and the outbound tag — never remaps NXR/Handoff to Direct
     /// (ADR 0060).
     pub(crate) async fn authorize_xudp_destination(
@@ -86,25 +52,29 @@ impl VisionHandler {
         let outbound_tag = route.decision().outbound().to_owned();
         let capability = authorize_xudp_egress(self.outbounds.xudp_route_class(&outbound_tag))
             .map_err(|error| VisionSessionError::Xudp(XudpSessionError::Outbound(error)))?;
+        // Only Direct sends from this node. A routing lookup may decide the
+        // tag, but its answers belong to LINE's network, not LANDING's.
+        if capability != XudpEgressCapability::Direct
+            || !matches!(dest.address(), Address::Domain(_))
+        {
+            return Ok((capability, dest.clone(), outbound_tag));
+        }
         let late_resolved;
-        let resolved_ips =
-            if route.resolved_ips().is_empty() && matches!(dest.address(), Address::Domain(_)) {
-                late_resolved = self
-                    .routing
-                    .resolve_udp_egress(dest, self.dns_timeout)
-                    .await
-                    .map_err(VisionSessionError::Route)?;
-                late_resolved.as_slice()
-            } else {
-                route.resolved_ips()
-            };
-        let resolved = if let Some(ip) = preferred_udp_egress_ip(capability, resolved_ips, |ip| {
-            crate::server::xudp::udp_route_available(ip, self.relay.fd_budget())
-        }) {
-            Destination::from(std::net::SocketAddr::new(ip, dest.port()))
+        let ips = if route.resolved_ips().is_empty() {
+            late_resolved = self
+                .routing
+                .resolve_udp_egress(dest, self.dns_timeout)
+                .await
+                .map_err(VisionSessionError::Route)?;
+            late_resolved.as_slice()
         } else {
-            dest.clone()
+            route.resolved_ips()
         };
+        let ip = crate::server::connector::udp_egress_ip(ips, None, |ip| {
+            crate::server::xudp::udp_route_available(ip, self.relay.fd_budget())
+        })
+        .ok_or(VisionSessionError::Xudp(XudpSessionError::ResolveFailed))?;
+        let resolved = Destination::from(std::net::SocketAddr::new(ip, dest.port()));
         Ok((capability, resolved, outbound_tag))
     }
 

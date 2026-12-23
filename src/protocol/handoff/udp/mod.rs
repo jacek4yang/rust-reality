@@ -1,11 +1,10 @@
 //! Native LINE→LANDING UDP channel for Handoff XUDP traffic (ADR 0069).
 //!
 //! TCP Handoff transfers TLS ownership to LANDING (ADR 0031). XUDP does not:
-//! LINE keeps decrypting REALITY + Vision + XUDP, performs every DNS,
-//! GeoIP/GeoSite, routing, and authorization decision, and sends only
-//! authorized datagrams to LANDING over this channel. LANDING authenticates
-//! each datagram, forwards it to the destination LINE named, and returns
-//! replies through the same channel. LANDING evaluates no routing rules.
+//! LINE keeps decrypting REALITY + Vision + XUDP and owns GeoIP/GeoSite,
+//! routing and authorization. LANDING authenticates the datagram, resolves
+//! a named egress destination if needed and returns the actual IP source
+//! of each reply through the same channel. LANDING evaluates no routing rules.
 //!
 //! Wire layout (every packet is exactly one UDP datagram):
 //!
@@ -44,9 +43,9 @@ pub use pmtu::{
 };
 pub use window::{REPLAY_WINDOW_BITS, ReplayWindow};
 pub use wire::{
-    FRAG_HEADER_LEN, HEADER_LEN, MAX_DATA_PLAINTEXT_LEN, MAX_UDP_PAYLOAD_LEN, OPEN_LEN, PacketType,
-    SESSION_ID_LEN, TAG_LEN, UDP_PROTOCOL_VERSION, UdpChannel, UdpOpen, UdpPacketError,
-    accept_open, decode_data, encode_data_plaintext, parse_header, seal_open,
+    DataAddress, FRAG_HEADER_LEN, HEADER_LEN, MAX_DATA_PLAINTEXT_LEN, MAX_UDP_PAYLOAD_LEN,
+    OPEN_LEN, PacketType, SESSION_ID_LEN, TAG_LEN, UDP_PROTOCOL_VERSION, UdpChannel, UdpOpen,
+    UdpPacketError, accept_open, decode_data, encode_data_plaintext, parse_header, seal_open,
 };
 
 #[cfg(test)]

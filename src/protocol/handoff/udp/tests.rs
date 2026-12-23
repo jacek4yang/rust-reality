@@ -227,24 +227,152 @@ fn data_plaintext_round_trips_ipv4_ipv6_and_rejects_bad_addresses() {
     ] {
         encode_data_plaintext(address, b"payload", &mut out).expect("encode");
         let (decoded, payload) = decode_data(&out).expect("decode");
-        assert_eq!(decoded, address);
+        assert_eq!(decoded, DataAddress::Ip(address));
         assert_eq!(payload, b"payload");
     }
     assert_eq!(
-        encode_data_plaintext("1.2.3.4:0".parse().expect("addr"), b"", &mut out),
+        encode_data_plaintext(
+            "1.2.3.4:0".parse::<SocketAddr>().expect("addr"),
+            b"",
+            &mut out
+        ),
         Err(UdpPacketError::Address)
     );
     assert_eq!(
-        encode_data_plaintext("0.0.0.0:53".parse().expect("addr"), b"", &mut out),
+        encode_data_plaintext(
+            "0.0.0.0:53".parse::<SocketAddr>().expect("addr"),
+            b"",
+            &mut out
+        ),
         Err(UdpPacketError::Address)
     );
     let big = vec![0_u8; MAX_UDP_PAYLOAD_LEN + 1];
     assert_eq!(
-        encode_data_plaintext("1.2.3.4:53".parse().expect("addr"), &big, &mut out),
+        encode_data_plaintext(
+            "1.2.3.4:53".parse::<SocketAddr>().expect("addr"),
+            &big,
+            &mut out
+        ),
         Err(UdpPacketError::Length)
     );
     assert_eq!(decode_data(&[9, 1, 2]), Err(UdpPacketError::Address));
     assert_eq!(decode_data(&[4, 1, 2]), Err(UdpPacketError::Length));
+}
+
+#[test]
+fn data_addresses_keep_numeric_wire_bytes_and_borrow_names() {
+    use crate::protocol::vless::{Address, Destination};
+
+    let mut plain = Vec::with_capacity(MAX_DATA_PLAINTEXT_LEN);
+    for literal in ["192.0.2.1", "2001:db8::1"] {
+        let ip: IpAddr = literal.parse().unwrap();
+        let destination = Destination::new(Address::Domain(literal.to_owned()), 443);
+        let mut expected = match ip {
+            IpAddr::V4(ip) => [b"\x04".as_slice(), &ip.octets()].concat(),
+            IpAddr::V6(ip) => [b"\x06".as_slice(), &ip.octets()].concat(),
+        };
+        expected.extend_from_slice(b"\x01\xbbtest");
+        let counts = allocation_counter::measure(|| {
+            encode_data_plaintext(&destination, b"test", &mut plain).unwrap();
+            assert_eq!(plain, expected);
+            assert_eq!(
+                decode_data(&plain).unwrap(),
+                (
+                    DataAddress::Ip(SocketAddr::new(ip, 443)),
+                    b"test".as_slice()
+                )
+            );
+        });
+        assert_eq!(counts.count_total, 0);
+    }
+
+    let domain = DataAddress::Domain("dns.test", 53);
+    encode_data_plaintext(domain, b"query", &mut plain).unwrap();
+    assert_eq!(plain, b"\x02\x08dns.test\x00\x35query");
+    let (decoded, payload) = decode_data(&plain).unwrap();
+    assert_eq!(decoded, domain);
+    assert_eq!(payload, b"query");
+    let DataAddress::Domain(name, _) = decoded else {
+        unreachable!()
+    };
+    assert_eq!(name.as_ptr(), plain[2..].as_ptr());
+}
+
+#[test]
+fn domain_data_rejects_invalid_host_port_length_and_payload_in_both_directions() {
+    let mut plain = Vec::new();
+    for (name, port) in [
+        ("", 53),
+        (".", 53),
+        (".test", 53),
+        ("a..b", 53),
+        ("a\0b", 53),
+        ("a/b", 53),
+        ("-bad", 53),
+        ("bad-", 53),
+        ("dns.test", 0),
+        ("0.0.0.0", 53),
+        ("::1", 53),
+        (&"x".repeat(64), 53),
+        (&format!("{}{}", "a.".repeat(126), "ab"), 53),
+    ] {
+        assert_eq!(
+            encode_data_plaintext(DataAddress::Domain(name, port), b"x", &mut plain),
+            Err(UdpPacketError::Address)
+        );
+        let mut raw = vec![2, u8::try_from(name.len()).unwrap()];
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(&port.to_be_bytes());
+        assert_eq!(decode_data(&raw), Err(UdpPacketError::Address));
+    }
+    assert_eq!(
+        decode_data(&[2, 1, 0xff, 0, 53]),
+        Err(UdpPacketError::Address)
+    );
+    for truncated in [&[2][..], &[2, 2, b'x'], &[2, 1, b'x', 0]] {
+        assert_eq!(decode_data(truncated), Err(UdpPacketError::Length));
+    }
+    let domain = DataAddress::Domain("dns.test.", 53);
+    let large = vec![0; MAX_UDP_PAYLOAD_LEN + 1];
+    assert_eq!(
+        encode_data_plaintext(domain, &large, &mut plain),
+        Err(UdpPacketError::Length)
+    );
+    encode_data_plaintext(domain, &[], &mut plain).unwrap();
+    plain.extend_from_slice(&large);
+    assert_eq!(decode_data(&plain), Err(UdpPacketError::Length));
+}
+
+#[test]
+fn maximum_domain_and_payload_survive_authenticated_fragments_at_the_mtu_floor() {
+    let name = format!("{}a", "a.".repeat(126));
+    let address = DataAddress::Domain(&name, 443);
+    let payload = vec![0x5a; MAX_UDP_PAYLOAD_LEN];
+    let mut plain = Vec::new();
+    encode_data_plaintext(address, &payload, &mut plain).unwrap();
+    assert_eq!(plain.len(), MAX_DATA_PLAINTEXT_LEN);
+    let chunk = MIN_PLPMTU - HEADER_LEN - TAG_LEN - FRAG_HEADER_LEN;
+    let fragments = split_fragments(7, &plain, chunk).unwrap();
+    assert_eq!(MIN_PLPMTU, 512);
+    assert_eq!(fragments.len(), 17);
+    assert_eq!(fragments.len(), MAX_FRAGMENTS);
+    let (mut line, mut landing, _) = pair();
+    let mut reassembler = Reassembler::new(ReassemblyLimits::default());
+    let now = Instant::now();
+    let mut whole = None;
+    let mut wire = Vec::new();
+    for fragment in fragments.iter().rev() {
+        line.seal(PacketType::Frag, fragment, &mut wire).unwrap();
+        assert!(wire.len() <= MIN_PLPMTU);
+        assert_eq!(landing.open(&wire, &mut plain), Ok(PacketType::Frag));
+        assert!(whole.is_none());
+        whole = reassembler.insert(&plain, now).unwrap();
+    }
+    assert_eq!(
+        decode_data(&whole.unwrap()).unwrap(),
+        (address, payload.as_slice())
+    );
+    assert_eq!(reassembler.buffered_bytes(), 0);
 }
 
 #[test]

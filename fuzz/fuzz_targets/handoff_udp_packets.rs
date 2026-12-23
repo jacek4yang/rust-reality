@@ -15,9 +15,9 @@ use rust_reality::{
     protocol::handoff::{
         HandoffLandingKeys, HandoffPsk, HandoffReplayCache,
         udp::{
-            MAX_FRAGMENTS, MAX_UDP_PAYLOAD_LEN, PacketType, Reassembler, ReassemblyLimits,
-            accept_open, decode_data, encode_data_plaintext, parse_header, seal_open,
-            split_fragments,
+            DataAddress, MAX_FRAGMENTS, MAX_UDP_PAYLOAD_LEN, PacketType, Reassembler,
+            ReassemblyLimits, accept_open, decode_data, encode_data_plaintext, parse_header,
+            seal_open, split_fragments,
         },
     },
 };
@@ -33,7 +33,11 @@ fuzz_target!(|data: &[u8]| {
     // Raw attacker input on every LANDING-facing parser.
     let _ = parse_header(data);
     let _ = accept_open(data, &keys, &replay, NOW, 30);
-    let _ = decode_data(data);
+    if let Ok((address, payload)) = decode_data(data) {
+        let mut encoded = Vec::new();
+        encode_data_plaintext(address, payload, &mut encoded).expect("valid DATA");
+        assert_eq!(encoded, data);
+    }
     let started = Instant::now();
     let mut reassembler = Reassembler::new(ReassemblyLimits::default());
     for (step, chunk) in data.chunks(97).enumerate() {
@@ -48,25 +52,37 @@ fuzz_target!(|data: &[u8]| {
     let mode = data.first().copied().unwrap_or(0);
     let public = StaticX25519Key::new(&[0x77; 32]).public_key();
     let mut open = Vec::new();
-    let mut line = seal_open(&HandoffPsk::new([0x55; 32]), &public, [mode; 16], NOW, &mut open)
-        .expect("seal OPEN");
+    let mut line = seal_open(
+        &HandoffPsk::new([0x55; 32]),
+        &public,
+        [mode; 16],
+        NOW,
+        &mut open,
+    )
+    .expect("seal OPEN");
     let (_, mut landing) = accept_open(&open, &keys, &replay, NOW, 30).expect("genuine OPEN");
     let mut plain = Vec::new();
     let _ = landing.open(data, &mut plain);
-    let address = if mode & 1 == 0 {
-        SocketAddr::from((Ipv4Addr::new(192, 0, 2, mode), u16::from(mode) | 1))
+    let address = if mode & 2 != 0 {
+        DataAddress::Domain("dns.example", u16::from(mode) | 1)
+    } else if mode & 1 == 0 {
+        SocketAddr::from((Ipv4Addr::new(192, 0, 2, mode), u16::from(mode) | 1)).into()
     } else {
-        SocketAddr::from((Ipv6Addr::from([mode; 16]), u16::from(mode) | 1))
+        SocketAddr::from((Ipv6Addr::from([mode; 16]), u16::from(mode) | 1)).into()
     };
     let payload = &data[..data.len().min(MAX_UDP_PAYLOAD_LEN)];
     let mut sealed_plain = Vec::new();
     encode_data_plaintext(address, payload, &mut sealed_plain).expect("bounded payload");
     let mut wire = Vec::new();
-    line.seal(PacketType::Data, &sealed_plain, &mut wire).expect("seal DATA");
+    line.seal(PacketType::Data, &sealed_plain, &mut wire)
+        .expect("seal DATA");
     let mut flipped = wire.clone();
     let index = usize::from(mode) % flipped.len();
     flipped[index] ^= 0x01;
-    assert!(landing.open(&flipped, &mut plain).is_err(), "bitflip must fail");
+    assert!(
+        landing.open(&flipped, &mut plain).is_err(),
+        "bitflip must fail"
+    );
     assert_eq!(landing.open(&wire, &mut plain), Ok(PacketType::Data));
     let (decoded, body) = decode_data(&plain).expect("own plaintext decodes");
     assert_eq!(decoded, address);

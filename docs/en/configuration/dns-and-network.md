@@ -117,7 +117,7 @@ whoever answers.
 | `minTtlSeconds` | floor on how long an answer is reused |
 | `maxTtlSeconds` | ceiling on the same |
 | `negativeTtlSeconds` | how long to remember a failure |
-| `staticTtlSeconds` | lifetime for a literal address |
+| `staticTtlSeconds` | lifetime of answers for configured peers such as a landing or cover target |
 | `systemReuseMs` | how long a system-resolver answer is reused |
 
 All of them derive from the machine when omitted, and on most nodes they
@@ -133,25 +133,37 @@ needs a restart.
 
 ## Routing and DNS
 
-`routing.strategy` decides whether a destination name is resolved *for routing
-purposes*, which is a different question from whether it is resolved to
-connect. A node whose rules are all domain-based never resolves for routing at
-all. See [routing](routing.md#strategy).
+LINE queries its own `dns.servers` for routing only when an IP or GeoIP
+condition can affect the decision under [`routing.strategy`](routing.md#strategy).
+Domain and GeoSite matching alone require no DNS. IP literals need no lookup.
 
-That interaction matters for cost: `resolveOnDemand` with a large `ip` rule set
-means a lookup on connections that domain rules would otherwise have decided
-for free.
+| Outbound | Who resolves the destination for TCP or XUDP? |
+| --- | --- |
+| Direct | LINE reuses the routing answer if available. Otherwise it resolves locally when sending. |
+| NXR or Handoff | LINE forwards the original name. For direct egress, LANDING resolves it as a dynamic destination using its own `dns.servers`, even if LINE already looked it up for routing. |
+
+The two resolvers can return different addresses. LINE's IP rules select the
+route. Enforce restrictions on the final destination IP at the egress node.
+If LANDING cannot resolve a name, LINE never substitutes its own answer or
+switches to Direct. See [ADR 0081](../../adr/0081-resolve-destinations-at-egress.md).
+
+For Handoff UDP, LANDING keeps the selected address while the same session
+continues sending to the same name and port. The effective DNS TTL or a
+positive `systemReuseMs` sets the original expiry. Packets never extend it.
+When the system resolver supplies no TTL and `systemReuseMs` is zero, only
+that flow can keep its address for up to 60 seconds. No completed system
+answer is shared across sessions. Changing the target clears the selection.
+
+**Upgrade LANDING before LINE** for XUDP domain destinations. Older NXR
+and Handoff receivers cannot forward these datagrams. The configuration
+and public client protocol stay unchanged.
 
 ## Diagnosing it
 
 `check` never resolves anything — it is offline, so a file naming an
 unreachable resolver still validates.
 
-`doctor` does:
-
-```shell
-rust-reality doctor -c /etc/rust-reality/config.json
-```
-
-It queries the configured servers and reports whether they answer. A node that
-starts but resolves nothing is usually this.
+`doctor` checks the entry node's cover target. On a LANDING it validates
+the configuration only. To test destination DNS, send a request for a
+domain through the intended route and check the resolver at the exit.
+A client that supplies an IP address has already skipped this lookup.

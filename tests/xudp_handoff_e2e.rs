@@ -8,10 +8,13 @@
 //! proving LANDING (not LINE on `127.0.0.1`) owns the UDP socket after transfer.
 //!
 //! Process-level echo / multi-dest / Block tests run unprivileged.
+//! The egress DNS tests also run the same client through Direct and NXR.
 //! UDP/443 + genuine HTTP/3 and stock Xray cases are `#[ignore]` and wired
 //! into Exact-head Native like the NXR XUDP gates.
 
 mod common;
+#[path = "support/egress_dns.rs"]
+mod egress_dns;
 #[path = "support/socks_tcp.rs"]
 mod socks_tcp;
 
@@ -1235,28 +1238,64 @@ fn geoip_fixture() -> Vec<u8> {
     list
 }
 
-/// Authoritative stub resolver for the `*.test` names LINE resolves.
-fn spawn_dns_stub(hits: Arc<AtomicUsize>) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+struct DnsStub {
+    port: u16,
+    queries: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for DnsStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Authoritative loopback resolver. Unlisted names return NXDOMAIN.
+fn spawn_dns_stub(records: &'static [(&str, Ipv4Addr)]) -> DnsStub {
+    spawn_dns_stub_with(records, |_, _| {})
+}
+
+fn spawn_dns_stub_with(
+    records: &'static [(&str, Ipv4Addr)],
+    mut before_answer: impl FnMut(&str, u16) + Send + 'static,
+) -> DnsStub {
     let socket = bind_udp(SocketAddr::from((LINE_IP, 0)));
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
-        .ok();
+        .unwrap();
     let port = socket.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
     let join = thread::spawn(move || {
         let mut buffer = [0_u8; 1500];
         while !stop_bg.load(Ordering::SeqCst) {
             let Ok((length, from)) = socket.recv_from(&mut buffer) else {
                 continue;
             };
-            if let Some(answer) = dns_answer(&buffer[..length]) {
-                hits.fetch_add(1, Ordering::SeqCst);
+            if let Some((name, qtype, end)) = dns_question(&buffer[..length]) {
+                let address = records
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, ip)| ip.octets());
+                before_answer(&name, qtype);
+                seen.lock().unwrap().push(name);
+                let answer = dns_answer(&buffer[..end], qtype, address);
                 let _ = socket.send_to(&answer, from);
             }
         }
     });
-    (port, stop, join)
+    DnsStub {
+        port,
+        queries,
+        stop,
+        join: Some(join),
+    }
 }
 
 fn dns_question(query: &[u8]) -> Option<(String, u16, usize)> {
@@ -1272,16 +1311,11 @@ fn dns_question(query: &[u8]) -> Option<(String, u16, usize)> {
         offset += length;
     }
     let qtype = u16::from_be_bytes([*query.get(offset)?, *query.get(offset + 1)?]);
-    Some((labels.join("."), qtype, offset + 4))
+    (offset + 4 <= query.len()).then(|| (labels.join("."), qtype, offset + 4))
 }
 
-fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
-    let (name, qtype, end) = dns_question(query)?;
-    let address: Option<[u8; 4]> = match name.as_str() {
-        "allowed.rr-e2e.net" => Some([127, 0, 0, 1]),
-        _ => None,
-    };
-    let mut response = query[..end].to_vec();
+fn dns_answer(query: &[u8], qtype: u16, address: Option<[u8; 4]>) -> Vec<u8> {
+    let mut response = query.to_vec();
     response[2] = 0x84 | (query[2] & 0x01); // QR, AA, RD copied
     response[3] = if address.is_some() { 0x00 } else { 0x03 }; // NOERROR / NXDOMAIN
     let answer = address.filter(|_| qtype == 1);
@@ -1291,7 +1325,7 @@ fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
         response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
         response.extend_from_slice(&address);
     }
-    Some(response)
+    response
 }
 
 fn dns_query(id: u16, name: &str) -> Vec<u8> {
@@ -1467,8 +1501,8 @@ fn stock_xray_handoff_native_udp_user_routing_shape() {
     let entry_port = free_port();
     let landing_port = free_port();
     let socks_port = free_port();
-    let dns_hits = Arc::new(AtomicUsize::new(0));
-    let (dns_port, dns_stop, dns_join) = spawn_dns_stub(dns_hits.clone());
+    let dns = spawn_dns_stub(&[("allowed.rr-e2e.net", LINE_IP)]);
+    let dns_port = dns.port;
     {
         let probe = StdUdpSocket::bind((LINE_IP, 0)).unwrap();
         probe
@@ -1480,7 +1514,7 @@ fn stock_xray_handoff_native_udp_user_routing_shape() {
         let mut answer = [0_u8; 512];
         let (length, _) = probe.recv_from(&mut answer).expect("stub resolver answers");
         assert!(answer[..length].ends_with(&[127, 0, 0, 1]), "stub answer");
-        dns_hits.store(0, Ordering::SeqCst);
+        dns.queries.lock().unwrap().clear();
     }
 
     write(
@@ -1601,7 +1635,7 @@ fn stock_xray_handoff_native_udp_user_routing_shape() {
     let diagnostics = || {
         format!(
             "\ndns_hits={}\nentry:\n{}\nlanding:\n{}\nxray:\n{}",
-            dns_hits.load(Ordering::SeqCst),
+            dns.queries.lock().unwrap().len(),
             read_log(&root, "entry.log"),
             read_log(&root, "landing.log"),
             read_log(&root, "xray-client.log")
@@ -1783,12 +1817,10 @@ fn stock_xray_handoff_native_udp_user_routing_shape() {
     }
     eprintln!("landing native UDP sessions: {sessions:#?}");
     assert_eq!(
-        dns_hits.load(Ordering::SeqCst),
+        dns.queries.lock().unwrap().len(),
         3,
         "every tunneled DNS query reached the resolver exactly once"
     );
-    dns_stop.store(true, Ordering::SeqCst);
-    let _ = dns_join.join();
     eprintln!(
         "stock_xray_handoff_native_udp_user_routing_shape PASS mapped={:?} echo_a_peers={:?}",
         mapped[0],
@@ -2061,8 +2093,8 @@ fn stock_xray_dual_stack_domain_udp_after_ip_literals_direct_and_handoff() {
         drop(association);
         eprintln!("{label}: domain replies came from {domain_sources:?}");
         if label == "line-handoff" {
-            // LANDING's IPv4-only reachability is unknown to LINE: Handoff
-            // prefers the A answer.
+            // LANDING resolves the name locally. Its default UDP policy
+            // prefers IPv4 when both loopback families are usable.
             assert!(
                 domain_sources.iter().all(IpAddr::is_ipv4),
                 "handoff domain egress must prefer IPv4: {domain_sources:?}"

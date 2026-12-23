@@ -110,7 +110,7 @@ of the law is what it is.
 | [0066](0066-reject-duplicated-upload-storage.md) | Reject duplicated upload storage | Rejected |
 | [0067](0067-xudp-global-id-leases-follow-association-lifetime.md) | XUDP GlobalID leases follow association lifetime | Accepted |
 | [0068](0068-bind-nxr-restart-disconnect-to-local-ack.md) | Bind NXR restart disconnect to the local ACK | Accepted |
-| [0069](0069-native-udp-channel-for-handoff-xudp.md) | Native UDP channel for Handoff XUDP (supersedes ADR 0060 §3) | Accepted |
+| [0069](0069-native-udp-channel-for-handoff-xudp.md) | Native UDP channel for Handoff XUDP (supersedes ADR 0060 §3) | Accepted, partially superseded by 0081 |
 | [0070](0070-short-fault-admission-drain.md) | Short-fault admission drain before restore | Accepted |
 | [0071](0071-stock-xray-vision-client-write-half-close.md) | Stock Xray Vision client write half-close is not signaled on the REALITY tunnel | Accepted |
 | [0072](0072-glibc-malloc-trim-after-connection-burst.md) | Return freed glibc heap to the kernel after a connection burst | Accepted |
@@ -121,3 +121,5 @@ of the law is what it is.
 | [0077](0077-share-unchanged-geo-labels.md) | Share unchanged Geo indexes across routing snapshots | Accepted |
 | [0078](0078-isolate-blocked-handoff-udp-egress.md) | Isolate blocked Handoff UDP egress | Accepted |
 | [0079](0079-handoff-udp-before-open.md) | Bound Handoff UDP ciphertext before OPEN | Accepted |
+| [0081](0081-resolve-destinations-at-egress.md) | Resolve destinations at egress | Accepted |
+| [0082](0082-bound-handoff-dns-by-target-and-bytes.md) | Bound Handoff DNS by target and bytes | Accepted |

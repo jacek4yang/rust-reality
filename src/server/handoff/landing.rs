@@ -214,6 +214,7 @@ impl HandoffLandingHandler {
             maximum_time_difference: self.maximum_time_difference,
             fixed_mtu: self.udp_mtu,
             direct_egress: self.egress.is_none(),
+            connector: self.connector.clone(),
         }
     }
 

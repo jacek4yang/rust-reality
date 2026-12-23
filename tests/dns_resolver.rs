@@ -626,6 +626,8 @@ async fn static_and_dynamic_lookups_of_one_name_use_independent_entries() {
 
 #[tokio::test]
 async fn connector_dials_cached_static_targets_without_re_resolving() {
+    // A connector used before startup must not displace configured DNS.
+    let _standalone = rust_reality::server::dns::shared();
     let server = FakeDns::start().await;
     server.set(
         "cover.test",

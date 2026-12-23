@@ -151,15 +151,21 @@ Leave them alone unless a measured problem says otherwise.
 
 ## UDP (XUDP) over the native channel
 
-TCP connections are transferred as described above. UDP is not: since
-[ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md), an XUDP
-association whose route is a Handoff outbound stays on the line node. The line
-node keeps decrypting REALITY/Vision/XUDP and makes every DNS, GeoIP/GeoSite,
-routing, and Block decision for every datagram, exactly as for Direct. It sends
-only authorized, resolved datagrams to the landing over a separate encrypted UDP
-channel. The landing only forwards them and returns replies; it evaluates no
-routing rules and needs no assets. Blocked destinations never reach the landing,
-and nothing falls back to Direct.
+An XUDP association stays on LINE. LINE handles REALITY/Vision/XUDP and
+authorizes each new or changed destination using its routing rules, including
+GeoIP, GeoSite and Block. The [native UDP channel](../../adr/0069-native-udp-channel-for-handoff-xudp.md)
+carries only authorized datagrams. LANDING needs no routing assets.
+
+For a domain destination, LANDING resolves the original name using its own
+[`dns.servers`](dns-and-network.md#routing-and-dns). Datagrams for the same
+name and port in one session share a pending lookup. Each session can hold
+up to 64 datagrams and 120,416 payload bytes across 16 lookups. Each listener
+allows up to 512 datagrams and 963,328 payload bytes across 128 lookups.
+LANDING drops excess datagrams and discards the waiting group on lookup
+failure. Other traffic can continue. See [ADR 0082](../../adr/0082-bound-handoff-dns-by-target-and-bytes.md).
+Replies carry the actual source IP
+and port. Blocked destinations never reach LANDING and LINE never falls back
+to Direct.
 
 The channel uses the same `psk` and landing key pair as TCP, with its own
 key schedule. Each association opens one session with a fresh ephemeral key.
@@ -231,11 +237,10 @@ the same outbound tag. If a new destination selects a different tag, LINE
 closes the association before forwarding that datagram. Open a new association
 for the other route.
 
-**Upgrading.** A line node and landing must both run a build with the native
-channel. Against an older landing, Handoff UDP fails closed after
-`connectTimeoutMs`. An older line node's XUDP transfer is rejected by a newer
-landing. TCP Handoff keeps working across both, but upgrade every
-LINE→LANDING pair together.
+**Upgrading.** Upgrade LANDING first, then LINE. A receiver that supports
+only numeric UDP destinations can acknowledge OPEN and still drop datagrams
+addressed by name. Verify both an IP and a domain through the channel.
+TCP Handoff and client configuration are unchanged.
 
 ## What must agree
 

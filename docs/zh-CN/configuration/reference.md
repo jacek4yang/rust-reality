@@ -179,8 +179,8 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `strategy` | 行为 |
 | --- | --- |
 | `asIs` | 路由阶段从不解析；`ip` 规则只命中字面地址 |
-| `resolveIfNoMatch` | 只有域名规则都没命中且存在 `ip` 规则时才解析 |
-| `resolveOnDemand` | 只要有 `ip` 规则可能适用就解析 |
+| `resolveIfNoMatch` | 无需 DNS 的规则都没命中、且有 `ip` 规则的其他条件均满足时才解析 |
+| `resolveOnDemand` | 只有 `ip` 条件可能改变首条命中的规则时才解析 |
 
 ### Policy
 
@@ -287,7 +287,8 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `cache` | [DnsCache](#dnscache) | 否 | 每个边界都推导 |
 
 恰好是 `["system"]` 时通过 `getaddrinfo` 使用操作系统解析器，遵循 `/etc/resolv.conf`。
-`"system"` 不能与其它条目混写。
+`"system"` 不能与其它条目混写。每个节点使用各自配置的服务器。线路节点选择路由
+和落地节点选择出口目标地址的区别见[路由与 DNS](dns-and-network.md#路由与-dns)。
 
 ### DnsCache
 

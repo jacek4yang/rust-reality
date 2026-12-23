@@ -727,6 +727,50 @@ where
         &mut self,
         timeout: Duration,
     ) -> Result<ApplicationRecord<'_>, TlsApplicationIoError> {
+        let range = self.open_application_range(timeout).await?;
+        Ok(ApplicationRecord {
+            plaintext: &self.socket_buffer[range],
+        })
+    }
+
+    /// Borrows a byte stream after the caller has finished interpreting frame
+    /// boundaries. Only the first record may refill the socket buffer. Later
+    /// records are compacted into consumed space, leaving unread bytes intact.
+    /// The flag reports a close_notify following the returned prefix.
+    pub(crate) async fn read_application_batch(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(&[u8], bool), TlsApplicationIoError> {
+        let mut batch = self.open_application_range(timeout).await?;
+        let mut closed = false;
+        for _ in 1..super::record::BATCHED_SLOT_COUNT {
+            if !self.has_buffered_record() {
+                break;
+            }
+            let next = match self.open_application_range(timeout).await {
+                Err(TlsApplicationIoError::PeerAlert {
+                    description: ALERT_CLOSE_NOTIFY,
+                    ..
+                }) => {
+                    closed = true;
+                    break;
+                }
+                result => result?,
+            };
+            if batch.is_empty() {
+                batch = next;
+            } else if !next.is_empty() {
+                self.socket_buffer.copy_within(next.clone(), batch.end);
+                batch.end += next.len();
+            }
+        }
+        Ok((&self.socket_buffer[batch], closed))
+    }
+
+    async fn open_application_range(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<std::ops::Range<usize>, TlsApplicationIoError> {
         while self.buffered_end - self.buffered_start < TLS_RECORD_HEADER_LEN {
             self.refill(timeout).await?;
         }
@@ -779,7 +823,7 @@ where
                         .response_observed
                         .store(true, Ordering::Release);
                 }
-                return Ok(ApplicationRecord { plaintext: &[] });
+                return Ok(0..0);
             }
         };
         let plaintext_start = record_start.checked_add(TLS_RECORD_HEADER_LEN).ok_or(
@@ -791,13 +835,12 @@ where
                 .ok_or(TlsApplicationIoError::Record(
                     Tls13RecordError::InvalidLength,
                 ))?;
-        let plaintext = self
-            .socket_buffer
-            .get(plaintext_start..plaintext_end)
-            .ok_or(TlsApplicationIoError::Record(
+        if plaintext_end > record_end {
+            return Err(TlsApplicationIoError::Record(
                 Tls13RecordError::InvalidLength,
-            ))?;
-        Ok(ApplicationRecord { plaintext })
+            ));
+        }
+        Ok(plaintext_start..plaintext_end)
     }
 
     /// Moves available socket bytes into the buffer under one idle window.

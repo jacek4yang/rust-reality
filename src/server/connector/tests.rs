@@ -795,3 +795,32 @@ async fn an_all_unresponsive_race_reports_the_overall_timeout() {
         ]
     );
 }
+
+#[test]
+fn landward_xudp_egress_prefers_ipv4_while_direct_keeps_routable_resolver_order() {
+    use super::udp_egress_ip;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let answer = [v6, v4];
+    let dual_stack = |_: IpAddr| true;
+    let ipv4_only = |ip: IpAddr| ip.is_ipv4();
+    // Dual-stack LINE: Direct keeps the resolver order.
+    assert_eq!(udp_egress_ip(&answer, None, dual_stack), Some(v6));
+    // Field bug (v2.4.0): an AAAA-first answer on a LINE without an IPv6
+    // route must not select the unroutable family.
+    assert_eq!(udp_egress_ip(&answer, None, ipv4_only), Some(v4));
+    // Single-family answers are used as-is (the send drops if unroutable).
+    assert_eq!(udp_egress_ip(&[v6], None, ipv4_only), Some(v6));
+    // Nothing routable: keep resolver order rather than invent an address.
+    assert_eq!(udp_egress_ip(&answer, None, |_| false), Some(v6));
+    assert_eq!(udp_egress_ip(&answer, Some(true), dual_stack), Some(v4));
+    assert_eq!(udp_egress_ip(&[v6], Some(true), dual_stack), Some(v6));
+    assert_eq!(udp_egress_ip(&[], Some(true), dual_stack), None);
+    assert_eq!(udp_egress_ip(&answer, Some(false), dual_stack), Some(v6));
+    assert_eq!(
+        udp_egress_ip(&answer, Some(true), |ip| ip.is_ipv6()),
+        Some(v6)
+    );
+}
