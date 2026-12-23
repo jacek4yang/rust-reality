@@ -59,24 +59,23 @@ impl VisionTunnel {
             tokio::select! {
                 () = &mut expired => return Err(VisionTunnelError::Tls(
                     crate::protocol::reality::tls13::TlsApplicationIoError::Timeout)),
-                ready = self.io.poll_fill_readable(), if download_open => {
-                    match ready {
-                        Err(VisionTunnelError::Closed | VisionTunnelError::Tls(crate::protocol::reality::tls13::TlsApplicationIoError::PeerAlert { description: 0, .. })) => {
-                            local_write.shutdown(local).await.map_err(local_io_failure)?;
-                            download_open = false;
-                            if !upload_open { return Ok(()); }
-                            continue;
-                        }
+                ready = self.io.read_tcp(), if download_open => {
+                    let (chunk, closed) = match ready {
+                        Err(VisionTunnelError::Closed | VisionTunnelError::Tls(TlsApplicationIoError::PeerAlert { description: 0, .. })) => (&[][..], true),
                         other => other?,
-                    }
-                    if self.io.readable_at < self.io.readable.len() {
-                        let chunk = &self.io.readable[self.io.readable_at..];
+                    };
+                    if !chunk.is_empty() {
                         write_local(&mut local_write, local, chunk).await?;
                         self.io.readable_at = self.io.readable.len();
                         if self.io.readable_at > 64 * 1024 {
                             self.io.readable.clear();
                             self.io.readable_at = 0;
                         }
+                    }
+                    if closed {
+                        local_write.shutdown(local).await.map_err(local_io_failure)?;
+                        download_open = false;
+                        if !upload_open { return Ok(()); }
                     }
                 }
                 read = read_upload(local, &mut local_buf), if upload_open => {

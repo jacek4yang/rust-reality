@@ -164,11 +164,7 @@ async fn relay_uplink_framed(
             flush_uplink(&mut stage, destination, &mut idle, timeout, &mut bytes).await?;
             // A completely-full staging buffer is bulk-flow evidence: grow to
             // the batched layout exactly once and never shrink back.
-            if stage.capacity() < UPLINK_STAGE_CAPACITY {
-                stage
-                    .try_reserve_exact(UPLINK_STAGE_CAPACITY - stage.capacity())
-                    .map_err(|_| VisionSessionError::AllocationFailed)?;
-            }
+            grow_uplink_stage(&mut stage)?;
         }
         let (mode, payload) = decoder
             .decode_borrowed_append(record.plaintext(), &mut stage)
@@ -195,6 +191,15 @@ async fn relay_uplink_framed(
 /// Four maximum-sized record payloads per destination write, mirroring the
 /// downlink's four-slot batching (experiment D11).
 const UPLINK_STAGE_CAPACITY: usize = 4 * MAX_PLAINTEXT_LEN;
+
+fn grow_uplink_stage(stage: &mut Vec<u8>) -> Result<(), VisionSessionError> {
+    // reserve_exact counts additional bytes from the length. The flush
+    // cleared the stage, so all four records must fit from offset zero.
+    debug_assert!(stage.is_empty());
+    stage
+        .try_reserve_exact(UPLINK_STAGE_CAPACITY)
+        .map_err(|_| VisionSessionError::AllocationFailed)
+}
 
 /// Writes the staged uplink payloads to the destination in one operation.
 ///
@@ -299,5 +304,27 @@ async fn finish_uplink_direct(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flushed_single_record_stage_grows_to_four_records_once() {
+        let record = [0; MAX_PLAINTEXT_LEN];
+        let mut stage = record.to_vec();
+        stage.clear();
+        grow_uplink_stage(&mut stage).unwrap();
+        assert!(stage.capacity() >= 4 * MAX_PLAINTEXT_LEN);
+        let measured = allocation_counter::measure(|| {
+            for _ in 0..4 {
+                stage.extend_from_slice(&record);
+            }
+            stage.clear();
+            grow_uplink_stage(&mut stage).unwrap();
+        });
+        assert_eq!(measured.count_total, 0);
     }
 }

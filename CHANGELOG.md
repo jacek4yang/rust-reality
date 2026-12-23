@@ -8,6 +8,12 @@ All notable user-facing changes to this project are documented in this file.
   Direct uses LINE. NXR and Handoff carry the original name to LANDING.
   LINE uses its configured DNS only when routing requires an IP lookup.
   Upgrade LANDING before LINE for XUDP domain support.
+- Keep Handoff UDP bursts together during DNS lookup within fixed byte
+  and packet limits. Reuse the selected address for an unchanged target
+  until expiry, up to 60 seconds for the default TTL-less system resolver.
+- Reduce client handshake allocations and batch ready TCP records after
+  Vision framing ends. Allow the server's upload buffer to hold all four
+  records in a full batch.
 
 ## [2.4.2] - 2026-12-19
 

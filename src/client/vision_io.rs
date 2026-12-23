@@ -250,7 +250,23 @@ impl VisionIo {
         Ok(())
     }
 
-    pub(super) async fn poll_fill_readable(&mut self) -> Result<(), VisionTunnelError> {
+    pub(super) async fn read_tcp(&mut self) -> Result<(&[u8], bool), VisionTunnelError> {
+        // End leaves outer TLS intact, but all subsequent plaintext is TCP
+        // payload. Deliver staged bytes first, then borrow the reader's batch.
+        if self.decoder.mode() == VisionMode::Raw && self.readable_at == self.readable.len() {
+            let ReadDirection::Tls(reader) = &mut self.reader else {
+                return Err(VisionTunnelError::Closed);
+            };
+            return reader
+                .read_application_batch(crate::io_activity::SESSION_IDLE_WINDOW)
+                .await
+                .map_err(VisionTunnelError::Tls);
+        }
+        self.poll_fill_readable().await?;
+        Ok((&self.readable[self.readable_at..], false))
+    }
+
+    async fn poll_fill_readable(&mut self) -> Result<(), VisionTunnelError> {
         if self.readable_at < self.readable.len() {
             return Ok(());
         }
