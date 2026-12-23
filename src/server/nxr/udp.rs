@@ -67,6 +67,7 @@ impl NxrLandingHandler {
                 .connector
                 .resolve_udp_destination(&destination, self.relay.fd_budget())
                 .await
+                .map(|(address, _)| address)
                 .map_err(NxrLandingError::from),
         }
     }

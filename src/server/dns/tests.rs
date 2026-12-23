@@ -336,7 +336,35 @@ async fn dynamic_answers_are_cached_only_with_a_ttl() {
     assert_eq!(harness.resolver.cache_len(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn only_a_ttl_less_system_answer_has_no_flow_deadline() {
+    let timeout = Duration::from_secs(5);
+    for (ttl, reuse_ms, expected) in [
+        (None, 0, None),
+        (None, 80, Some(Duration::from_millis(80))),
+        (Some(Duration::ZERO), 0, Some(Duration::ZERO)),
+    ] {
+        let cache = DnsCacheConfig {
+            system_reuse_ms: Some(reuse_ms),
+            ..cache_config()
+        };
+        let harness = build_system(
+            MockBackend::answering(vec![v4(1)], ttl),
+            &cache,
+            timeout,
+            64,
+        );
+        let now = time::Instant::now();
+        let (_, deadline) = harness
+            .resolver
+            .resolve_with_expiry("flow.test", IpFamily::Any, timeout)
+            .await
+            .unwrap();
+        assert_eq!(deadline, expected.map(|window| now + window));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn positive_entries_expire_at_their_ttl() {
     let harness = build(
         MockBackend::answering(vec![v4(1)], Some(Duration::from_millis(60))),
@@ -344,17 +372,19 @@ async fn positive_entries_expire_at_their_ttl() {
         Duration::from_secs(5),
         64,
     );
-    harness
+    let (_, deadline) = harness
         .resolver
-        .resolve("expiry.test", IpFamily::Any, Duration::from_secs(5))
+        .resolve_with_expiry("expiry.test", IpFamily::Any, Duration::from_secs(5))
         .await
         .expect("resolution must succeed");
     time::sleep(Duration::from_millis(30)).await;
-    harness
+    let (_, warm_deadline) = harness
         .resolver
-        .resolve("expiry.test", IpFamily::Any, Duration::from_secs(5))
+        .resolve_with_expiry("expiry.test", IpFamily::Any, Duration::from_secs(5))
         .await
         .expect("warm resolution must succeed");
+    assert!(deadline.is_some());
+    assert_eq!(warm_deadline, deadline);
     assert_eq!(harness.backend.calls(), 1);
     time::sleep(Duration::from_millis(60)).await;
     harness

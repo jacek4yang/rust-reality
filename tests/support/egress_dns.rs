@@ -1,7 +1,12 @@
 //! Only the selected egress can resolve these names to their loopback origins.
 
 use super::*;
+use rust_reality::protocol::{
+    socks5::{decode_udp_datagram, encode_udp_datagram},
+    vless::{Address, Destination},
+};
 use serde_json::{Value, json};
+use std::sync::mpsc;
 
 const FIRST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 const SECOND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
@@ -27,6 +32,70 @@ fn handoff_routes_by_line_ip_but_dials_the_landing_answer() {
     check_egress("handoff", true);
 }
 
+#[test]
+fn handoff_keeps_a_burst_while_landing_resolves_one_name() {
+    const NAME: &str = "burst.test";
+    const COUNT: u8 = 32;
+    const WAIT: Duration = Duration::from_secs(5);
+    let (query, observed) = mpsc::channel();
+    let (release, hold) = mpsc::channel::<()>();
+    let egress_dns = spawn_dns_stub_with(&[(NAME, FIRST)], move |name, qtype| {
+        if name == NAME {
+            let _ = query.send(qtype);
+            // The test drops the sender to release this and subsequent queries.
+            let _ = hold.recv();
+        }
+    });
+    let routed = with_egress("handoff", false, &egress_dns, |socks_port| {
+        let assoc = SocksUdp::associate(socks_port);
+        let echo = spawn_udp_echo_on((FIRST, 0).into());
+        let marker = spawn_udp_echo_on((SECOND, 0).into());
+        let ip = Target::Ip((SECOND, marker.port).into());
+        assert_eq!(assoc.exchange(&ip, b"warm", WAIT).unwrap(), b"warm");
+
+        let target = Destination::new(Address::Domain(NAME.into()), echo.port);
+        let mut wire = Vec::new();
+        let mut questions = Vec::new();
+        for seq in 0..COUNT {
+            encode_udp_datagram(&target, &[seq], &mut wire).unwrap();
+            assoc.udp.send_to(&wire, assoc.relay).unwrap();
+            if seq == 0 {
+                questions.push(observed.recv_timeout(WAIT).expect("LANDING DNS query"));
+            }
+        }
+        // The IP reply proves LANDING processed the channel past the
+        // burst while the resolver was still waiting.
+        assert_eq!(assoc.exchange(&ip, b"after", WAIT).unwrap(), b"after");
+        assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+        drop(release);
+
+        let mut received = Vec::new();
+        let mut buf = [0; 256];
+        let source = Destination::new(Address::Ipv4(FIRST), echo.port);
+        for _ in 0..COUNT {
+            let (len, from) = assoc.udp.recv_from(&mut buf).unwrap_or_else(|err| {
+                panic!("received {received:?} of {COUNT} UDP replies: {err}");
+            });
+            assert_eq!(from, assoc.relay);
+            let reply = decode_udp_datagram(&buf[..len]).unwrap();
+            assert_eq!(reply.destination(), &source);
+            let &[seq] = reply.payload() else {
+                panic!("invalid echo payload");
+            };
+            received.push(seq);
+        }
+        received.sort_unstable();
+        assert_eq!(received, (0..COUNT).collect::<Vec<_>>());
+        let peers = echo.peers.lock().unwrap();
+        assert_eq!(peers.len(), usize::from(COUNT));
+        assert!(peers.iter().all(|peer| peer.ip() == LANDING_IP));
+        questions.extend(observed.try_iter());
+        questions.sort_unstable();
+        assert_eq!(questions, [1, 28], "one lookup (A and AAAA)");
+    });
+    assert!(routed.is_empty(), "unexpected LINE queries: {routed:?}");
+}
+
 fn start_node(root: &Path, ip: Ipv4Addr, config: Value) -> KillOnDrop {
     let role = config["role"].as_str().unwrap();
     let port = u16::try_from(config["listeners"][0]["port"].as_u64().unwrap()).unwrap();
@@ -39,7 +108,13 @@ fn start_node(root: &Path, ip: Ipv4Addr, config: Value) -> KillOnDrop {
     child
 }
 
-fn check_egress(protocol: &str, route_by_ip: bool) {
+/// Run the check and return the queries seen by LINE's routing resolver.
+fn with_egress(
+    protocol: &str,
+    route_by_ip: bool,
+    egress_dns: &DnsStub,
+    check: impl FnOnce(u16),
+) -> Vec<String> {
     let root = std::env::temp_dir().join(format!("rr-{protocol}-dns-{}", free_port()));
     let _guard = DirGuard(root.clone());
     let (cover_port, _cover) = start_openssl_cover(&root);
@@ -49,11 +124,6 @@ fn check_egress(protocol: &str, route_by_ip: bool) {
     let entry_port = free_port();
     let socks_port = free_port();
 
-    let egress_dns = spawn_dns_stub(&[
-        ("tcp.test", LINE_IP),
-        ("first.test", FIRST),
-        ("second.test", SECOND),
-    ]);
     let routing_dns = spawn_dns_stub(if route_by_ip {
         &[
             ("tcp.test", ROUTE_ONLY),
@@ -73,7 +143,7 @@ fn check_egress(protocol: &str, route_by_ip: bool) {
             "serverNames": ["localhost"], "coverOptimization": {"enabled": false}
         },
         "users": [{"id": user, "shortIds": [short]}],
-        "dns": dns(&egress_dns),
+        "dns": dns(egress_dns),
         "routing": {"default": "direct"}
     });
     let _landing = if protocol == "direct" {
@@ -85,7 +155,7 @@ fn check_egress(protocol: &str, route_by_ip: bool) {
             "role": "landing",
             "listeners": [{"ip": "ipv4Only", "ipv4": LANDING_IP, "port": port}],
             "landing": {"protocol": protocol, "psk": psk},
-            "dns": dns(&egress_dns)
+            "dns": dns(egress_dns)
         });
         entry["dns"] = dns(&routing_dns);
         entry["outbounds"] = json!({"remote": {
@@ -119,17 +189,27 @@ fn check_egress(protocol: &str, route_by_ip: bool) {
         }),
     );
 
-    socks_tcp::assert_echo_at(socks_port, Some("tcp.test"));
-    check_udp(
-        socks_port,
-        if protocol == "direct" {
-            LINE_IP
-        } else {
-            LANDING_IP
-        },
-    );
+    check(socks_port);
+    routing_dns.queries.lock().unwrap().clone()
+}
 
-    let routed = routing_dns.queries.lock().unwrap();
+fn check_egress(protocol: &str, route_by_ip: bool) {
+    let egress_dns = spawn_dns_stub(&[
+        ("tcp.test", LINE_IP),
+        ("first.test", FIRST),
+        ("second.test", SECOND),
+    ]);
+    let routed = with_egress(protocol, route_by_ip, &egress_dns, |socks_port| {
+        socks_tcp::assert_echo_at(socks_port, Some("tcp.test"));
+        check_udp(
+            socks_port,
+            if protocol == "direct" {
+                LINE_IP
+            } else {
+                LANDING_IP
+            },
+        );
+    });
     let resolved = egress_dns.queries.lock().unwrap();
     for host in ["tcp.test", "first.test", "second.test", "missing.test"] {
         assert!(

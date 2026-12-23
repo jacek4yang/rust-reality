@@ -134,6 +134,11 @@ GeoIP 条件可能影响选择时才查询本机的 `dns.servers`。单独匹配
 本机的解析结果，也不会改走 Direct。详见
 [ADR 0081](../../adr/0081-resolve-destinations-at-egress.md)。
 
+使用 Handoff UDP 时，同一会话连续访问相同域名和端口，LANDING 会沿用已选地址。
+有效 DNS TTL 或大于零的 `systemReuseMs` 决定到期时间，后续发包不会延长它。
+系统解析器没有返回 TTL 且 `systemReuseMs` 为零时，只有这条流可以沿用该地址，
+最长 60 秒，其他会话不会复用已完成的系统解析结果。切换目标会清除已选地址。
+
 通过 XUDP 访问域名时，**先升级 LANDING，再升级 LINE**。旧版 NXR 和 Handoff
 接收端无法转发这类数据报。配置和公网客户端协议保持不变。
 

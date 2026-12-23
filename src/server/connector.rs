@@ -284,7 +284,7 @@ impl DestinationConnector {
         &self,
         destination: &Destination,
         budget: &FdBudget,
-    ) -> Result<SocketAddr, DestinationConnectError> {
+    ) -> Result<(SocketAddr, Option<tokio::time::Instant>), DestinationConnectError> {
         let Address::Domain(name) = destination.address() else {
             return Err(DestinationConnectError::NoAddressesForPolicy);
         };
@@ -294,8 +294,8 @@ impl DestinationConnector {
             crate::config::node::network::DialPolicy::Ipv6Only => super::dns::IpFamily::Ipv6,
             _ => super::dns::IpFamily::Any,
         };
-        let ips = super::dns::shared()
-            .resolve(name, family, self.connect_timeout)
+        let (ips, expires) = super::dns::shared()
+            .resolve_with_expiry(name, family, self.connect_timeout)
             .await
             .map_err(|error| self.map_dns_error(error))?;
         let ip = udp_egress_ip(&ips, Some(policy.prefers_ipv4().unwrap_or(true)), |ip| {
@@ -303,7 +303,7 @@ impl DestinationConnector {
         })
         .filter(|ip| !ip.is_unspecified() && destination.port() != 0)
         .ok_or(DestinationConnectError::NoAddressesForPolicy)?;
-        Ok(SocketAddr::new(ip, destination.port()))
+        Ok((SocketAddr::new(ip, destination.port()), expires))
     }
 
     /// UDP can try another local route only before it transmits any OPEN.

@@ -157,9 +157,13 @@ GeoIP, GeoSite and Block. The [native UDP channel](../../adr/0069-native-udp-cha
 carries only authorized datagrams. LANDING needs no routing assets.
 
 For a domain destination, LANDING resolves the original name using its own
-[`dns.servers`](dns-and-network.md#routing-and-dns). DNS work is bounded so a
-slow lookup cannot stall the shared listener. If the queue is full or the
-lookup fails, LANDING drops that datagram. Replies carry the actual source IP
+[`dns.servers`](dns-and-network.md#routing-and-dns). Datagrams for the same
+name and port in one session share a pending lookup. Each session can hold
+up to 64 datagrams and 120,416 payload bytes across 16 lookups. Each listener
+allows up to 512 datagrams and 963,328 payload bytes across 128 lookups.
+LANDING drops excess datagrams and discards the waiting group on lookup
+failure. Other traffic can continue. See [ADR 0082](../../adr/0082-bound-handoff-dns-by-target-and-bytes.md).
+Replies carry the actual source IP
 and port. Blocked destinations never reach LANDING and LINE never falls back
 to Direct.
 

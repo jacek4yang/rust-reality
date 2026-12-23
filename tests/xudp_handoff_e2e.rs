@@ -1256,6 +1256,13 @@ impl Drop for DnsStub {
 
 /// Authoritative loopback resolver. Unlisted names return NXDOMAIN.
 fn spawn_dns_stub(records: &'static [(&str, Ipv4Addr)]) -> DnsStub {
+    spawn_dns_stub_with(records, |_, _| {})
+}
+
+fn spawn_dns_stub_with(
+    records: &'static [(&str, Ipv4Addr)],
+    mut before_answer: impl FnMut(&str, u16) + Send + 'static,
+) -> DnsStub {
     let socket = bind_udp(SocketAddr::from((LINE_IP, 0)));
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -1276,6 +1283,7 @@ fn spawn_dns_stub(records: &'static [(&str, Ipv4Addr)]) -> DnsStub {
                     .iter()
                     .find(|(key, _)| *key == name)
                     .map(|(_, ip)| ip.octets());
+                before_answer(&name, qtype);
                 seen.lock().unwrap().push(name);
                 let answer = dns_answer(&buffer[..end], qtype, address);
                 let _ = socket.send_to(&answer, from);

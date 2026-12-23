@@ -345,8 +345,9 @@ fn push_unique(ips: &mut Vec<IpAddr>, ip: IpAddr) -> Result<(), UpstreamError> {
     Ok(())
 }
 
-/// The shared outcome of one coalesced flight.
-type FlightResult = Result<Arc<[IpAddr]>, DnsError>;
+/// Keep the original absolute expiration when handing a selected address
+/// to an active UDP flow. A TTL-less system result has no cache deadline.
+type FlightResult = Result<(Arc<[IpAddr]>, Option<Instant>), DnsError>;
 
 enum Slot {
     Positive {
@@ -614,6 +615,17 @@ impl DnsResolver {
         family: IpFamily,
         budget: Duration,
     ) -> Result<Arc<[IpAddr]>, DnsError> {
+        self.resolve_with_expiry(name, family, budget)
+            .await
+            .map(|(ips, _)| ips)
+    }
+
+    pub(super) async fn resolve_with_expiry(
+        &self,
+        name: &str,
+        family: IpFamily,
+        budget: Duration,
+    ) -> FlightResult {
         self.resolve_class(name, family, budget, QueryClass::Dynamic)
             .await
     }
@@ -634,6 +646,7 @@ impl DnsResolver {
     ) -> Result<Arc<[IpAddr]>, DnsError> {
         self.resolve_class(name, family, budget, QueryClass::Static)
             .await
+            .map(|(ips, _)| ips)
     }
 
     async fn resolve_class(
@@ -642,14 +655,14 @@ impl DnsResolver {
         family: IpFamily,
         budget: Duration,
         class: QueryClass,
-    ) -> Result<Arc<[IpAddr]>, DnsError> {
+    ) -> FlightResult {
         self.inner.metrics.bump(&self.inner.metrics.requests);
         let key = CacheKey {
             class,
             name: normalize_name(name)?,
         };
         if let Ok(ip) = key.name.parse::<IpAddr>() {
-            return filter_family(&Arc::from([ip]), family);
+            return Ok((filter_family(&Arc::from([ip]), family)?, None));
         }
         let effective = budget.min(self.inner.timeout);
         if effective.is_zero() {
@@ -663,7 +676,7 @@ impl DnsResolver {
                 match slots.get(&key) {
                     Some(Slot::Positive { ips, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.cache_hits);
-                        return filter_family(ips, family);
+                        return Ok((filter_family(ips, family)?, Some(*expires)));
                     }
                     Some(Slot::Negative { nxdomain, expires }) if *expires > now => {
                         self.inner.metrics.bump(&self.inner.metrics.negative_hits);
@@ -714,7 +727,10 @@ impl DnsResolver {
                 }
             };
             match time::timeout(effective, receiver.recv()).await {
-                Ok(Ok(outcome)) => return outcome.and_then(|ips| filter_family(&ips, family)),
+                Ok(Ok(outcome)) => {
+                    let (ips, expires) = outcome?;
+                    return Ok((filter_family(&ips, family)?, expires));
+                }
                 // The leader task vanished without publishing (shutdown or
                 // panic): loop once more to lead or join a fresh flight.
                 Ok(Err(_)) => continue,
@@ -788,13 +804,16 @@ impl DnsResolver {
                             .ttl
                             .map(|ttl| ttl.clamp(inner.bounds.min_ttl, inner.bounds.max_ttl))
                             .or(inner.system_reuse),
-                    }
-                    .filter(|ttl| !ttl.is_zero());
-                    let slot = ttl.map(|ttl| Slot::Positive {
-                        ips: Arc::clone(&ips),
-                        expires: now + ttl,
-                    });
-                    (slot, Ok(ips))
+                    };
+                    let expires = ttl.map(|ttl| now + ttl);
+                    let slot =
+                        expires
+                            .filter(|deadline| *deadline > now)
+                            .map(|expires| Slot::Positive {
+                                ips: Arc::clone(&ips),
+                                expires,
+                            });
+                    (slot, Ok((ips, expires)))
                 }
             };
             match slot {

@@ -14,6 +14,8 @@
 //! session. Before OPEN only a bounded queue of DATA/FRAG ciphertext
 //! can be retained. Unauthenticated packets are never answered.
 
+mod dns;
+
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -25,7 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::StreamExt;
 use rr_linux::udp::ReplySource;
 use tokio::{
     net::UdpSocket,
@@ -40,9 +42,9 @@ use crate::protocol::handoff::{
     HandoffLandingKeys, HandoffReplayCache,
     udp::{MAX_UDP_PAYLOAD_LEN, OPEN_LEN, PacketType, SESSION_ID_LEN, accept_open, parse_header},
 };
-use crate::protocol::vless::{Address, Destination};
 use crate::server::connector::DestinationConnector;
 use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
+use dns::{DnsReply, PendingDns};
 
 /// Most concurrent native UDP sessions one landing address serves.
 pub const MAX_LANDING_UDP_SESSIONS: usize = 4096;
@@ -91,7 +93,6 @@ struct LandingChannel {
 struct Session {
     id: [u8; SESSION_ID_LEN],
     connector: DestinationConnector,
-    pending_dns: AtomicU64,
     channel: Mutex<LandingChannel>,
     peer: StdMutex<SocketAddr>,
     open_packet: Vec<u8>,
@@ -320,7 +321,7 @@ pub async fn run_landing_udp<P>(
         return;
     };
     let mut sessions = Sessions::new();
-    let mut queries = PendingDns::new();
+    let mut queries = PendingDns::default();
     let mut early = EarlyQueue::default();
     let mut buffer = vec![0_u8; 65_536];
     // One receive task processes all sessions serially on this listener.
@@ -339,14 +340,14 @@ pub async fn run_landing_udp<P>(
             // A continuously readable socket must not starve expiry or probes.
             deadline = sweep.tick() => {
                 early.expire(Instant::now(), &stats);
-                sweep_sessions(&socket, &mut sessions, &stats, &logger).await;
+                sweep_sessions(&socket, &mut sessions, &mut queries, &stats, &logger).await;
                 // Give reads a turn even if a sweep took an entire period.
                 if deadline.elapsed() >= SWEEP_INTERVAL {
                     sweep.reset();
                 }
             }
-            Some(reply) = queries.next(), if !queries.is_empty() => {
-                reply.deliver(&sessions, &socket, &fd_budget, &stats).await;
+            Some(reply) = queries.jobs.next(), if !queries.jobs.is_empty() => {
+                reply.deliver(&mut queries, &sessions, &socket, &fd_budget, &stats).await;
             }
             received = receive_channel(&socket, &mut buffer, receiver.as_ref()) => {
                 let Ok((length, source, reply_ip)) = received else {
@@ -378,6 +379,7 @@ pub async fn run_landing_udp<P>(
 async fn sweep_sessions(
     socket: &Arc<UdpSocket>,
     sessions: &mut Sessions,
+    queries: &mut PendingDns,
     stats: &LandingUdpStats,
     logger: &Logger,
 ) {
@@ -385,6 +387,7 @@ async fn sweep_sessions(
     for (_, session) in
         sessions.extract_if(|_, session| session.idle_for(now) >= LANDING_UDP_SESSION_IDLE)
     {
+        queries.forget(session.id);
         stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
         session_ended(logger, &session, HandoffUdpEndReason::Idle).await;
     }
@@ -494,27 +497,16 @@ async fn handle_packet<P>(
     .await
         && let Some(session) = sessions.remove(&session_id)
     {
+        queries.forget(session.id);
         stats.sessions_closed.fetch_add(1, Ordering::Relaxed);
         session_ended(logger, &session, HandoffUdpEndReason::Close).await;
     }
 }
 
-// Bound retained payloads separately from the resolver's upstream permits.
-// Multiple datagrams can wait for one coalesced lookup.
-const MAX_PENDING_DNS: usize = 128;
-const MAX_SESSION_DNS: u64 = 16;
-type PendingDns = FuturesUnordered<BoxFuture<'static, DnsReply>>;
-
-struct DnsReply {
-    id: [u8; SESSION_ID_LEN],
-    owner: std::sync::Weak<Session>,
-    address: Option<SocketAddr>,
-    payload: Box<[u8]>,
-}
-
 impl DnsReply {
     async fn deliver(
         self,
+        queries: &mut PendingDns,
         sessions: &Sessions,
         socket: &Arc<UdpSocket>,
         budget: &FdBudget,
@@ -528,12 +520,18 @@ impl DnsReply {
         if !self.owner.ptr_eq(&Arc::downgrade(session)) {
             return;
         }
-        session.pending_dns.fetch_sub(1, Ordering::Relaxed);
-        let Some(destination) = self.address else {
-            stats.dns_drops.fetch_add(1, Ordering::Relaxed);
+        let Some(packets) = queries.complete(&self) else {
             return;
         };
-        forward(session, destination, &self.payload, socket, budget, stats).await;
+        let Some((destination, _)) = self.address else {
+            stats
+                .dns_drops
+                .fetch_add(packets.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        for payload in packets {
+            forward(session, destination, &payload, socket, budget, stats).await;
+        }
     }
 }
 
@@ -601,35 +599,19 @@ async fn receive_session(
     session.touch(now);
     match received {
         Received::Data(destination, payload) => {
+            queries.numeric(session.id);
             forward(session, destination, payload, socket, fd_budget, stats).await;
         }
         Received::Domain(name, port, payload) => {
-            if queries.len() >= MAX_PENDING_DNS
-                || session.pending_dns.load(Ordering::Relaxed) >= MAX_SESSION_DNS
-            {
-                stats.dns_drops.fetch_add(1, Ordering::Relaxed);
-                return SessionAction::Keep;
-            }
-            // A slow lookup must not block other channels, expiry or probes.
-            session.pending_dns.fetch_add(1, Ordering::Relaxed);
-            let id = session.id;
-            let owner = Arc::downgrade(session);
-            let connector = session.connector.clone();
-            let budget = fd_budget.clone();
-            let destination = Destination::new(Address::Domain(name.to_owned()), port);
-            let payload = Box::from(payload);
-            queries.push(Box::pin(async move {
-                let address = connector
-                    .resolve_udp_destination(&destination, &budget)
-                    .await
-                    .ok();
-                DnsReply {
-                    id,
-                    owner,
-                    address,
-                    payload,
+            match queries.submit(session, name, port, payload, fd_budget) {
+                Ok(Some(destination)) => {
+                    forward(session, destination, payload, socket, fd_budget, stats).await
                 }
-            }));
+                Ok(None) => {}
+                Err(()) => {
+                    stats.dns_drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         Received::ProbeReply(reply) => {
             // The sender was authenticated above, including a possible NAT rebind.
@@ -691,7 +673,6 @@ async fn open_session<P>(
     let session = Arc::new(Session {
         id: open.session_id,
         connector: policy.connector,
-        pending_dns: AtomicU64::new(0),
         channel: Mutex::new(LandingChannel {
             endpoint: ChannelEndpoint::new(channel, prober, source.is_ipv6()),
             downlink: Vec::new(),
@@ -846,7 +827,7 @@ mod tests {
         );
     }
 
-    async fn loopback_session(
+    pub(super) async fn loopback_session(
         stats: &LandingUdpStats,
     ) -> (Arc<UdpSocket>, Arc<Session>, UdpChannel) {
         let channel = Arc::new(
@@ -902,17 +883,17 @@ mod tests {
         let budget = FdBudget::new(1);
         let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        let mut queries = PendingDns::new();
+        let mut queries = PendingDns::default();
         let mut wire = Vec::new();
         let mut plain = Vec::new();
         let mut scratch = Vec::new();
         let domain = DataAddress::Domain("pending.test", target.port());
         // Hold DNS futures unpolled, so this test never uses external DNS.
-        for _ in 0..MAX_PENDING_DNS {
-            queries.push(Box::pin(std::future::pending()));
+        for _ in 0..dns::MAX_LOOKUPS {
+            queries.jobs.push(Box::pin(std::future::pending()));
         }
         encode_data_plaintext(domain, b"waiting", &mut plain).unwrap();
-        for i in 0..=MAX_SESSION_DNS + 1 {
+        for i in 0..=dns::SESSION_PACKETS + 1 {
             line.seal(PacketType::Data, &plain, &mut wire).unwrap();
             receive_session(
                 &wire,
@@ -926,12 +907,13 @@ mod tests {
             )
             .await;
             if i == 0 {
-                assert_eq!(queries.len(), MAX_PENDING_DNS);
-                assert_eq!(session.pending_dns.load(Ordering::Relaxed), 0);
-                queries.clear();
+                assert_eq!(queries.jobs.len(), dns::MAX_LOOKUPS);
+                assert_eq!(queries.queued(), 0);
+                queries.jobs.clear();
             }
         }
-        assert_eq!(queries.len() as u64, MAX_SESSION_DNS);
+        assert_eq!(queries.queued(), dns::SESSION_PACKETS);
+        assert_eq!(queries.jobs.len(), 1);
         assert_eq!(stats.dns_drops.load(Ordering::Relaxed), 2);
         assert!(budget.try_acquire(1).is_some());
         assert!(session.channel.try_lock().is_ok());
@@ -963,16 +945,21 @@ mod tests {
         let (channel, original, _) = loopback_session(&stats).await;
         let (_, replacement, _) = loopback_session(&stats).await;
         let budget = FdBudget::new(1);
-        let late = || DnsReply {
-            id: original.id,
-            owner: Arc::downgrade(&original),
-            address: Some(channel.local_addr().unwrap()),
-            payload: Box::from(&b"late"[..]),
-        };
+        let mut queries = PendingDns::default();
+        assert_eq!(
+            queries.submit(&original, "localhost", 8888, b"late", &budget),
+            Ok(None)
+        );
+        let late = queries.reply_for(&original, 0, Some((channel.local_addr().unwrap(), None)));
         let mut sessions = Sessions::new();
-        late().deliver(&sessions, &channel, &budget, &stats).await;
+        late.clone()
+            .deliver(&mut queries, &sessions, &channel, &budget, &stats)
+            .await;
         sessions.insert(original.id, replacement);
-        late().deliver(&sessions, &channel, &budget, &stats).await;
+        late.deliver(&mut queries, &sessions, &channel, &budget, &stats)
+            .await;
+        queries.forget(original.id);
+        assert_eq!(queries.queued(), 0);
         assert_eq!(stats.uplink_datagrams.load(Ordering::Relaxed), 0);
         assert!(budget.try_acquire(1).is_some());
     }
@@ -992,7 +979,7 @@ mod tests {
             .unwrap();
         let target = sink.local_addr().unwrap();
         let mut early = EarlyQueue::default();
-        let mut queries = PendingDns::new();
+        let mut queries = PendingDns::default();
         let mut sessions = Sessions::from([(line.session_id(), Arc::clone(&session))]);
         let replay = HandoffReplayCache::new(1, OPEN_REPLAY_RETENTION).unwrap();
         let budget = FdBudget::new(1);
@@ -1062,14 +1049,27 @@ mod tests {
         let logger = Logger::new(&Default::default()).expect("logger");
         let (channel, active, line) = runtime.block_on(loopback_session(&stats));
         let (_, mut idle, other) = runtime.block_on(loopback_session(&stats));
+        let mut queries = PendingDns::default();
         Arc::get_mut(&mut idle).expect("sole owner").epoch -= LANDING_UDP_SESSION_IDLE;
         let mut sessions =
             Sessions::from([(line.session_id(), active), (other.session_id(), idle)]);
-        runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+        runtime.block_on(sweep_sessions(
+            &channel,
+            &mut sessions,
+            &mut queries,
+            &stats,
+            &logger,
+        ));
         assert_eq!(sessions.len(), 1);
         assert!(sessions.contains_key(&line.session_id()));
         let measured = allocation_counter::measure(|| {
-            runtime.block_on(sweep_sessions(&channel, &mut sessions, &stats, &logger));
+            runtime.block_on(sweep_sessions(
+                &channel,
+                &mut sessions,
+                &mut queries,
+                &stats,
+                &logger,
+            ));
         });
         assert_eq!(measured.count_total, 0);
         assert_eq!(stats.sessions_closed.load(Ordering::Relaxed), 1);

@@ -147,6 +147,13 @@ route. Enforce restrictions on the final destination IP at the egress node.
 If LANDING cannot resolve a name, LINE never substitutes its own answer or
 switches to Direct. See [ADR 0081](../../adr/0081-resolve-destinations-at-egress.md).
 
+For Handoff UDP, LANDING keeps the selected address while the same session
+continues sending to the same name and port. The effective DNS TTL or a
+positive `systemReuseMs` sets the original expiry. Packets never extend it.
+When the system resolver supplies no TTL and `systemReuseMs` is zero, only
+that flow can keep its address for up to 60 seconds. No completed system
+answer is shared across sessions. Changing the target clears the selection.
+
 **Upgrade LANDING before LINE** for XUDP domain destinations. Older NXR
 and Handoff receivers cannot forward these datagrams. The configuration
 and public client protocol stay unchanged.
