@@ -4,6 +4,11 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Resolve XUDP destinations on the node sending the datagram, as for TCP.
+  Direct uses LINE. NXR and Handoff carry the original name to LANDING.
+  LINE uses its configured DNS only when routing requires an IP lookup.
+  Upgrade LANDING before LINE for XUDP domain support.
+
 ## [2.4.2] - 2026-12-19
 
 - Recover a Handoff UDP channel after silent LANDING state loss without

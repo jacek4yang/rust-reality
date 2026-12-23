@@ -37,7 +37,10 @@
   长度混淆，并支持 **Direct** 转换：当某方向完成认证并识别出内层 TLS 1.3
   应用数据后，该方向切换为 raw relay（优先 Linux `splice`），边界不变量见
   [architecture.zh-CN.md](architecture.md)。公网入站不支持纯 VLESS、
-  仅 TLS 的 VLESS、WebSocket、QUIC 或非 Vision flow。UDP 目标通过 **XUDP**（VLESS Mux `0x03` / `v1.mux.cool:666`）在 Vision 流上承载，支持 **Direct**、**NXR** 与 **Handoff** 出站（[ADR 0060](../adr/0060-xudp-over-nxr-and-handoff.md)；Handoff 通过 [ADR 0069](../adr/0069-native-udp-channel-for-handoff-xudp.md) 的原生 UDP 通道承载数据报，全部路由判定在 LINE 上完成）；见 [development/xudp.md](../en/development/xudp.md)。NXR/Handoff 以自身能力鉴权，不得静默回退到 Direct；Block 失败关闭。
+  仅 TLS 的 VLESS、WebSocket、QUIC 或非 Vision flow。UDP 目标通过 **XUDP**
+  （VLESS Mux `0x03` / `v1.mux.cool:666`）在 Vision 流上承载，支持 **Direct**、
+  **NXR** 与 **Handoff** 出站。LINE 对每个新增或变更的目标授权。Block 拒绝转发。
+  NXR 和 Handoff 均不会回退到 Direct。
 
 公网栈与 Xray-core 客户端线兼容；兼容性门禁见
 [benchmarks.zh-CN.md](benchmarks.md)。
@@ -50,7 +53,19 @@
   状态只有 TCP；method negotiation、认证与 CONNECT 仍逐流进行。
 - **block**：拒绝该连接。内置，从不声明。
 - **NXR**：把流量转发到落地机（见下）。
-- **Handoff**：把整个会话转移到落地机（见下）。
+- **Handoff** 将 TCP 会话转移到落地机，XUDP 使用独立的 UDP 通道。
+
+## LINE 与 LANDING 之间的 XUDP
+
+公网 XUDP 帧格式保持不变。在内部链路上，[NXR](../adr/0060-xudp-over-nxr-and-handoff.md)
+可在经过认证的 UDP OPEN 或变更目标的数据报帧中携带域名。
+[Handoff](../adr/0069-native-udp-channel-for-handoff-xudp.md) 在经过认证的 DATA 中
+携带域名。地址类型 `2` 后依次是单字节长度、域名（1–253 字节）、大端端口和载荷。
+类型 `4` 和 `6` 保留原有的 IPv4 和 IPv6 编码。
+
+LANDING 使用本机的 DNS 解析域名，回包携带真实来源 IP 和端口。详见
+[ADR 0081](../adr/0081-resolve-destinations-at-egress.md) 和
+[XUDP 与 Vision UDP/443](../en/development/xudp.md)。
 
 ## NXR：内部线路机到落地机跳转
 
@@ -60,7 +75,7 @@ NXR 是未认证 SOCKS 式线路机到落地机访问的内部替代品，不是
 HMAC。落地机在任何 DNS 解析或目标连接之前检查结构、时间窗、HMAC 和有界
 nonce 重放缓存；失败即静默关闭。
 
-这一次性认证请求之后，NXR 永久切换为带 half-close 的裸双向字节流：没有
+这一次性 TCP 认证请求之后，NXR 永久切换为带 half-close 的裸双向字节流：没有
 TLS、REALITY、AEAD、证书、多路复用、持久 framing，也没有认证后的
 加密。NXR listener 必须用防火墙限制为只允许线路机固定源 IP，并且整个跳转
 必须按明文对待：任何能观测该链路的人都能观测没有端到端保护（例如 HTTPS）
@@ -73,7 +88,7 @@ timestamp、nonce 与 HMAC；完整请求写入后绝不重试逻辑流。
 
 ## Handoff：内部会话转移跳转
 
-Handoff 是内部的会话转移机制，不是公网协议。在 REALITY 认证、VLESS 解码和
+TCP Handoff 是内部的会话转移机制。在 REALITY 认证、VLESS 解码和
 路由之后，线路机用一条密封且防重放的消息把整个会话转移给落地机，包括当前流量
 秘密、序列号、尚未发送的 KeyUpdate 响应和在途字节。此后线路机只中继该会话的
 TLS 密文。

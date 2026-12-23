@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use super::super::{HandoffLandingKeys, HandoffPsk, HandoffReplayCache};
 use super::window::ReplayWindow;
 use crate::crypto::EphemeralX25519Key;
-use crate::protocol::vless::XUDP_MAX_PAYLOAD_LEN;
+use crate::protocol::vless::{Address, Destination, XUDP_MAX_PAYLOAD_LEN};
 
 /// Native UDP channel wire version.
 pub const UDP_PROTOCOL_VERSION: u8 = 1;
@@ -48,8 +48,9 @@ pub const OPEN_LEN: usize = OPEN_SEALED_LEN + OPEN_FILTER_LEN;
 /// because every datagram enters or leaves through one XUDP frame on LINE.
 pub const MAX_UDP_PAYLOAD_LEN: usize = XUDP_MAX_PAYLOAD_LEN;
 
-/// Address family byte, address, and port preceding the datagram payload.
-const MAX_ADDRESS_LEN: usize = 1 + 16 + 2;
+const MAX_DOMAIN_LEN: usize = 253;
+/// Address type, name length, name and port in the largest uplink.
+const MAX_ADDRESS_LEN: usize = 1 + 1 + MAX_DOMAIN_LEN + 2;
 
 /// Largest DATA plaintext (address metadata plus payload).
 pub const MAX_DATA_PLAINTEXT_LEN: usize = MAX_ADDRESS_LEN + MAX_UDP_PAYLOAD_LEN;
@@ -57,6 +58,7 @@ pub const MAX_DATA_PLAINTEXT_LEN: usize = MAX_ADDRESS_LEN + MAX_UDP_PAYLOAD_LEN;
 /// FRAG plaintext prefix: u32 fragment id, u8 index, u8 count.
 pub const FRAG_HEADER_LEN: usize = 6;
 
+const ADDRESS_DOMAIN: u8 = 2;
 const ADDRESS_IPV4: u8 = 4;
 const ADDRESS_IPV6: u8 = 6;
 
@@ -557,34 +559,100 @@ impl UdpChannel {
     }
 }
 
-/// Encodes a DATA plaintext: address family, address, port, payload.
+/// DATA carries an authorized destination on uplink and an IP source on
+/// downlink. Names borrow the authenticated plaintext through reassembly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataAddress<'a> {
+    /// Numeric destination or reply source.
+    Ip(SocketAddr),
+    /// Destination to be resolved by LANDING, uplink only.
+    Domain(&'a str, u16),
+}
+
+impl From<SocketAddr> for DataAddress<'_> {
+    fn from(address: SocketAddr) -> Self {
+        Self::Ip(address)
+    }
+}
+
+impl<'a> From<&'a Destination> for DataAddress<'a> {
+    fn from(destination: &'a Destination) -> Self {
+        let port = destination.port();
+        let ip = match destination.address() {
+            Address::Ipv4(ip) => IpAddr::V4(*ip),
+            Address::Ipv6(ip) => IpAddr::V6(*ip),
+            Address::Domain(name) => match name.parse::<IpAddr>() {
+                Ok(ip) => ip,
+                Err(_) => return Self::Domain(name, port),
+            },
+        };
+        Self::Ip(SocketAddr::new(ip, port))
+    }
+}
+
+impl DataAddress<'_> {
+    pub(crate) fn validate(self) -> Result<(), UdpPacketError> {
+        let valid = match self {
+            Self::Ip(address) => address.port() != 0 && !address.ip().is_unspecified(),
+            Self::Domain(name, port) => {
+                let host = name.strip_suffix('.').unwrap_or(name);
+                port != 0
+                    && name.len() <= MAX_DOMAIN_LEN
+                    && host.parse::<IpAddr>().is_err()
+                    && host.split('.').all(|label| {
+                        (1..=63).contains(&label.len())
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(UdpPacketError::Address)
+        }
+    }
+}
+
+/// Encodes a DATA plaintext. Type 2 includes a one-byte name length.
+/// Types 4 and 6 retain their fixed-size IP address encoding.
 ///
 /// # Errors
 ///
-/// Rejects port zero, unspecified addresses, and oversized payloads.
-pub fn encode_data_plaintext(
-    address: SocketAddr,
+/// Rejects invalid names, port zero, unspecified addresses and oversized payloads.
+pub fn encode_data_plaintext<'a>(
+    address: impl Into<DataAddress<'a>>,
     payload: &[u8],
     output: &mut Vec<u8>,
 ) -> Result<(), UdpPacketError> {
     if payload.len() > MAX_UDP_PAYLOAD_LEN {
         return Err(UdpPacketError::Length);
     }
-    if address.port() == 0 || address.ip().is_unspecified() {
-        return Err(UdpPacketError::Address);
-    }
+    let address = address.into();
+    address.validate()?;
     output.clear();
-    match address.ip() {
-        IpAddr::V4(ip) => {
+    let port = match address {
+        DataAddress::Ip(SocketAddr::V4(address)) => {
             output.push(ADDRESS_IPV4);
-            output.extend_from_slice(&ip.octets());
+            output.extend_from_slice(&address.ip().octets());
+            address.port()
         }
-        IpAddr::V6(ip) => {
+        DataAddress::Ip(SocketAddr::V6(address)) => {
             output.push(ADDRESS_IPV6);
-            output.extend_from_slice(&ip.octets());
+            output.extend_from_slice(&address.ip().octets());
+            address.port()
         }
-    }
-    output.extend_from_slice(&address.port().to_be_bytes());
+        DataAddress::Domain(name, port) => {
+            output.push(ADDRESS_DOMAIN);
+            output.push(u8::try_from(name.len()).map_err(|_| UdpPacketError::Address)?);
+            output.extend_from_slice(name.as_bytes());
+            port
+        }
+    };
+    output.extend_from_slice(&port.to_be_bytes());
     output.extend_from_slice(payload);
     Ok(())
 }
@@ -593,41 +661,52 @@ pub fn encode_data_plaintext(
 ///
 /// # Errors
 ///
-/// Rejects unknown families, truncation, port zero, unspecified addresses,
-/// and oversized payloads.
-pub fn decode_data(plaintext: &[u8]) -> Result<(SocketAddr, &[u8]), UdpPacketError> {
+/// Rejects unknown types, invalid names, truncation, port zero, unspecified
+/// addresses, and oversized payloads.
+pub fn decode_data(plaintext: &[u8]) -> Result<(DataAddress<'_>, &[u8]), UdpPacketError> {
     let (&family, rest) = plaintext.split_first().ok_or(UdpPacketError::Length)?;
-    let (ip, rest) = match family {
+    let (address, rest) = match family {
         ADDRESS_IPV4 => {
-            let octets: [u8; 4] = rest
-                .get(..4)
-                .ok_or(UdpPacketError::Length)?
-                .try_into()
-                .map_err(|_| UdpPacketError::Length)?;
-            (IpAddr::V4(Ipv4Addr::from(octets)), &rest[4..])
+            let (octets, rest) = rest
+                .split_first_chunk::<4>()
+                .ok_or(UdpPacketError::Length)?;
+            let (port, rest) = decode_port(rest)?;
+            (
+                DataAddress::Ip(SocketAddr::from((Ipv4Addr::from(*octets), port))),
+                rest,
+            )
         }
         ADDRESS_IPV6 => {
-            let octets: [u8; 16] = rest
-                .get(..16)
-                .ok_or(UdpPacketError::Length)?
-                .try_into()
-                .map_err(|_| UdpPacketError::Length)?;
-            (IpAddr::V6(Ipv6Addr::from(octets)), &rest[16..])
+            let (octets, rest) = rest
+                .split_first_chunk::<16>()
+                .ok_or(UdpPacketError::Length)?;
+            let (port, rest) = decode_port(rest)?;
+            (
+                DataAddress::Ip(SocketAddr::from((Ipv6Addr::from(*octets), port))),
+                rest,
+            )
+        }
+        ADDRESS_DOMAIN => {
+            let (&len, rest) = rest.split_first().ok_or(UdpPacketError::Length)?;
+            let (bytes, rest) = rest
+                .split_at_checked(usize::from(len))
+                .ok_or(UdpPacketError::Length)?;
+            let name = std::str::from_utf8(bytes).map_err(|_| UdpPacketError::Address)?;
+            let (port, rest) = decode_port(rest)?;
+            (DataAddress::Domain(name, port), rest)
         }
         _ => return Err(UdpPacketError::Address),
     };
-    let port: [u8; 2] = rest
-        .get(..2)
-        .ok_or(UdpPacketError::Length)?
-        .try_into()
-        .map_err(|_| UdpPacketError::Length)?;
-    let port = u16::from_be_bytes(port);
-    if port == 0 || ip.is_unspecified() {
-        return Err(UdpPacketError::Address);
-    }
-    let payload = &rest[2..];
-    if payload.len() > MAX_UDP_PAYLOAD_LEN {
+    address.validate()?;
+    if rest.len() > MAX_UDP_PAYLOAD_LEN {
         return Err(UdpPacketError::Length);
     }
-    Ok((SocketAddr::new(ip, port), payload))
+    Ok((address, rest))
+}
+
+fn decode_port(rest: &[u8]) -> Result<(u16, &[u8]), UdpPacketError> {
+    let (port, payload) = rest
+        .split_first_chunk::<2>()
+        .ok_or(UdpPacketError::Length)?;
+    Ok((u16::from_be_bytes(*port), payload))
 }

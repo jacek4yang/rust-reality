@@ -446,8 +446,8 @@ pub fn process_xudp_global_map() -> &'static XudpGlobalMap {
 /// cannot reach) is dropped like any lost UDP datagram instead of tearing down
 /// every other flow multiplexed on the same XUDP session.
 pub struct XudpDirectAssociation<'a> {
-    v4: Option<DirectSocket>,
-    v6: Option<DirectSocket>,
+    v4: Option<UdpEgressSocket>,
+    v6: Option<UdpEgressSocket>,
     fd_budget: &'a FdBudget,
     bind_ip: Option<IpAddr>,
     destination: SocketAddr,
@@ -459,23 +459,33 @@ pub struct XudpDirectAssociation<'a> {
 }
 
 /// Field order closes the socket before returning its descriptor permit.
-struct DirectSocket {
-    socket: UdpSocket,
+pub(super) struct UdpEgressSocket {
+    pub(super) socket: UdpSocket,
     _permit: FdPermit,
 }
 
-impl DirectSocket {
-    async fn bind(address: SocketAddr, budget: &FdBudget) -> Result<Self, XudpSessionError> {
-        let permit = budget
-            .try_acquire(UNITS_OUTBOUND_SOCKET)
-            .ok_or(XudpSessionError::FdBudgetExhausted)?;
-        let socket = UdpSocket::bind(address)
-            .await
-            .map_err(XudpSessionError::Io)?;
-        Ok(Self {
+impl UdpEgressSocket {
+    /// Direct and NXR LANDING reserve before bind. A missing permit is
+    /// separate from a kernel I/O error for each transport's diagnostics.
+    pub(super) async fn try_bind(
+        address: SocketAddr,
+        budget: &FdBudget,
+    ) -> std::io::Result<Option<Self>> {
+        let Some(permit) = budget.try_acquire(UNITS_OUTBOUND_SOCKET) else {
+            return Ok(None);
+        };
+        let socket = UdpSocket::bind(address).await?;
+        Ok(Some(Self {
             socket,
             _permit: permit,
-        })
+        }))
+    }
+
+    async fn bind(address: SocketAddr, budget: &FdBudget) -> Result<Self, XudpSessionError> {
+        Self::try_bind(address, budget)
+            .await
+            .map_err(XudpSessionError::Io)?
+            .ok_or(XudpSessionError::FdBudgetExhausted)
     }
 }
 
@@ -483,7 +493,7 @@ impl DirectSocket {
 ///
 /// A configured `bind_ip` of the other family cannot source this family's
 /// datagrams, so that family falls back to the wildcard address.
-fn egress_bind_address(bind_ip: Option<IpAddr>, ipv6: bool) -> SocketAddr {
+pub(super) fn egress_bind_address(bind_ip: Option<IpAddr>, ipv6: bool) -> SocketAddr {
     match (bind_ip, ipv6) {
         (Some(ip @ IpAddr::V4(_)), false) | (Some(ip @ IpAddr::V6(_)), true) => {
             SocketAddr::new(ip, 0)
@@ -525,7 +535,7 @@ pub fn udp_route_available(ip: IpAddr, budget: &FdBudget) -> bool {
 ///
 /// Cancel-safe: `recv_from` and `readable` are cancel-safe, and the
 /// non-blocking read after readiness completes synchronously.
-async fn recv_either(
+pub(super) async fn recv_either(
     v4: Option<&UdpSocket>,
     v6: Option<&UdpSocket>,
     buf: &mut [u8],
@@ -567,7 +577,7 @@ impl<'a> XudpDirectAssociation<'a> {
             .map(|id| globals.acquire(id, owner, now))
             .transpose()?;
         let socket =
-            DirectSocket::bind(egress_bind_address(bind_ip, addr.is_ipv6()), fd_budget).await?;
+            UdpEgressSocket::bind(egress_bind_address(bind_ip, addr.is_ipv6()), fd_budget).await?;
         let (v4, v6) = if addr.is_ipv6() {
             (None, Some(socket))
         } else {
@@ -617,7 +627,8 @@ impl<'a> XudpDirectAssociation<'a> {
         let ipv6 = destination.is_ipv6();
         let slot = if ipv6 { &mut self.v6 } else { &mut self.v4 };
         if slot.is_none() {
-            match DirectSocket::bind(egress_bind_address(self.bind_ip, ipv6), self.fd_budget).await
+            match UdpEgressSocket::bind(egress_bind_address(self.bind_ip, ipv6), self.fd_budget)
+                .await
             {
                 Ok(socket) => *slot = Some(socket),
                 Err(XudpSessionError::Io(error)) if is_unroutable_datagram_error(&error) => {
@@ -806,11 +817,14 @@ impl<'a> XudpNxrAssociation<'a> {
         if packet.destination.is_some() {
             let dest = authorized_destination.ok_or(XudpSessionError::UnauthorizedRewrite)?;
             if dest != &self.last_uplink_destination {
-                dest_for_frame = Some(dest.clone());
-                self.last_uplink_destination = dest.clone();
-            } else if packet.status == XudpSessionStatus::New {
-                // Open already carried this destination; omit redundant field.
-                dest_for_frame = None;
+                dest_for_frame = Some(dest);
+                self.last_uplink_destination.clone_from(dest);
+            } else if packet.status == XudpSessionStatus::Keep
+                && matches!(dest.address(), Address::Domain(_))
+            {
+                // An explicit name can have a fresh DNS answer at LANDING.
+                // OPEN already carried New's destination.
+                dest_for_frame = Some(dest);
             }
         } else if packet.status == XudpSessionStatus::New {
             return Err(XudpSessionError::MissingNewDestination);
@@ -825,7 +839,7 @@ impl<'a> XudpNxrAssociation<'a> {
                 DIR_LINE_TO_LANDING,
                 FRAME_TYPE_DATAGRAM,
                 seq,
-                dest_for_frame.as_ref(),
+                dest_for_frame,
                 &packet.payload,
                 &mut self.uplink_wire,
             )
@@ -940,6 +954,7 @@ fn encode_downlink_frame(
     let dest = frame
         .destination
         .as_ref()
+        .filter(|source| matches!(source.address(), Address::Ipv4(_) | Address::Ipv6(_)))
         .ok_or(XudpSessionError::NxrCarrier(NxrUdpError::Address))?;
     output.clear();
     encode_xudp_packet(dest, frame.payload, false, None, true, output)?;
@@ -1126,14 +1141,14 @@ mod tests {
         let budget = FdBudget::new(1);
         let held = budget.try_acquire(1).unwrap();
         assert!(matches!(
-            DirectSocket::bind(address, &budget).await,
+            UdpEgressSocket::bind(address, &budget).await,
             Err(XudpSessionError::FdBudgetExhausted)
         ));
         assert!(!udp_route_available(address.ip(), &budget));
         assert_eq!(budget.denials(), 2);
         drop(held);
         assert!(matches!(
-            DirectSocket::bind(address, &budget).await,
+            UdpEgressSocket::bind(address, &budget).await,
             Err(XudpSessionError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse
         ));
         assert!(udp_route_available(address.ip(), &budget));
@@ -1588,14 +1603,8 @@ mod tests {
         ));
     }
 
-    /// Every LANDING frame must carry the next sequence number: a replayed
-    /// or skipped frame fails closed even though its tag verifies.
-    #[tokio::test(flavor = "current_thread")]
-    async fn nxr_downlink_rejects_out_of_sequence_frames() {
-        use crate::protocol::{
-            nxr::NxrKey,
-            nxr_udp::{DIR_LANDING_TO_LINE, FRAME_TYPE_DATAGRAM, NxrUdpSessionKey, encode_frame},
-        };
+    async fn nxr_test_pair(destination: Destination) -> (XudpNxrAssociation<'static>, TcpStream) {
+        use crate::protocol::nxr::NxrKey;
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1603,18 +1612,15 @@ mod tests {
             TcpStream::connect(listener.local_addr().unwrap()),
             listener.accept()
         );
-        let mut landing = accepted.unwrap().0;
         let key = NxrKey::new([0x44; 32]);
-        let session = NxrUdpSessionKey::derive(&key, b"downlink-sequence");
-        let source = Destination::from(SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)));
         let budget = crate::transport::FdBudget::new(4);
-        let mut assoc = XudpNxrAssociation {
+        let assoc = XudpNxrAssociation {
             stream: line.unwrap(),
             _permit: OutboundPermit::for_test(budget.try_acquire(1).unwrap()),
-            session: NxrUdpSessionKey::derive(&key, b"downlink-sequence"),
+            session: NxrUdpSessionKey::derive(&key, b"nxr-test"),
             seq_out: NxrUdpSeq::new(),
             seq_in: NxrUdpSeq::new(),
-            last_uplink_destination: source.clone(),
+            last_uplink_destination: destination,
             uplink_wire: Vec::new(),
             uplink_incomplete: false,
             inbound_buf: Vec::new(),
@@ -1624,10 +1630,67 @@ mod tests {
             uplink_datagrams: 0,
             downlink_datagrams: 0,
         };
+        (assoc, accepted.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn nxr_uplink_repeats_explicit_domain_keep_only() {
+        let name = Destination::new(Address::Domain("echo.test".to_owned()), 53);
+        let (mut assoc, mut landing) = nxr_test_pair(name.clone()).await;
+        let mut packet = keep_to(&name, b"datagram");
+        for (status, explicit, expected) in [
+            (XudpSessionStatus::New, true, None),
+            (XudpSessionStatus::Keep, true, Some(&name)),
+            (XudpSessionStatus::Keep, false, None),
+        ] {
+            packet.status = status;
+            packet.destination = explicit.then(|| name.clone());
+            assoc
+                .handle_uplink_packet(&packet, packet.destination.as_ref(), Instant::now())
+                .await
+                .unwrap();
+            let mut wire = vec![0; assoc.uplink_wire.len()];
+            tokio::time::timeout(Duration::from_secs(2), landing.read_exact(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            let (frame, _) = next_frame(&wire, &assoc.session, DIR_LINE_TO_LANDING)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.destination.as_ref(), expected);
+            assert_eq!(frame.payload, packet.payload);
+        }
+    }
+
+    #[test]
+    fn nxr_downlink_rejects_a_domain_in_place_of_the_udp_source() {
+        let frame = NxrUdpFrame {
+            frame_type: FRAME_TYPE_DATAGRAM,
+            seq: 0,
+            destination: Some(Destination::new(
+                Address::Domain("echo.test".to_owned()),
+                53,
+            )),
+            payload: b"reply",
+        };
+        let mut output = Vec::new();
+        assert!(matches!(
+            encode_downlink_frame(&mut NxrUdpSeq::new(), frame, &mut output),
+            Err(XudpSessionError::NxrCarrier(NxrUdpError::Address))
+        ));
+        assert!(output.is_empty());
+    }
+
+    /// Every LANDING frame must carry the next sequence number: a replayed
+    /// or skipped frame fails closed even though its tag verifies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nxr_downlink_rejects_out_of_sequence_frames() {
+        let source = Destination::from(SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)));
+        let (mut assoc, mut landing) = nxr_test_pair(source.clone()).await;
         let frame = |seq: u32| {
             let mut wire = Vec::new();
             encode_frame(
-                &session,
+                &assoc.session,
                 DIR_LANDING_TO_LINE,
                 FRAME_TYPE_DATAGRAM,
                 seq,

@@ -10,10 +10,12 @@
 
 use std::time::{Duration, Instant};
 
-use super::wire::{FRAG_HEADER_LEN, MAX_DATA_PLAINTEXT_LEN, UdpPacketError};
+use super::pmtu::MIN_PLPMTU;
+use super::wire::{FRAG_HEADER_LEN, HEADER_LEN, MAX_DATA_PLAINTEXT_LEN, TAG_LEN, UdpPacketError};
 
-/// Most fragments one datagram may be split into.
-pub const MAX_FRAGMENTS: usize = 16;
+/// At the 512-byte floor a maximal domain uplink needs 17 fragments.
+pub const MAX_FRAGMENTS: usize =
+    MAX_DATA_PLAINTEXT_LEN.div_ceil(MIN_PLPMTU - HEADER_LEN - TAG_LEN - FRAG_HEADER_LEN);
 
 /// Reassembly bounds for one session direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

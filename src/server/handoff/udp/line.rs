@@ -2,7 +2,7 @@
 //!
 //! LINE keeps the client's REALITY/Vision/XUDP session, authorizes every
 //! New/Keep destination with its own routing (DNS, GeoIP/GeoSite, policy),
-//! and sends only the resolved, authorized datagrams to LANDING. A Block
+//! and sends only authorized destinations to LANDING for egress. A Block
 //! decision or a capability change fails the association before anything
 //! is sent; nothing ever falls back to Direct.
 
@@ -19,15 +19,15 @@ use super::endpoint::{
     production_timers, send, transient,
 };
 use crate::protocol::handoff::HandoffPsk;
-use crate::protocol::handoff::udp::{PacketType, UdpPacketError, parse_header, seal_open};
+use crate::protocol::handoff::udp::{
+    DataAddress, PacketType, UdpPacketError, parse_header, seal_open,
+};
 use crate::protocol::vless::{
     Destination, XUDP_MAX_PAYLOAD_LEN, XudpGlobalId, XudpPacket, XudpSessionStatus,
     encode_xudp_packet,
 };
 use crate::server::handoff::HandoffLine;
-use crate::server::xudp::{
-    XudpGlobalLease, XudpGlobalMap, XudpSessionError, destination_to_socket_addr,
-};
+use crate::server::xudp::{XudpGlobalLease, XudpGlobalMap, XudpSessionError};
 use crate::transport::{FdBudget, FdPermit, UNITS_OUTBOUND_SOCKET};
 
 /// First OPEN retransmission delay; doubles up to [`MAX_OPEN_BACKOFF`].
@@ -141,7 +141,7 @@ pub struct XudpHandoffUdpAssociation<'a> {
     endpoint: ChannelEndpoint,
     config: ChannelConfig,
     state: State,
-    destination: SocketAddr,
+    destination: Destination,
     global_lease: Option<XudpGlobalLease<'a>>,
     last_activity: Instant,
     uplink_datagrams: u64,
@@ -186,7 +186,9 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         globals: &'a XudpGlobalMap,
         now: Instant,
     ) -> Result<Self, XudpSessionError> {
-        let destination = destination_to_socket_addr(destination)?;
+        DataAddress::from(destination)
+            .validate()
+            .map_err(XudpSessionError::HandoffUdp)?;
         let global_lease = global_id
             .map(|id| globals.acquire(id, user_id, now))
             .transpose()?;
@@ -222,7 +224,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
             endpoint,
             config,
             state,
-            destination,
+            destination: destination.clone(),
             global_lease,
             last_activity: now,
             uplink_datagrams: 0,
@@ -308,7 +310,8 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     }
 
     /// Applies one uplink XUDP packet: every destination field must carry an
-    /// authorized, resolved destination from LINE routing.
+    /// authorized destination from LINE routing. Addressless Keep packets
+    /// retain the last authorized name or IP.
     pub async fn handle_uplink_packet(
         &mut self,
         packet: &XudpPacket,
@@ -332,7 +335,12 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
         if packet.destination.is_some() {
             let destination =
                 authorized_destination.ok_or(XudpSessionError::UnauthorizedRewrite)?;
-            self.destination = destination_to_socket_addr(destination)?;
+            if destination != &self.destination {
+                DataAddress::from(destination)
+                    .validate()
+                    .map_err(XudpSessionError::HandoffUdp)?;
+                self.destination.clone_from(destination);
+            }
         } else if packet.status == XudpSessionStatus::New {
             return Err(XudpSessionError::MissingNewDestination);
         }
@@ -350,7 +358,7 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                     .send_datagram(
                         &self.socket,
                         Target::Connected,
-                        self.destination,
+                        &self.destination,
                         &packet.payload,
                         &mut self.plain,
                         capture,
@@ -498,7 +506,9 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                     self.state.authenticated();
                 }
                 Ok(Received::Close) => return Err(XudpSessionError::HandoffUdpClosed),
-                Err(_) => self.endpoint.note_rejected(),
+                // A reply must identify its actual IP source. Never turn a
+                // LANDING-supplied name into an XUDP reply or a LINE lookup.
+                Ok(Received::Domain(..)) | Err(_) => self.endpoint.note_rejected(),
             }
         }
     }

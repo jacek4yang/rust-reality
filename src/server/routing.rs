@@ -4,7 +4,7 @@
 //! `RoutingTable` compiled once from config. Rules are compiled into
 //! `CompiledRule`s with domain/IP matchers; large rule sets use `RuleIndex` to
 //! narrow candidates while preserving rule order. Domain destinations may be
-//! resolved (bounded by `MAX_RESOLVED_IPS`) when IP rules need them, producing a
+//! resolved through the bounded node resolver when IP rules need them, producing a
 //! `ResolvedRoute`/`RouteDecision` consumed by the outbound layer.
 
 use std::{
@@ -12,9 +12,9 @@ use std::{
     time::Duration,
 };
 
+use super::dns::{DnsError, DnsResolver, IpFamily};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::{Regex, RegexBuilder};
-use tokio::time;
 use uuid::Uuid;
 
 pub use crate::assets::{AssetMatcher, AssetSource, EmptyAssetMatcher};
@@ -26,8 +26,6 @@ use crate::{
     protocol::vless::{Address, Destination, UserId},
     user_map::AdaptiveUserMap,
 };
-
-const MAX_RESOLVED_IPS: usize = 64;
 
 /// Measured crossover on the release build (benches/routing.rs): below 64
 /// rules the compact ordered scan wins; at 64+ rules the compiled candidate
@@ -131,7 +129,7 @@ pub struct RoutingTable {
     users: Arc<AdaptiveUserMap<Arc<CompiledUserPolicy>>>,
     assets: Arc<dyn AssetMatcher>,
     global_has_ip_rules: bool,
-    dns_governor: crate::runtime::ResourceGovernor,
+    dns: DnsResolver,
 }
 
 impl RoutingTable {
@@ -188,7 +186,7 @@ impl RoutingTable {
             users: Arc::new(AdaptiveUserMap::from_entries(users)),
             assets,
             global_has_ip_rules,
-            dns_governor,
+            dns: DnsResolver::for_routing(dns_governor),
         })
     }
 
@@ -256,50 +254,55 @@ impl RoutingTable {
         user.default_decision()
     }
 
-    /// First pass of `IPIfNonMatch`: ordered evaluation ignoring IP groups.
-    ///
-    /// Returns the first rule whose non-IP conditions all pass and which has
-    /// no IP conditions (an immediate decision, no DNS), collecting every rule
-    /// that passes its non-IP conditions but still needs resolved IPs into
-    /// `pending`, in first-match order across global then user rules.
-    fn select_besides_ip<'s>(
-        &'s self,
+    /// Return the first decision independent of DNS, or None if an IP
+    /// condition could decide the route. Keep no rule list across the lookup.
+    fn select_before_dns(
+        &self,
         context: &RouteContext<'_>,
         domain: Option<&str>,
-        user: &'s CompiledUserPolicy,
-        pending: &mut Vec<(&'s CompiledRule, RouteScope)>,
-    ) -> Option<(&'s CompiledRule, RouteScope)> {
+        user: &CompiledUserPolicy,
+        strategy: DomainStrategy,
+    ) -> Option<RouteDecision> {
         let assets = self.assets.as_ref();
-        if let Some(rule) = collect_besides_ip(
-            &self.global_rules,
-            self.global_index.as_ref(),
-            context,
-            domain,
-            assets,
-            RouteScope::Global,
-            pending,
-        ) {
-            return Some((rule, RouteScope::Global));
+        let mut needs_ip = false;
+        for (rules, index, scope) in [
+            (&self.global_rules, &self.global_index, RouteScope::Global),
+            (&user.rules, &user.index, RouteScope::Policy),
+        ] {
+            // resolveOnDemand stops at the first possible match.
+            // resolveIfNoMatch gives later domain/port rules precedence.
+            let mut consider = |rule: &CompiledRule| {
+                if rule.ips.is_empty() {
+                    return true;
+                }
+                needs_ip = true;
+                strategy == DomainStrategy::ResolveOnDemand
+            };
+            let first = if let Some(index) = index {
+                index
+                    .ordered_candidates(domain)
+                    .find_map(|(position, hit)| {
+                        let rule = &rules[position];
+                        (rule.matches_besides_ip_indexed(hit, context, domain, assets)
+                            && consider(rule))
+                        .then_some(rule)
+                    })
+            } else {
+                rules
+                    .iter()
+                    .find(|rule| rule.matches_besides_ip(context, domain, assets) && consider(rule))
+            };
+            if let Some(rule) = first {
+                return rule.ips.is_empty().then(|| rule.decision(scope));
+            }
         }
-        if let Some(rule) = collect_besides_ip(
-            &user.rules,
-            user.index.as_ref(),
-            context,
-            domain,
-            assets,
-            RouteScope::Policy,
-            pending,
-        ) {
-            return Some((rule, RouteScope::Policy));
-        }
-        None
+        (!needs_ip).then(|| user.default_decision())
     }
 
     /// Resolves a domain destination for UDP egress after routing has already
     /// decided without DNS (`asIs`, a domain rule matched first, or no IP
-    /// rules). UDP sockets and the NXR / Handoff landward contracts carry
-    /// addresses only, so XUDP must resolve on LINE once the route is known.
-    /// The route decision itself is unchanged.
+    /// rules). Only Direct egress uses this path. Remote routes retain the
+    /// destination name even if LINE needed IPs to select the outbound.
     ///
     /// # Errors
     ///
@@ -309,15 +312,15 @@ impl RoutingTable {
         destination: &Destination,
         timeout: Duration,
     ) -> Result<Vec<IpAddr>, RouteResolutionError> {
-        resolve_domain(&self.dns_governor, destination, timeout).await
+        resolve_domain(&self.dns, destination, timeout).await
     }
 
     /// Resolves a domain only when required by the configured routing strategy,
     /// then evaluates the same immutable rules against a bounded IP snapshot.
     ///
-    /// `IPIfNonMatch` first gives domain, port, network, and inbound-tag rules a
-    /// chance to match. `IPOnDemand` resolves before rule evaluation whenever an
-    /// IP rule exists. `AsIs` never resolves inside the router.
+    /// `resolveIfNoMatch` first gives domain and port rules a
+    /// chance to match. `resolveOnDemand` resolves only when an IP condition
+    /// could change the first matching rule. `asIs` skips routing DNS.
     ///
     /// # Errors
     ///
@@ -354,41 +357,25 @@ impl RoutingTable {
             ));
         }
 
-        if strategy == DomainStrategy::ResolveIfNoMatch {
-            // Pass 1 ignores IP conditions. A rule that matches without any IP
-            // condition is the exact old pass-1 full match (an unresolved
-            // domain can never satisfy an IP condition), so it decides without
-            // DNS. Rules failing only their IP group are re-checked in pass-2
-            // order instead of re-evaluating the entire ruleset: non-IP
-            // conditions do not consult `resolved_ips`, so no other rule's
-            // outcome can change after resolution.
-            let mut pending = Vec::new();
-            if let Some((rule, scope)) =
-                self.select_besides_ip(&unresolved, domain.as_deref(), user, &mut pending)
-            {
-                return Ok(ResolvedRoute::new(rule.decision(scope), Vec::new()));
-            }
-            let resolved_ips = resolve_domain(&self.dns_governor, destination, timeout).await?;
-            let resolved = RouteContext {
-                user_id,
-                inbound_tag,
-                destination,
-                resolved_ips: &resolved_ips,
-            };
-            for (rule, scope) in pending {
-                if rule.ip_group_matches(&resolved, self.assets.as_ref()) {
-                    return Ok(ResolvedRoute::new(rule.decision(scope), resolved_ips));
-                }
-            }
-            return Ok(ResolvedRoute::new(user.default_decision(), resolved_ips));
+        if let Some(decision) =
+            self.select_before_dns(&unresolved, domain.as_deref(), user, strategy)
+        {
+            // A numeric literal encoded as a domain already supplies an IP
+            // for a default route, without contacting a resolver.
+            let literal = domain
+                .as_deref()
+                .filter(|_| {
+                    decision.scope() == RouteScope::DefaultOutbound
+                        || strategy == DomainStrategy::ResolveOnDemand
+                })
+                .and_then(|name| name.parse().ok());
+            return Ok(ResolvedRoute::new(decision, literal.into_iter().collect()));
         }
 
-        let resolved_ips = resolve_domain(&self.dns_governor, destination, timeout).await?;
+        let resolved_ips = resolve_domain(&self.dns, destination, timeout).await?;
         let resolved = RouteContext {
-            user_id,
-            inbound_tag,
-            destination,
             resolved_ips: &resolved_ips,
+            ..unresolved
         };
         Ok(ResolvedRoute::new(
             self.select_for_user(&resolved, domain.as_deref(), user),
@@ -433,45 +420,6 @@ fn select_from_rules<'r>(
         }
     }
     None
-}
-
-/// Ordered scan ignoring IP conditions; see [`RoutingTable::select_besides_ip`].
-fn collect_besides_ip<'r>(
-    rules: &'r [CompiledRule],
-    index: Option<&'r RuleIndex>,
-    context: &RouteContext<'_>,
-    domain: Option<&str>,
-    assets: &dyn AssetMatcher,
-    scope: RouteScope,
-    pending: &mut Vec<(&'r CompiledRule, RouteScope)>,
-) -> Option<&'r CompiledRule> {
-    match index {
-        None => {
-            for rule in rules {
-                if !rule.matches_besides_ip(context, domain, assets) {
-                    continue;
-                }
-                if rule.ips.is_empty() {
-                    return Some(rule);
-                }
-                pending.push((rule, scope));
-            }
-            None
-        }
-        Some(index) => {
-            for (position, hit) in index.ordered_candidates(domain) {
-                let rule = &rules[position];
-                if !rule.matches_besides_ip_indexed(hit, context, domain, assets) {
-                    continue;
-                }
-                if rule.ips.is_empty() {
-                    return Some(rule);
-                }
-                pending.push((rule, scope));
-            }
-            None
-        }
-    }
 }
 
 struct CompiledUserPolicy {
@@ -538,76 +486,28 @@ impl ResolvedRoute {
 }
 
 async fn resolve_domain(
-    governor: &crate::runtime::ResourceGovernor,
+    resolver: &DnsResolver,
     destination: &Destination,
     timeout: Duration,
 ) -> Result<Vec<IpAddr>, RouteResolutionError> {
     let Address::Domain(domain) = destination.address() else {
         return Ok(Vec::new());
     };
-    // A numeric literal carried as a domain "resolves" to itself; skip the
-    // blocking resolver pool entirely.
     if let Ok(ip) = domain.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let lookup = (domain.to_owned(), destination.port());
-    resolve_domain_with(
-        governor,
-        move || std::net::ToSocketAddrs::to_socket_addrs(&lookup),
-        timeout,
-    )
-    .await
-}
-
-/// Resolves through `lookup` on a blocking thread, bounding both the wait and,
-/// independently, the underlying operation.
-///
-/// The permit is held inside the blocking task, so an async timeout or a
-/// cancelled future can abandon the wait but never the accounting: the
-/// underlying resolver operation holds one bounded slot until it actually
-/// returns, and the DNS pool bounds every queued and running operation alike
-/// (there is no separate unbounded request queue).
-async fn resolve_domain_with<F, I>(
-    governor: &crate::runtime::ResourceGovernor,
-    lookup: F,
-    timeout: Duration,
-) -> Result<Vec<IpAddr>, RouteResolutionError>
-where
-    F: FnOnce() -> io::Result<I> + Send + 'static,
-    I: IntoIterator<Item = std::net::SocketAddr> + Send + 'static,
-{
-    let permit = governor
-        .try_acquire(crate::runtime::AdmissionKind::DnsLookup)
-        .map_err(|_| RouteResolutionError::DnsLimit)?;
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        let result = lookup();
-        drop(permit);
-        let _ignored = sender.send(result);
-    });
-    let addresses = time::timeout(timeout, receiver)
+    let ips = resolver
+        .resolve(domain, IpFamily::Any, timeout)
         .await
-        .map_err(|_| RouteResolutionError::DnsTimeout)?
-        .map_err(|_| RouteResolutionError::Dns(io::Error::other("DNS resolver task failed")))?
-        .map_err(RouteResolutionError::Dns)?;
-    let mut resolved = Vec::new();
-    resolved
-        .try_reserve_exact(MAX_RESOLVED_IPS)
-        .map_err(|_| RouteResolutionError::Allocation)?;
-    for address in addresses {
-        let ip = address.ip();
-        if resolved.contains(&ip) {
-            continue;
-        }
-        if resolved.len() == MAX_RESOLVED_IPS {
-            return Err(RouteResolutionError::TooManyAddresses);
-        }
-        resolved.push(ip);
-    }
-    if resolved.is_empty() {
-        return Err(RouteResolutionError::NoAddresses);
-    }
-    Ok(resolved)
+        .map_err(|error| match error {
+            DnsError::Timeout => RouteResolutionError::DnsTimeout,
+            DnsError::Limit => RouteResolutionError::DnsLimit,
+            DnsError::TooManyAddresses => RouteResolutionError::TooManyAddresses,
+            DnsError::NoAddresses => RouteResolutionError::NoAddresses,
+            DnsError::Allocation => RouteResolutionError::Allocation,
+            other => RouteResolutionError::Dns(io::Error::other(other)),
+        })?;
+    Ok(ips.to_vec())
 }
 
 /// Multiply-rotate hasher (FxHash) for the index maps. Keys come from the

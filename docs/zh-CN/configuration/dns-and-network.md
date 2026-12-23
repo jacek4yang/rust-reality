@@ -107,7 +107,7 @@
 | `minTtlSeconds` | 一条答案至少复用多久 |
 | `maxTtlSeconds` | 同上的上限 |
 | `negativeTtlSeconds` | 一次失败记多久 |
-| `staticTtlSeconds` | 字面地址的缓存寿命 |
+| `staticTtlSeconds` | 配置中固定对端（如落地节点、伪装目标）的解析结果缓存时间 |
 | `systemReuseMs` | 系统解析器答案的复用窗口 |
 
 不写的话它们全部从机器推导，而在绝大多数节点上就该不写。上游返回的 TTL 极短、查询
@@ -120,22 +120,27 @@
 
 ## 路由与 DNS
 
-`routing.strategy` 决定的是**为了路由**要不要解析目的地名字，这和"为了连接要不要
-解析"是两个问题。规则全是域名的节点在路由阶段根本不解析。见
-[路由](routing.md#strategy)。
+线路节点（LINE）按 [`routing.strategy`](routing.md#strategy) 选择路由，只有 IP 或
+GeoIP 条件可能影响选择时才查询本机的 `dns.servers`。单独匹配域名或 GeoSite
+无需 DNS。目标本身是 IP 地址时也无需解析。
 
-这个交互在成本上有意义：`resolveOnDemand` 配上一大堆 `ip` 规则，意味着那些本来靠
-域名规则免费就能决定的连接也要查一次。
+| 出站 | TCP 或 XUDP 的目标域名由谁解析？ |
+| --- | --- |
+| Direct | LINE 复用路由阶段的解析结果。路由时没有查询的，在本机出站时解析。 |
+| NXR 或 Handoff | 即使 LINE 已为路由查询过目标，也会传递原始域名。落地节点（LANDING）直接出站时，通过本机的 `dns.servers` 按动态目标解析。 |
+
+两端的 DNS 可能返回不同地址。LINE 的 IP 规则决定流量走哪条路由。如果需要限制
+最终访问的 IP，请在出口节点实施访问控制。LANDING 解析失败时，LINE 不会代入
+本机的解析结果，也不会改走 Direct。详见
+[ADR 0081](../../adr/0081-resolve-destinations-at-egress.md)。
+
+通过 XUDP 访问域名时，**先升级 LANDING，再升级 LINE**。旧版 NXR 和 Handoff
+接收端无法转发这类数据报。配置和公网客户端协议保持不变。
 
 ## 怎么诊断
 
 `check` 从不解析任何东西——它是离线的，所以一份点名了不可达解析器的文件照样有效。
 
-`doctor` 会：
-
-```shell
-rust-reality doctor -c /etc/rust-reality/config.json
-```
-
-它会查询配置的服务器并报告它们是否作答。一个能启动但什么都解析不了的节点，通常就是
-这个问题。
+`doctor` 在入口节点探测伪装目标，在 LANDING 仅验证配置。要验证目标域名解析，
+请通过预期线路发送一个携带域名的请求，并在出网节点检查 DNS 查询。如果客户端已经
+把域名转换成 IP，出网节点就不需要再解析。

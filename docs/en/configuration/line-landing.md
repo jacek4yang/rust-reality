@@ -39,7 +39,11 @@ stream. The landing checks the key, refuses replays, dials the destination,
 and forwards. It is not designed to survive a hostile network — it is designed
 for a hop between two machines you control, so it is cheap.
 
-To move per-byte TLS/Vision work to the landing while carrying ciphertext on
+For XUDP, NXR carries authenticated datagrams over TCP. LANDING resolves
+domain destinations and sends UDP from its local sockets. Upgrade LANDING
+before LINE for domain support. See [Routing and DNS](dns-and-network.md#routing-and-dns).
+
+To move TCP's per-byte TLS/Vision work to the landing while carrying ciphertext on
 the private hop, use [Handoff](handoff.md). The landing still holds session keys
 and must be trusted with content.
 

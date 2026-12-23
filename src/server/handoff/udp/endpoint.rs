@@ -11,9 +11,9 @@ use std::{
 use tokio::net::UdpSocket;
 
 use crate::protocol::handoff::udp::{
-    FRAG_HEADER_LEN, HEADER_LEN, MAX_PLPMTU, PacketType, PmtuProber, PmtuTimers, Reassembler,
-    ReassemblyLimits, TAG_LEN, UdpChannel, UdpPacketError, decode_data, encode_data_plaintext,
-    plpmtu_from_ip_mtu, split_fragments,
+    DataAddress, FRAG_HEADER_LEN, HEADER_LEN, MAX_PLPMTU, PacketType, PmtuProber, PmtuTimers,
+    Reassembler, ReassemblyLimits, TAG_LEN, UdpChannel, UdpPacketError, decode_data,
+    encode_data_plaintext, plpmtu_from_ip_mtu, split_fragments,
 };
 
 /// Attempts to re-packetize one datagram after local `EMSGSIZE` feedback.
@@ -33,10 +33,18 @@ pub(crate) enum Target<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Received<'a> {
     Data(SocketAddr, &'a [u8]),
+    Domain(&'a str, u16, &'a [u8]),
     ProbeReply(&'a [u8]),
     OpenAck,
     Close,
     Handled,
+}
+
+fn received_data(plain: &[u8]) -> Result<Received<'_>, UdpPacketError> {
+    Ok(match decode_data(plain)? {
+        (DataAddress::Ip(address), payload) => Received::Data(address, payload),
+        (DataAddress::Domain(name, port), payload) => Received::Domain(name, port, payload),
+    })
 }
 
 /// Builds the prober for one direction from the configured fixed MTU or
@@ -170,11 +178,11 @@ impl ChannelEndpoint {
     /// re-packetizing after local `EMSGSIZE` feedback. Never silently drops.
     /// Only the opening datagram can be recorded. Its original ciphertext
     /// and counters allow the live peer to reject a duplicate after ACK loss.
-    pub(super) async fn send_datagram(
+    pub(super) async fn send_datagram<'a>(
         &mut self,
         socket: &UdpSocket,
         target: Target<'_>,
-        address: SocketAddr,
+        address: impl Into<DataAddress<'a>>,
         payload: &[u8],
         plain: &mut Vec<u8>,
         mut initial: Option<&mut Vec<Vec<u8>>>,
@@ -346,10 +354,7 @@ impl ChannelEndpoint {
     ) -> Result<Received<'a>, UdpPacketError> {
         let packet_type = self.channel.open(packet, plain)?;
         match packet_type {
-            PacketType::Data => {
-                let (address, payload) = decode_data(plain)?;
-                Ok(Received::Data(address, payload))
-            }
+            PacketType::Data => received_data(plain),
             PacketType::Frag => match self.reassembler.insert(plain, now)? {
                 Some(whole) => {
                     self.stats.reassembled_datagrams =
@@ -357,8 +362,7 @@ impl ChannelEndpoint {
                     // The reassembled group becomes the plaintext storage
                     // the datagram is lent from.
                     *plain = whole;
-                    let (address, payload) = decode_data(plain)?;
-                    Ok(Received::Data(address, payload))
+                    received_data(plain)
                 }
                 None => Ok(Received::Handled),
             },

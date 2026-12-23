@@ -170,10 +170,10 @@ DestinationConnector (one deadline + FD permit/candidate; drain losers)
 
 The same process-lifetime environment is shared by Direct, REALITY target and
 fallback, SOCKS5/NXR/Handoff server dials, landing direct egress, and the
-checks `doctor` and `check-cover` perform. Routing DNS snapshots flow into the planner unchanged instead of
-triggering a second lookup. A destination intentionally forwarded through a
-remote proxy is never locally resolved. Numeric literals enter the planner
-directly.
+checks `doctor` and `check-cover` perform. Direct reuses the routing DNS
+snapshot when available. For NXR and Handoff, LINE forwards the authorized
+name even if it needed an address to select the route. LANDING uses its own
+resolver for direct egress. Numeric literals enter the planner directly.
 
 Startup route/source selection is cached once. Runtime work is
 connection-setup-only: fixed atomic loads in ordinary plans, periodic
@@ -186,16 +186,15 @@ socket and one pre-bind `IPV6_V6ONLY` IPv6 socket.
 
 ## Shared DNS resolution
 
-One process-lifetime resolver (`src/server/dns.rs`) fronts every
-connector-side lookup: routing `domainStrategy` decisions, direct outbound
-dials, REALITY cover targets, and SOCKS5/NXR/Handoff server names. Numeric
-literals never enter it. Two backends sit behind one front end:
+Each node shares one process-lifetime resolver (`src/server/dns.rs`) across
+`routing.strategy`, direct TCP and UDP egress, REALITY cover targets and
+SOCKS5/NXR/Handoff server names. Routing queries it only when an IP condition
+can affect the decision. See [ADR 0081](../adr/0081-resolve-destinations-at-egress.md).
 
 - **system** (default, `dns.servers: ["system"]`): the operating-system
   resolver (getaddrinfo) on the bounded blocking pool. Because getaddrinfo
-  exposes no TTLs, dynamic answers are never cached in this mode — only
-  singleflight coalescing, the absolute timeout, and admission governance
-  apply.
+  exposes no TTLs, reuse of completed dynamic answers is limited to the
+  `systemReuseMs` window.
 - **upstream list**: the built-in DNS protocol resolver (hickory, plain UDP
   with TCP fallback) against the configured servers, bootstrapping hostname
   entries once through the system resolver at startup. Cached positive and
@@ -245,7 +244,7 @@ registration per progress step, no hot-path logging.
 | REALITY auth | conn task | ClientHello + target buffers; one contiguous server-flight wire buffer | handshake/crypto CAS permits, replay cache shard locks | 1–3 reads, flight write | hello/ALPN parse borrowed; transcript tail sealed directly |
 | fallback | conn task | prefix vecs (bounded) | fallback CAS, FD CAS ×2, connect | connect, prefix write, then relay | prefix writes only |
 | VLESS request | conn task | 533 B initial buffer; grows only for coalesced payload; accepted domain owned once | 0 | TLS records | Addons/domain/prefetch parsed borrowed |
-| routing | conn task | 0 no-DNS hit path | one UUID lookup; group policy shared by Arc | optional bounded DNS (spawn_blocking, 1 semaphore slot held till op ends) | 0 |
+| routing | conn task | 0 no-DNS hit path | one UUID lookup; group policy shared by Arc | optional bounded lookup through the shared resolver | 0 |
 | outbound connect | conn task | one bounded address plan; numeric/single family skips DNS and task spawning | one tag lookup; warm checkout or 1 FD CAS/candidate; lock-free rate + concurrency CAS | checkout or connect | 0 |
 | Vision framed uplink | direction task | socket buffer once (grow-only) | 0 in loop | 1 read/refill (≤64 KiB), 1 write/record | AEAD open in place; borrowed Vision decode (0) |
 | Vision framed downlink | direction task | socket buffer once | 0 in loop | 1 read/refill, 1 write per packed record set | AEAD seal in place; Vision frames packed |
@@ -537,10 +536,12 @@ is no mid-session migration and no request replay. See
 
 UDP destinations from the client SOCKS5 **UDP ASSOCIATE** path use **XUDP**
 (VLESS Mux `0x03` inside Vision) on the same committed LINE. Server egress is
-**Direct**, **NXR**, or **Handoff**
-([ADR 0060](../adr/0060-xudp-over-nxr-and-handoff.md); Handoff carries datagrams over the native UDP channel of [ADR 0069](../adr/0069-native-udp-channel-for-handoff-xudp.md), with every routing decision on LINE); Block fails closed and
-there is no silent Direct fallback. See
-[XUDP and Vision UDP/443](development/xudp.md).
+**Direct**, **NXR**, or **Handoff**. LINE owns routing and authorizes every
+destination change. [NXR](../adr/0060-xudp-over-nxr-and-handoff.md) resolves
+names within the LANDING association. [Handoff](../adr/0069-native-udp-channel-for-handoff-xudp.md)
+keeps pending DNS work bounded per listener and session so the shared UDP
+listener continues serving other sessions. Neither path falls back to Direct.
+See [XUDP and Vision UDP/443](development/xudp.md).
 
 An XUDP association owns its GlobalID lease from pending open through teardown.
 Failure and cancellation release the lease automatically; concurrent

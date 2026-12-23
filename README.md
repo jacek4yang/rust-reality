@@ -59,6 +59,9 @@ Xray-compatible client
   [client configuration](docs/en/configuration/client.md).
 - The unified client carries SOCKS5 UDP ASSOCIATE as XUDP over Direct, NXR, and Handoff.
   This is not native QUIC, and it is not a measured speedup.
+- [Destination DNS](docs/en/configuration/dns-and-network.md#routing-and-dns)
+  follows the exit for TCP and XUDP. LINE resolves for Direct, and LANDING
+  resolves for NXR and Handoff. IP routing rules can still require a LINE lookup.
 - Authenticated REALITY setup uses a validated prebuilt cover profile when an
   exact conservative ClientHello class is ready, otherwise a warm live-cover
   TCP socket and then the ordinary cold live-cover path. Unauthenticated,

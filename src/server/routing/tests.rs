@@ -138,6 +138,75 @@ fn table() -> RoutingTable {
     table_with_global_ip("10.0.0.0/8")
 }
 
+#[tokio::test]
+async fn only_ip_rules_that_can_change_the_route_trigger_dns() {
+    let destination = Destination::new(Address::Domain("name.test".into()), 443);
+    let domain = RouteRule {
+        domain: Some(vec!["name.test".into()]),
+        outbound: "landing".into(),
+        ..RouteRule::default()
+    };
+    let ip = RouteRule {
+        ip: Some(vec!["192.0.2.0/24".into()]),
+        outbound: "block".into(),
+        ..RouteRule::default()
+    };
+    let unrelated = RouteRule {
+        port: Some(vec!["80".into()]),
+        ..ip.clone()
+    };
+    use DomainStrategy::{ResolveIfNoMatch, ResolveOnDemand};
+    for (rules, strategy, expected, queries) in [
+        (vec![unrelated.clone()], ResolveIfNoMatch, "landing", 0),
+        (vec![unrelated], ResolveOnDemand, "landing", 0),
+        (
+            vec![domain.clone(), ip.clone()],
+            ResolveOnDemand,
+            "landing",
+            0,
+        ),
+        (
+            vec![ip.clone(), domain.clone()],
+            ResolveIfNoMatch,
+            "landing",
+            0,
+        ),
+        (vec![ip.clone(), domain], ResolveOnDemand, "block", 1),
+        (vec![ip], ResolveIfNoMatch, "block", 1),
+    ] {
+        let mut table = RoutingTable::compile(
+            &RoutingConfig {
+                default: "landing".into(),
+                strategy: Some(strategy),
+                rules: Some(rules),
+                policies: None,
+            },
+            &[UserConfig {
+                id: USER.into(),
+                short_ids: vec![],
+                policy: None,
+                label: None,
+            }],
+            Arc::new(EmptyAssetMatcher),
+            tiny_dns_governor(1),
+        )
+        .unwrap();
+        table.dns = DnsResolver::with_test_lookup(tiny_dns_governor(1), || Ok(one_addr()));
+        let route = table
+            .select_with_dns(
+                USER_ID,
+                "entry",
+                &destination,
+                strategy,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.decision().outbound(), expected);
+        assert_eq!(table.dns.metrics().upstream_queries, queries);
+    }
+}
+
 fn table_with_global_ip(ip_matcher: &str) -> RoutingTable {
     RoutingTable::compile(
         &RoutingConfig {
@@ -179,7 +248,25 @@ fn table_with_global_ip(ip_matcher: &str) -> RoutingTable {
 
 use std::net::{IpAddr, SocketAddr};
 
-use super::resolve_domain_with;
+use super::DnsResolver;
+
+async fn resolve_domain_with<F, I>(
+    governor: &ResourceGovernor,
+    lookup: F,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, RouteResolutionError>
+where
+    F: FnOnce() -> io::Result<I> + Send + 'static,
+    I: IntoIterator<Item = SocketAddr> + Send + 'static,
+{
+    let resolver = DnsResolver::with_test_lookup(governor.clone(), lookup);
+    resolve_domain(
+        &resolver,
+        &Destination::new(Address::Domain("pool.test".into()), 443),
+        timeout,
+    )
+    .await
+}
 use crate::runtime::ResourceGovernor;
 
 fn tiny_dns_governor(permits: u32) -> ResourceGovernor {
@@ -211,16 +298,20 @@ async fn numeric_domain_resolves_without_the_blocking_pool() {
     use crate::protocol::vless::{Address, Destination};
 
     // Zero DNS permits: any blocking-pool resolution would be denied.
-    let governor = tiny_dns_governor(0);
+    let resolver = DnsResolver::system(
+        tiny_dns_governor(0),
+        Duration::from_secs(1),
+        &Default::default(),
+    );
 
     let literal = Destination::new(Address::Domain("192.0.2.1".to_owned()), 443);
-    let resolved = resolve_domain(&governor, &literal, Duration::from_secs(1))
+    let resolved = resolve_domain(&resolver, &literal, Duration::from_secs(1))
         .await
         .expect("numeric literal must resolve without the DNS pool");
     assert_eq!(resolved, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);
 
     let hostname = Destination::new(Address::Domain("example.com".to_owned()), 443);
-    let error = resolve_domain(&governor, &hostname, Duration::from_secs(1))
+    let error = resolve_domain(&resolver, &hostname, Duration::from_secs(1))
         .await
         .expect_err("hostname must still require the bounded DNS pool");
     assert!(
@@ -806,7 +897,7 @@ async fn naive_ip_if_non_match(
     if first.scope() != RouteScope::DefaultOutbound {
         return Ok(ResolvedRoute::new(first, Vec::new()));
     }
-    let resolved_ips = resolve_domain(&table.dns_governor, destination, timeout).await?;
+    let resolved_ips = resolve_domain(&table.dns, destination, timeout).await?;
     let resolved = RouteContext {
         user_id,
         inbound_tag,

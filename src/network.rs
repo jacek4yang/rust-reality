@@ -498,6 +498,10 @@ impl ConnectionPlanner {
         }
     }
 
+    pub(crate) const fn policy(&self) -> DialPolicy {
+        self.config.mode
+    }
+
     /// Returns the configured fallback delay.
     #[must_use]
     pub const fn fallback_delay(&self) -> Duration {

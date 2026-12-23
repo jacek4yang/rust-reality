@@ -51,10 +51,8 @@ Xray-compatible client
   WebSocket, QUIC, and non-Vision flows are not supported on the public
   inbound. UDP destinations are carried through **XUDP** (VLESS Mux
   `0x03` / `v1.mux.cool:666`) over the Vision stream for **Direct**, **NXR**,
-  and **Handoff** egress
-  ([ADR 0060](../adr/0060-xudp-over-nxr-and-handoff.md); Handoff carries datagrams over the native UDP channel of [ADR 0069](../adr/0069-native-udp-channel-for-handoff-xudp.md), with every routing decision on LINE); see
-  [development/xudp.md](development/xudp.md). NXR and Handoff authorize as
-  themselves and must never silently become Direct; Block fails closed.
+  and **Handoff** egress. LINE authorizes each new or changed destination.
+  Block fails closed. NXR and Handoff never fall back to Direct.
 
 The public stack is wire-compatible with Xray-core clients; the compatibility
 gate is described in [benchmarks.md](benchmarks.md).
@@ -69,7 +67,21 @@ gate is described in [benchmarks.md](benchmarks.md).
   method negotiation, authentication, and CONNECT remain per-flow.
 - **block**: refuse the connection. Built in, and never declared.
 - **NXR**: forwards the flow to a landing node (below).
-- **Handoff**: transfers the whole session to a landing node (below).
+- **Handoff** transfers TCP sessions to LANDING and uses a separate UDP channel for XUDP.
+
+## XUDP between LINE and LANDING
+
+The public XUDP framing stays unchanged. On the internal hop,
+[NXR](../adr/0060-xudp-over-nxr-and-handoff.md) can carry a domain in the
+authenticated UDP OPEN or in a datagram frame that changes the target.
+[Handoff](../adr/0069-native-udp-channel-for-handoff-xudp.md) carries the name
+inside authenticated DATA. Address type `2` precedes a one-byte length, the
+name (1–253 bytes), a big-endian port and the payload. Types `4` and `6`
+retain their IPv4 and IPv6 encodings.
+
+LANDING resolves the name with its own DNS and returns replies with their
+actual source IP and port. See [ADR 0081](../adr/0081-resolve-destinations-at-egress.md)
+and [XUDP and Vision UDP/443](development/xudp.md).
 
 ## NXR: the internal line-to-landing hop
 
@@ -81,7 +93,7 @@ and an HMAC under an independent 32-byte pre-shared key. The landing node
 checks structure, time window, HMAC, and a bounded nonce replay cache before
 any DNS resolution or destination connection; failure is a silent close.
 
-After that one-time authenticated request, NXR switches permanently to raw
+After that one-time authenticated TCP request, NXR switches permanently to raw
 bidirectional bytes with half-close: there is no TLS, REALITY, AEAD,
 certificate, multiplexing, persistent framing, or
 post-authentication encryption. The NXR listener must be firewall-restricted
@@ -98,7 +110,7 @@ HMAC; no logical flow is retried after the complete request write.
 
 ## Handoff: the internal session-transfer hop
 
-Handoff is an internal session transfer, not a public protocol. After REALITY
+TCP Handoff is an internal session transfer. After REALITY
 authentication, VLESS decode, and routing, the line node transfers the whole
 session, including current traffic secrets, sequence numbers, an owed KeyUpdate
 response, and pending bytes, to a landing node in one sealed, replay-protected

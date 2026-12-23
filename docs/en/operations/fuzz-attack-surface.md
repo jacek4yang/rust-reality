@@ -20,12 +20,14 @@ are exercised by `wire_parsers`, including preservation of trailing payload.
 | Short-ID selection / owner index | inside REALITY auth, driven by parsed ClientHello | `wire_parsers` (partial: parse only; auth needs valid signatures) |
 | NXR header length pre-parse | `nxr::request_len_from_header` | `wire_parsers` |
 | NXR authenticated request decode | `nxr::decode_authenticated_request` | `wire_parsers` (raw) + `nxr_round_trip` (structured encode→decode + bitflip-must-fail) |
+| NXR UDP datagram frames, including domain rewrites | `nxr_udp::decode_frame`, `nxr_udp::fuzz_decode_frame` | `nxr_udp_frames` |
 | Vision decoder, single-shot | `VisionDecoder::decode` | `vision_decoder` |
 | Vision decoder transitions (fragmented headers/UUID/padding, End/Direct mode switches) | `VisionDecoder::decode` + `VisionEncoder` round trip | `vision_transitions` (structured encode→fragmented-decode equality + terminal-mode oracle) |
 | Handoff message header pre-parse | `handoff::message_len_from_header` | `handoff_header` |
 | Handoff continuation blob decode | `handoff::fuzz_decode_blob` | `handoff_blob` |
 | Handoff authenticated transfer open | `handoff::open_transfer` | `handoff_open_transfer` |
 | Handoff continuation reconstruction | `seal_transfer`→`open_transfer` field equality + corruption rejection | `handoff_round_trip` |
+| Handoff UDP OPEN, IP and domain DATA, fragmentation and replay | `accept_open`, `decode_data`, `UdpChannel::open`, `Reassembler::insert` | `handoff_udp_packets` |
 | Cover ServerHello flight parsing | `tls13::fuzz_cover_flight` (read_target_server_flight driver) | `cover_flight` |
 | TLS 1.3 record open/seal | `Tls13RecordLayer::seal_into` / `open_in_place` | `tls13_record` (per-suite round trip + truncation/coalescing/bitflip rejection) |
 | TLS 1.3 post-handshake KeyUpdate reconstruction and record-boundary enforcement | `tls13::fuzz_key_update_fragments` | `key_update` |
