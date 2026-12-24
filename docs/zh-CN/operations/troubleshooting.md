@@ -196,7 +196,12 @@ nc -vz 10.0.0.2 7443
 核对两端 `quicPort` 和当前 PSK，检查该端口的 UDP 防火墙规则。XUDP 使用独立端口，
 即使 XUDP 可用，也需要单独验证 QUIC 的连通性。
 
-尝试建立多个新会话。QUIC 握手期间或没有可用的健康流时，LINE 会选 TCP。
+在 LINE 临时把 `log.level` 设为 `debug` 并重载。建立并关闭多个 Handoff TCP 会话，
+查看对应的 `connection_completed` 事件。`handoff_transport` 标明实际使用的
+传输方式，值为 `tcp` 或 `quic`。其他会话省略该字段。`relay_backend` 描述数据
+复制方式。测试后恢复原日志级别并重载。
+
+QUIC 握手期间或没有可用的健康流时，LINE 会选 TCP。
 已建立的 QUIC 流如果失败，需要客户端重连。LINE 不会在 TCP 上重放已经写完的转移消息。
 详见 [Handoff](../configuration/handoff.md#通过-quic-流承载-tcp-会话)。
 

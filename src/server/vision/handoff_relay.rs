@@ -24,7 +24,7 @@ use super::abort::{PendingHandoffWriter, QuicTcpPeer, SocketAbortGuard};
 use super::error::VisionSessionError;
 use super::handoff_resume::reunite_handoff_client;
 use super::request::AcceptedVisionRequest;
-use super::stats::VisionRelayStats;
+use super::stats::{HandoffCompletion, VisionRelayStats};
 
 impl VisionHandler {
     /// Transfers one session at the Vision boundary and relays both raw
@@ -110,25 +110,29 @@ impl VisionHandler {
             (transferred, server_sequence)
         };
         let client_write_half = client_writer.release();
-        let outcome = match transferred {
+        let (outcome, handoff) = match transferred {
             HandoffCarrier::Tcp(stream, permit) => {
                 // The socket closes before its descriptor permit is released.
                 let _permit = permit;
-                self.relay_handoff_tcp(
-                    client_read_half,
-                    client_write_half,
-                    stream,
-                    line.first_byte_timeout(),
-                )
-                .await?
+                let outcome = self
+                    .relay_handoff_tcp(
+                        client_read_half,
+                        client_write_half,
+                        stream,
+                        line.first_byte_timeout(),
+                    )
+                    .await?;
+                (outcome, HandoffCompletion::Tcp(server_sequence))
             }
             HandoffCarrier::Quic(stream) => {
                 let client = client_read_half
                     .reunite(client_write_half)
                     .map_err(|_| VisionSessionError::HandoffLine(HandoffLineError::Reunite))?;
-                self.relay_handoff_quic(client, stream, line.first_byte_timeout())
+                let outcome = self
+                    .relay_handoff_quic(client, stream, line.first_byte_timeout())
                     .await
-                    .map_err(VisionSessionError::HandoffLine)?
+                    .map_err(VisionSessionError::HandoffLine)?;
+                (outcome, HandoffCompletion::Quic(server_sequence))
             }
         };
         // Backstop for the first-byte probe above: a completed relay that
@@ -144,7 +148,7 @@ impl VisionHandler {
             uplink_bytes: outcome.inbound_to_outbound(),
             downlink_bytes: outcome.outbound_to_inbound(),
             relay_backend: Some(outcome.backend()),
-            handoff_server_sequence: Some(server_sequence),
+            handoff: Some(handoff),
             pipe_capacity_downgraded: outcome.pipe_downgrade().is_some(),
             ..VisionRelayStats::default()
         })
@@ -235,6 +239,7 @@ impl VisionHandler {
             .relay_quic(&mut client.socket, &mut stream, first, self.io_timeout)
             .await
             .map_err(HandoffLineError::Relay)?;
+        stream.record_downlink(outcome.outbound_to_inbound());
         stream
             .complete(RelayDirection::Uplink, self.io_timeout)
             .await

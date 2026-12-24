@@ -164,6 +164,13 @@ the native XUDP channel on UDP 7443 stay unchanged.
    detect a new UDP outage. Sessions assigned to QUIC before detection can
    still fail.
 
+When the connection goes idle, LINE compares QUIC payload bytes received
+with ciphertext delivered to clients. If at least 128 KiB arrived and the
+extra bytes exceed 25% of the delivered volume, new sessions prefer TCP for
+five seconds. This protects later sessions. It cannot cap an ongoing
+download or count lost packets. Idle QUIC connections send small keepalives
+and are normally released after ten seconds without active streams.
+
 Each QUIC stream carries one Handoff session. LANDING applies its current
 HND1 credentials to each new stream and shares the replay cache with all
 TCP listeners. If a QUIC write provably stopped short of a complete HND1

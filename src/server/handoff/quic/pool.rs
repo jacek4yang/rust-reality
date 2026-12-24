@@ -3,7 +3,10 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -47,6 +50,7 @@ struct State {
 struct Session {
     connection: Connection,
     slots: Arc<Semaphore>,
+    delivered: Arc<AtomicU64>,
     last_use: Instant,
     health: Health,
 }
@@ -55,6 +59,7 @@ struct Session {
 struct Health {
     observed: Instant,
     acknowledgements: u64,
+    received: u64,
     sent: u64,
     lost: u64,
     hold_until: Option<Instant>,
@@ -65,6 +70,7 @@ impl Health {
         Self {
             observed: now,
             acknowledgements: stats.frame_rx.acks,
+            received: stats.udp_rx.bytes,
             sent: stats.path.sent_packets,
             lost: stats.path.lost_packets,
             hold_until: None,
@@ -85,6 +91,18 @@ impl Health {
             if lost >= 4 && lost.saturating_mul(10) >= sent {
                 self.hold_until = Some(now + BACKOFF);
             }
+        }
+    }
+
+    // LINE cannot see the sender's loss counters on the reverse path.
+    // Compare whole batches between idle points so concurrent streams and
+    // buffered data never masquerade as retransmits. Exclude small bursts,
+    // where control packets and keepalives dominate the ratio.
+    fn drained(&mut self, received: u64, delivered: u64, now: Instant) {
+        let wire = received.saturating_sub(self.received);
+        self.received = received;
+        if wire >= 128 * 1024 && wire > delivered.saturating_add(delivered / 4) {
+            self.hold_until = Some(now + BACKOFF);
         }
     }
 
@@ -167,8 +185,9 @@ impl Pool {
             let permit = session.slots.clone().try_acquire_owned().ok()?;
             let (send, recv) = conn.open_bi().now_or_never()?.ok()?;
             session.last_use = now;
+            let delivered = Arc::clone(&session.delivered);
             state.failures = 0;
-            return Some(QuicStream::new(send, recv).with_permit(permit));
+            return Some(QuicStream::new(send, recv).with_permit(permit, delivered));
         }
         if state.task.is_some()
             || state.retry.is_some_and(|t| now < t)
@@ -242,6 +261,7 @@ impl Pool {
                 health: Health::new(&connection.stats(), now),
                 connection: connection.clone(),
                 slots: Arc::new(Semaphore::new(STREAMS as usize)),
+                delivered: Arc::default(),
                 last_use: now,
             });
         }
@@ -276,7 +296,12 @@ impl Pool {
                 }
                 return;
             }
-            session.health.observe(&connection.stats(), now);
+            let stats = connection.stats();
+            session.health.observe(&stats, now.min(check));
+            if idle {
+                let delivered = session.delivered.swap(0, Ordering::Relaxed);
+                session.health.drained(stats.udp_rx.bytes, delivered, now);
+            }
             check = now + SAMPLE;
         }
     }

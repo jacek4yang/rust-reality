@@ -106,3 +106,21 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     assert_eq!(state.failures, 1);
     assert!(state.task.is_none());
 }
+
+#[test]
+fn downlink_overhead_uses_deltas_and_exempts_small_control_bursts() {
+    let now = Instant::now();
+    let mut stats = ConnectionStats::default();
+    stats.udp_rx.bytes = 3_000;
+    let mut health = Health::new(&stats, now);
+    let rtt = Duration::from_millis(100);
+    health.drained(7_000, 0, now);
+    assert!(health.usable(rtt, now, None));
+    health.drained(1_257_000, 1_000_000, now);
+    assert!(health.usable(rtt, now, None));
+    health.drained(2_507_001, 1_000_000, now);
+    assert!(!health.usable(rtt, now, None));
+    stats.frame_rx.acks += 1;
+    health.observe(&stats, now + BACKOFF);
+    assert!(health.usable(rtt, now + BACKOFF, None));
+}

@@ -22,8 +22,8 @@ fn transport(server: bool) -> Arc<TransportConfig> {
     config
         // A burst can arrive hundreds of packets out of order. Give those
         // packets time to arrive before retransmitting most of a window.
-        .packet_threshold(768)
-        .time_threshold(2.25)
+        .packet_threshold(512)
+        .time_threshold(1.75)
         .ack_frequency_config(Some(ack))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .max_concurrent_bidi_streams(VarInt::from_u32(if server { STREAMS } else { 0 }))

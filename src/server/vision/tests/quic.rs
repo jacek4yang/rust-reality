@@ -47,6 +47,9 @@ async fn direct_preserves_prefetch_pending_half_close_and_first_chunk_counts() {
         let hello = record(22, &server_hello(0x1301, true));
         let application = record(23, b"application");
         let framed = [hello, application].concat();
+        let delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let outbound = outbound.with_permit(permit, Arc::clone(&delivered));
         let forward = handler.relay_handoff_quic(socket, outbound, TEST_TIMEOUT);
         let resume = async {
             let (recv, send) = inbound.halves();
@@ -112,6 +115,10 @@ async fn direct_preserves_prefetch_pending_half_close_and_first_chunk_counts() {
         assert_eq!(forwarded.inbound_to_outbound(), 3);
         assert_eq!(forwarded.outbound_to_inbound(), length_u64(wire_len));
         assert_eq!(resumed.uplink_bytes(), length_u64(up));
+        assert_eq!(
+            delivered.load(std::sync::atomic::Ordering::Relaxed),
+            forwarded.outbound_to_inbound()
+        );
         assert_eq!(resumed.downlink_bytes(), length_u64(down));
         assert_eq!(resumed.uplink_backend(), Some(RelayBackend::Buffered));
         assert_eq!(resumed.downlink_backend(), Some(RelayBackend::Buffered));
@@ -136,7 +143,11 @@ async fn rejected_or_cancelled_probe_resets_only_its_stream_and_client() {
             } else {
                 TEST_TIMEOUT
             };
-            let probe = handler.relay_handoff_quic(socket, stream.with_permit(permit), deadline);
+            let probe = handler.relay_handoff_quic(
+                socket,
+                stream.with_permit(permit, Arc::default()),
+                deadline,
+            );
             if case == "cancel" {
                 assert!(timeout(Duration::from_millis(20), probe).await.is_err());
             } else {
@@ -293,7 +304,7 @@ async fn pending_completion_is_bounded_and_releases_the_stream_slot() {
         // Leave the send side open to keep Quinn's stopped() pending without
         // depending on a packet drop or racing localhost acknowledgements.
         let error = stream
-            .with_permit(permit)
+            .with_permit(permit, Arc::default())
             .complete(RelayDirection::Uplink, Duration::from_millis(20))
             .await
             .expect_err("missing acknowledgement must time out");

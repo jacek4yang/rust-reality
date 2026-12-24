@@ -1,6 +1,13 @@
 //! One bidirectional stream carries exactly one Handoff session.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::sync::OwnedSemaphorePermit;
@@ -15,7 +22,7 @@ pub(crate) struct QuicStream {
     recv: RecvStream,
     completed: bool,
     // The LINE admission slot outlives both stream handles.
-    _permit: Option<OwnedSemaphorePermit>,
+    line: Option<(OwnedSemaphorePermit, Arc<AtomicU64>)>,
 }
 
 impl QuicStream {
@@ -24,14 +31,25 @@ impl QuicStream {
             send,
             recv,
             completed: false,
-            _permit: None,
+            line: None,
         }
     }
 
     #[must_use]
-    pub(crate) fn with_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
-        self._permit = Some(permit);
+    pub(crate) fn with_permit(
+        mut self,
+        permit: OwnedSemaphorePermit,
+        delivered: Arc<AtomicU64>,
+    ) -> Self {
+        self.line = Some((permit, delivered));
         self
+    }
+
+    /// Report only once per relay, before the admission slot is returned.
+    pub(crate) fn record_downlink(&self, bytes: u64) {
+        if let Some((_, delivered)) = &self.line {
+            delivered.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn sender(&mut self) -> &mut SendStream {

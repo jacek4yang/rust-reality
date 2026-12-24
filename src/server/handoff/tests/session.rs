@@ -969,3 +969,63 @@ async fn listen_only_handoff_landing_outage_recovers_when_listener_returns() {
         .expect("Handoff recovery exchange must not time out");
     landing.expect("recovered landing must consume the new transfer");
 }
+
+#[tokio::test]
+async fn a_single_line_uses_cold_tcp_then_concurrent_quic_then_tcp_after_close() {
+    use crate::{server::handoff::quic::server_endpoint, transport::QuicStream};
+
+    timeout(Duration::from_secs(10), async {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let budget = FdBudget::new(128);
+        let server = server_endpoint(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            &PSK,
+            budget.try_acquire(1).unwrap(),
+        )
+        .unwrap();
+        let line = handoff_vision_handler_on(
+            tcp.local_addr().unwrap(),
+            false,
+            budget,
+            Some(server.local_addr().unwrap().port()),
+        );
+        let handler = test_landing_handler();
+
+        // Each exchange accepts only the expected carrier. A silent fallback
+        // during the multiplexed phase would leave the TCP socket unserved.
+        // Each simulated session includes both nodes, the client and the
+        // origin. Keep concurrent fixtures off the test thread's stack.
+        let ((), peer) = tokio::join!(
+            Box::pin(exchange_vision(
+                false,
+                &line,
+                accept_tcp(&tcp, &handler),
+                "tcp"
+            )),
+            async { server.accept().await.unwrap().await.unwrap() },
+        );
+        let accept_quic = || async {
+            let (send, recv) = peer.accept_bi().await.map_err(io::Error::other)?;
+            handler
+                .handle_quic(QuicStream::new(send, recv))
+                .await
+                .map_err(io::Error::other)
+        };
+        tokio::join!(
+            Box::pin(exchange_vision(false, &line, accept_quic(), "quic")),
+            Box::pin(exchange_vision(true, &line, accept_quic(), "quic")),
+        );
+        peer.close(0u32.into(), b"retire");
+        server.wait_idle().await;
+        Box::pin(exchange_vision(
+            true,
+            &line,
+            accept_tcp(&tcp, &handler),
+            "tcp",
+        ))
+        .await;
+        assert_eq!(handler.replay.entry_count(), 4);
+    })
+    .await
+    .expect("carrier transitions must remain bounded");
+}

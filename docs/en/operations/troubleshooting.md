@@ -211,9 +211,15 @@ in LANDING startup logs, compare `quicPort` and the active PSK on both
 nodes, and check the UDP firewall rule for that port. XUDP uses its own
 port. A working XUDP channel does not establish QUIC reachability.
 
-Try several new sessions. LINE uses TCP during QUIC setup or when a healthy
-stream is unavailable. If an established QUIC stream fails, reconnect the
-client. LINE cannot replay a completed transfer on TCP. See
+Temporarily set `log.level` to `debug` on LINE and reload. Open and close
+several Handoff TCP sessions, then inspect their `connection_completed` events.
+`handoff_transport` reports the transport actually used, `tcp` or `quic`.
+Other sessions omit the field. `relay_backend` describes how bytes moved.
+Restore the previous log level and reload after testing.
+
+LINE uses TCP during QUIC setup or when a healthy stream is unavailable.
+If an established QUIC stream fails, reconnect the client. LINE cannot
+replay a completed transfer on TCP. See
 [Handoff](../configuration/handoff.md#optional-quic-streams-for-tcp).
 
 ### After a key rotation

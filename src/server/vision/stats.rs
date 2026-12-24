@@ -5,6 +5,14 @@
 
 use crate::transport::{RelayBackend, RelayOutcome};
 
+/// The actual LINE carrier and the exported server record sequence are
+/// present together only when a distributed Handoff TCP session completes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HandoffCompletion {
+    Tcp(u64),
+    Quic(u64),
+}
+
 /// Counts and direct-transition results from one Vision relay.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VisionRelayStats {
@@ -19,7 +27,7 @@ pub struct VisionRelayStats {
     pub(super) downlink_backend: Option<RelayBackend>,
     pub(super) uplink_handoff_delay_us: u64,
     pub(super) downlink_handoff_delay_us: u64,
-    pub(super) handoff_server_sequence: Option<u64>,
+    pub(super) handoff: Option<HandoffCompletion>,
     pub(super) pipe_capacity_downgraded: bool,
 }
 
@@ -94,7 +102,22 @@ impl VisionRelayStats {
     /// session used the distributed Handoff path.
     #[must_use]
     pub const fn handoff_server_sequence(self) -> Option<u64> {
-        self.handoff_server_sequence
+        match self.handoff {
+            Some(HandoffCompletion::Tcp(sequence) | HandoffCompletion::Quic(sequence)) => {
+                Some(sequence)
+            }
+            None => None,
+        }
+    }
+
+    /// The LINE to LANDING transport that carried the completed session.
+    #[must_use]
+    pub(crate) const fn handoff_transport(self) -> Option<&'static str> {
+        match self.handoff {
+            Some(HandoffCompletion::Tcp(_)) => Some("tcp"),
+            Some(HandoffCompletion::Quic(_)) => Some("quic"),
+            None => None,
+        }
     }
 
     /// Returns whether a raw-relay backend was granted less pipe capacity
@@ -178,7 +201,7 @@ pub(super) fn session_stats(uplink: DirectionStats, downlink: DirectionStats) ->
         downlink_backend: downlink.backend.or(pair_backend),
         uplink_handoff_delay_us: uplink.handoff_delay_us,
         downlink_handoff_delay_us: downlink.handoff_delay_us,
-        handoff_server_sequence: None,
+        handoff: None,
         pipe_capacity_downgraded: handed_off.and_then(RelayOutcome::pipe_downgrade).is_some()
             || uplink.pipe_downgrade
             || downlink.pipe_downgrade,
@@ -195,4 +218,20 @@ pub(super) fn session_stats(uplink: DirectionStats, downlink: DirectionStats) ->
 pub(super) struct BoundaryBytes {
     pub(super) total: u64,
     pub(super) direct_at: u64,
+}
+
+#[test]
+fn handoff_completion_keeps_transport_and_exported_sequence_together() {
+    for (handoff, transport, sequence) in [
+        (None, None, None),
+        (Some(HandoffCompletion::Tcp(0)), Some("tcp"), Some(0)),
+        (Some(HandoffCompletion::Quic(1)), Some("quic"), Some(1)),
+    ] {
+        let stats = VisionRelayStats {
+            handoff,
+            ..VisionRelayStats::default()
+        };
+        assert_eq!(stats.handoff_transport(), transport);
+        assert_eq!(stats.handoff_server_sequence(), sequence);
+    }
 }

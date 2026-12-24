@@ -217,6 +217,15 @@ fn handoff_vision_handler_with_warm(
     warm: bool,
     budget: FdBudget,
 ) -> VisionHandler {
+    handoff_vision_handler_on(landing_address, warm, budget, None)
+}
+
+fn handoff_vision_handler_on(
+    landing_address: std::net::SocketAddr,
+    warm: bool,
+    budget: FdBudget,
+    quic_port: Option<u16>,
+) -> VisionHandler {
     let policy = WarmConnectionPolicy {
         min_ready: 1,
         max_ready: 1,
@@ -234,7 +243,7 @@ fn handoff_vision_handler_with_warm(
             "handoff".to_owned(),
             OutboundConfig::Handoff(HandoffOutboundConfig {
                 udp_port: None,
-                quic_port: None,
+                quic_port,
                 udp_mtu: None,
                 address: landing_address.ip().to_string(),
                 port: landing_address.port(),
@@ -299,16 +308,36 @@ async fn run_shared_landing_session(
     landing_listener: Arc<TcpListener>,
     landing_handler: HandoffLandingHandler,
 ) {
+    let line = handoff_vision_handler(landing_listener.local_addr().unwrap());
+    exchange_vision(
+        consume_cover_shaped_fake_ticket,
+        &line,
+        accept_tcp(&landing_listener, &landing_handler),
+        "tcp",
+    )
+    .await;
+}
+
+async fn accept_tcp(
+    listener: &TcpListener,
+    handler: &HandoffLandingHandler,
+) -> io::Result<crate::transport::RelayStats> {
+    let (stream, _) = listener.accept().await?;
+    handler.handle(stream).await.map_err(io::Error::other)
+}
+
+async fn exchange_vision(
+    consume_cover_shaped_fake_ticket: bool,
+    line_handler: &VisionHandler,
+    landing: impl Future<Output = io::Result<crate::transport::RelayStats>>,
+    expected_transport: &str,
+) {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("destination must bind");
     let destination_address = destination_listener
         .local_addr()
         .expect("destination address must exist");
-    let landing_address = landing_listener
-        .local_addr()
-        .expect("landing address must exist");
-    let line_handler = handoff_vision_handler(landing_address);
     let (mut client, server) = tcp_pair().await;
     let (established_tls, mut client_write_records, mut client_read_records) =
         if consume_cover_shaped_fake_ticket {
@@ -331,13 +360,6 @@ async fn run_shared_landing_session(
 
     let exchange = async {
         let line = line_handler.handle(established);
-        let landing = async {
-            let (stream, _) = landing_listener.accept().await?;
-            landing_handler
-                .handle(stream)
-                .await
-                .map_err(io::Error::other)
-        };
         let client_io = async {
             // One burst: the request record and a post-request raw-mode
             // record travel together, so LINE's reader may hold the second
@@ -416,6 +438,7 @@ async fn run_shared_landing_session(
         .await
         .expect("handoff exchange must not time out");
     let line_stats = line.expect("LINE handler must succeed");
+    assert_eq!(line_stats.handoff_transport(), Some(expected_transport));
     let landing_stats = landing.expect("LANDING handler must succeed");
 
     assert_eq!(
@@ -432,12 +455,12 @@ async fn run_shared_landing_session(
     assert_eq!(landing_stats.outbound_to_inbound_bytes(), 4);
     assert!(
         line_stats.downlink_bytes() > 0,
-        "LINE must report the raw downlink ciphertext it spliced: up={} down={}",
+        "LINE must report the raw downlink ciphertext it relayed: up={} down={}",
         line_stats.uplink_bytes(),
         line_stats.downlink_bytes()
     );
     // The whole client burst fit LINE's reader buffer, so it traveled
-    // inside the sealed continuation and the uplink splice legitimately
+    // inside the sealed continuation and the uplink relay legitimately
     // moved zero bytes.
 }
 

@@ -56,6 +56,13 @@ never make the first new request look healthy. Suppress repeated failed
 dials with capped exponential backoff. Release idle transports and stop
 speculation under pressure or on generation retirement.
 
+Observe the reverse path too. At an idle sample compare all received QUIC
+datagram payload bytes since the preceding idle sample with the client
+ciphertext forwarded for that batch. This avoids counting queued concurrent
+responses as waste. Expensive batches trigger a cooldown for new streams.
+Aborted responses may contribute to the difference. The measurement cannot
+include datagrams lost before they arrive or provide a hard traffic limit.
+
 Keep [ADR 0007](0007-adaptive-line-to-landing-warm-connections.md)'s
 irreversible complete-write boundary. A partial QUIC write permits exactly
 one fresh cold TCP attempt. After successful submission there is no second
