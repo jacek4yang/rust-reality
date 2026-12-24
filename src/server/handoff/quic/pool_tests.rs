@@ -43,7 +43,7 @@ async fn retry_is_bounded_and_continues_rotating_addresses() {
 }
 
 #[tokio::test]
-async fn checkout_is_nonblocking_limited_and_retirement_preserves_active_streams() {
+async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_active_streams() {
     let budget = FdBudget::new(16);
     let addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let server =
@@ -52,30 +52,34 @@ async fn checkout_is_nonblocking_limited_and_retirement_preserves_active_streams
     let host = Arc::from("127.0.0.1");
     let timeout = Duration::from_secs(3);
     let connector = DestinationConnector::new(timeout);
-    let checkout = || pool.checkout(&host, &connector, &budget, timeout, None);
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
     time::timeout(timeout, async {
         let pressure = budget.try_acquire(15).unwrap();
-        assert!(checkout().is_none());
+        assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
         pool.warm_after_bulk(&host, &connector, &budget, timeout);
         assert!(pool.lock().task.is_none());
         drop(pressure);
-        assert!(checkout().is_none());
+        assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
-        assert!(checkout().is_none());
+        assert!(checkout().await.is_none());
         let peer = server.accept().await.unwrap().await.unwrap();
         while pool.lock().session.is_none() {
             tokio::task::yield_now().await;
         }
         assert_eq!(budget.in_use(), 2);
         pool.warm_after_bulk(&host, &connector, &budget, timeout);
-        let mut streams: Vec<_> = (0..STREAMS).map(|_| checkout().unwrap()).collect();
-        assert!(checkout().is_none());
+        let mut streams: Vec<_> = futures_util::future::join_all((0..STREAMS).map(|_| checkout()))
+            .await
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        assert!(checkout().await.is_none());
         assert_eq!(budget.in_use(), 2);
         pool.retire();
         pool.warm_after_bulk(&host, &connector, &budget, timeout);
         assert!(pool.lock().task.is_none());
-        assert!(checkout().is_none());
+        assert!(checkout().await.is_none());
         streams[0].sender().write_all(b"active").await.unwrap();
         streams[0].sender().finish().unwrap();
         let (_, mut recv) = peer.accept_bi().await.unwrap();
@@ -94,9 +98,9 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     let timeout = Duration::from_millis(100);
     let connector = DestinationConnector::new(timeout);
     let budget = FdBudget::new(8);
-    let checkout = || pool.checkout(&host, &connector, &budget, timeout, None);
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
     for _ in 0..100 {
-        assert!(checkout().is_none());
+        assert!(checkout().await.is_none());
     }
     time::timeout(Duration::from_secs(3), async {
         sink.recv(&mut [0; 1500]).await.unwrap();
@@ -107,7 +111,7 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     })
     .await
     .unwrap();
-    assert!(checkout().is_none());
+    assert!(checkout().await.is_none());
     pool.warm_after_bulk(&host, &connector, &budget, timeout);
     let state = pool.lock();
     assert_eq!(state.failures, 1);
@@ -226,4 +230,153 @@ fn recovery_requires_two_ack_samples_and_never_overrides_loss() {
     assert!(!health.usable(Duration::from_millis(301), at, tcp));
     health.hold(at + BACKOFF);
     assert!(!health.usable(stats.path.rtt, at, tcp));
+}
+
+#[test]
+fn jitter_requires_a_wide_recent_spread_and_a_tcp_comparison() {
+    let start = Instant::now();
+    let tcp = Some(Duration::from_millis(100));
+    let mut stats = ConnectionStats::default();
+    stats.path.rtt = Duration::from_millis(100);
+    stats.path.min_rtt = Duration::from_millis(40);
+    let mut health = Health::new(&stats, start);
+    stats.frame_rx.acks += 1;
+    health.observe(&stats, start);
+    assert!(health.jittery(start, tcp));
+    assert!(!health.jittery(start, None));
+    assert!(!health.jittery(start, Some(Duration::from_millis(50))));
+    let later = start + BACKOFF * 2;
+    stats.frame_rx.acks += 1;
+    health.observe(&stats, later);
+    assert!(!health.jittery(later, tcp));
+    stats.path.rtt += Duration::from_millis(11);
+    stats.frame_rx.acks += 1;
+    health.observe(&stats, later);
+    assert!(health.jittery(later, tcp));
+
+    // A UDP-only latency step must not keep the connection on TCP for
+    // ten seconds after the actual path has recovered.
+    stats.path.min_rtt = Duration::from_millis(100);
+    stats.path.rtt = Duration::from_millis(500);
+    let mut step = Health::new(&stats, start);
+    stats.frame_rx.acks += 1;
+    step.observe(&stats, start);
+    assert!(!step.jittery(start, tcp));
+}
+
+#[tokio::test]
+async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_transfers() {
+    let budget = FdBudget::new(16);
+    let server = super::super::server_endpoint(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &[5; 32],
+        budget.try_acquire(1).unwrap(),
+    )
+    .unwrap();
+    let pool = Arc::new(Pool::new(server.local_addr().unwrap().port(), &[5; 32]).unwrap());
+    let host = Arc::from("127.0.0.1");
+    let timeout = Duration::from_secs(3);
+    let connector = DestinationConnector::new(timeout);
+    let checkout = || {
+        pool.checkout(
+            &host,
+            &connector,
+            &budget,
+            timeout,
+            (Some(Duration::from_millis(100)), true),
+        )
+    };
+    for _ in 0..3 {
+        assert!(checkout().await.is_none());
+    }
+    assert!(pool.lock().task.is_none());
+    pool.warm_after_bulk(&host, &connector, &budget, timeout);
+    let peer = time::timeout(timeout, async {
+        let peer = server.accept().await.unwrap().await.unwrap();
+        while pool.lock().session.is_none() {
+            tokio::task::yield_now().await;
+        }
+        peer
+    })
+    .await
+    .unwrap();
+    let (slots, _keep_open) = {
+        let state = pool.lock();
+        let session = state.session.as_ref().unwrap();
+        (session.slots.clone(), session.connection.clone())
+    };
+    // The first poll queues just a FIN, before the peer task can run.
+    let mut pending = Box::pin(checkout());
+    assert!(pending.as_mut().now_or_never().is_none());
+    assert_eq!(slots.available_permits(), STREAMS as usize - 1);
+    drop(pending);
+    assert_eq!(slots.available_permits(), STREAMS as usize);
+    let mut empty = time::timeout(timeout, peer.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(empty.read_to_end(0).await.unwrap().is_empty());
+
+    let mut pending = Box::pin(checkout());
+    assert!(pending.as_mut().now_or_never().is_none());
+    let pressure = budget.try_acquire(13).unwrap();
+    assert!(pending.await.is_none());
+    drop(pressure);
+    assert_eq!(slots.available_permits(), STREAMS as usize);
+    let mut pending = Box::pin(checkout());
+    assert!(pending.as_mut().now_or_never().is_none());
+    pool.retire();
+    assert!(pending.await.is_none());
+    assert_eq!(slots.available_permits(), STREAMS as usize);
+    for _ in 0..2 {
+        let mut empty = time::timeout(timeout, peer.accept_uni())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.read_to_end(0).await.unwrap().is_empty());
+    }
+    assert!(peer.accept_bi().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn a_late_fin_cannot_grant_a_stream_or_make_the_next_request_wait() {
+    let budget = FdBudget::new(16);
+    let (client, peer) = super::super::test_pair().await;
+    let host = Arc::from("127.0.0.1");
+    let timeout = Duration::from_secs(4);
+    let connector = DestinationConnector::new(timeout);
+    let pool = Arc::new(Pool::new(1, &[33; 32]).unwrap());
+    let driver = Pool::drive(Arc::downgrade(&pool), Some(client), &budget);
+    tokio::pin!(driver);
+    assert!(driver.as_mut().now_or_never().is_none());
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
+    time::pause();
+    let mut pending = Box::pin(checkout());
+    assert!(pending.as_mut().now_or_never().is_none());
+    time::advance(PROBE_LIMIT + Duration::from_millis(1)).await;
+    assert!(pending.await.is_none());
+    assert!(matches!(checkout().now_or_never(), Some(None)));
+    assert!(peer.accept_bi().now_or_never().is_none());
+    let state = pool.lock();
+    let session = state.session.as_ref().unwrap();
+    assert_eq!(session.slots.available_permits(), STREAMS as usize);
+}
+
+#[test]
+fn a_short_loss_sample_can_recover_sooner_but_never_cancels_a_longer_hold() {
+    let now = Instant::now();
+    let mut stats = ConnectionStats::default();
+    let mut health = Health::new(&stats, now);
+    stats.path.sent_packets = 31;
+    stats.path.lost_packets = 4;
+    health.observe(&stats, now);
+    assert_eq!(health.hold_until, Some(now + Duration::from_secs(1)));
+    stats.path.sent_packets += 32;
+    stats.path.lost_packets += 4;
+    health.observe(&stats, now);
+    assert_eq!(health.hold_until, Some(now + BACKOFF));
+    stats.path.sent_packets += 4;
+    stats.path.lost_packets += 4;
+    health.observe(&stats, now + SAMPLE);
+    assert_eq!(health.hold_until, Some(now + BACKOFF));
 }

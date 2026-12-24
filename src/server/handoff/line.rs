@@ -201,14 +201,18 @@ impl HandoffLine {
             let tcp = self
                 .pool
                 .as_ref()
-                .and_then(AdaptiveTcpPool::connect_latency);
-            if let Some(mut stream) = quic.checkout(
-                &self.address,
-                &self.connector,
-                fd_budget,
-                self.connect_timeout,
-                tcp,
-            ) {
+                .map(AdaptiveTcpPool::handoff_hint)
+                .unwrap_or_default();
+            if let Some(mut stream) = quic
+                .checkout(
+                    &self.address,
+                    &self.connector,
+                    fd_budget,
+                    self.connect_timeout,
+                    tcp,
+                )
+                .await
+            {
                 let message = self.seal_fresh(state, client_random)?;
                 let deadline = Instant::now()
                     .checked_add(self.connect_timeout)

@@ -189,6 +189,22 @@ impl QuicListener {
     }
 }
 
+/// A probe has no application payload. Quinn acknowledges the FIN.
+/// Drain and discard unidirectional streams inside the existing idle
+/// deadline, without admitting a relay or waiting for peer bytes.
+async fn accept_transfer(
+    connection: &quinn::Connection,
+) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
+    loop {
+        tokio::select! {
+            biased;
+            pair = connection.accept_bi() => return pair,
+            probe = connection.accept_uni() => drop(probe?),
+        }
+        tokio::task::consume_budget().await;
+    }
+}
+
 async fn serve_connection(
     connecting: quinn::Connecting,
     address: SocketAddr,
@@ -231,7 +247,7 @@ async fn serve_connection(
             _ = streams.join_next(), if !idle => continue,
             () = pressure(&runtime), if idle => return,
             () = time::sleep(Duration::from_millis(timing.pre_auth_idle_timeout_ms)), if idle => return,
-            result = connection.accept_bi() => match result {
+            result = accept_transfer(&connection) => match result {
                 Ok(pair) => pair,
                 // LINE can retire its last handle after the final stream
                 // bytes are ACKed, before LANDING copies them to the target.
@@ -282,6 +298,33 @@ mod tests {
         config::node::fixture,
         server::{handoff::quic::test_dial, production::ProductionServer},
     };
+
+    #[tokio::test]
+    async fn probes_replenish_credit_without_admitting_a_transfer() {
+        let (client, server) = crate::server::handoff::quic::test_pair().await;
+        time::timeout(Duration::from_secs(5), async {
+            let mut transfer = Box::pin(accept_transfer(&server));
+            let probes = async {
+                for _ in 0..=STREAMS {
+                    let mut probe = client.open_uni().await.unwrap();
+                    probe.finish().unwrap();
+                    assert_eq!(probe.stopped().await.unwrap(), None);
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut transfer => panic!("a probe yielded a business stream"),
+                () = probes => {}
+            }
+            let (mut send, _recv) = client.open_bi().await.unwrap();
+            send.write_all(b"test").await.unwrap();
+            send.finish().unwrap();
+            let (_, mut recv) = transfer.await.unwrap();
+            assert_eq!(recv.read_to_end(4).await.unwrap(), b"test");
+        })
+        .await
+        .expect("probe credit must be replenished");
+    }
 
     #[tokio::test]
     async fn endpoint_reserves_a_real_descriptor_until_the_socket_is_released() {

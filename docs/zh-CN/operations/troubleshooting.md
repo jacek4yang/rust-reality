@@ -196,9 +196,10 @@ nc -vz 10.0.0.2 7443
 核对两端 `quicPort` 和当前 PSK，检查该端口的 UDP 防火墙规则。XUDP 使用独立端口，
 即使 XUDP 可用，也需要单独验证 QUIC 的连通性。
 
-在 LINE 临时把 `log.level` 设为 `debug` 并重载。在 8 秒内向同一出站发起两次小流量
-会话，留出握手时间后再发起第三次。关闭会话后查看对应的 `connection_completed`
-事件。相隔较久的小请求可能全部走 TCP。`handoff_transport` 标明实际使用的
+在 LINE 临时把 `log.level` 设为 `debug` 并重载。先完成一次超过 128 KiB 的下载，
+留出后台握手时间，在 30 秒内向同一出站再次建立并关闭会话。查看对应的
+`connection_completed` 事件。只有小流量请求时，所有会话都可能使用 TCP 预连接。
+`handoff_transport` 标明实际使用的
 传输方式，值为 `tcp` 或 `quic`。其他会话省略该字段。`relay_backend` 描述数据
 复制方式。测试后恢复原日志级别并重载。
 

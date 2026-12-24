@@ -5,9 +5,10 @@ All notable user-facing changes to this project are documented in this file.
 ## [Unreleased]
 
 - Optionally carry Handoff TCP sessions on independent QUIC streams by
-  setting `quicPort` on both peers. LINE warms QUIC for repeated requests
-  or large transfers and favors TCP when acknowledgements stall or traffic
-  overhead grows. Existing transfers are never replayed.
+  setting `quicPort` on both peers. LINE prefers ready TCP sockets for
+  small workloads, checks QUIC delivery before submitting a new session
+  and backs off on severe jitter or excess traffic. Each QUIC check costs
+  about one RTT. A submitted transfer is never replayed.
 - Require a LANDING restart for changes to the bound Handoff UDP port.
   On QUIC-enabled LANDING nodes, changing the active PSK also needs a restart.
 - Reset the client on Handoff setup failure before a transfer completes.

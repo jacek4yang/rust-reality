@@ -158,21 +158,29 @@ the native XUDP channel on UDP 7443 stay unchanged.
    7444 on LANDING only from the LINE addresses. Drain and restart LANDING,
    then reload LINE. To disable QUIC, remove the field and reload LINE
    first, then drain and restart LANDING with its field removed.
-3. Open two small TCP sessions on the same outbound within eight seconds.
-   Both use TCP while LINE starts a background QUIC handshake on the second
-   request. After the handshake, open another session and check
-   `handoff_transport` in LINE's debug log.
+3. Complete a download of at least 128 KiB, allow time for the background
+   handshake, then open another session on that outbound within 30 seconds.
+   Check `handoff_transport` in LINE's debug log.
 
-One isolated small request does not start QUIC. A successful relay of at
-least 128 KiB of ciphertext in either direction also triggers a background
-dial, even after the first TCP session. LINE shares one QUIC connection
-across clients of that outbound. It sends small keepalives and normally
-releases the connection after ten seconds without streams. A large relay
-extends retention until 30 seconds after it completes. Resource pressure,
-reload or a peer closing the connection can end the reserve earlier.
+A successful transfer of at least 128 KiB of ciphertext in either direction
+warms QUIC. Without such a transfer in the last 30 seconds, LINE prefers a
+ready TCP reserve with healthy refills. When no such reserve is available,
+the second cold request in eight seconds starts a background QUIC dial.
+Both cold requests take TCP. Each outbound shares one QUIC connection.
+LINE sends keepalives at two-second intervals during silence. It normally
+releases the connection after ten seconds without streams, extended to
+30 seconds after bulk use. Pressure, reload or peer closure can end it earlier.
 
-New sessions take TCP immediately during setup, when stream capacity runs
-out or when acknowledgements stall, delay grows or loss is excessive.
+Before sending a session on QUIC, LINE waits for LANDING's transport to
+acknowledge a fresh empty unidirectional stream. This costs about one RTT
+when healthy. The wait is capped at 350 ms and one quarter of
+`connectTimeoutMs`. If the check fails, LINE can still use a warm TCP socket.
+The check contains no client data and cannot open a destination. An outage
+after confirmation can still interrupt the session.
+
+During setup, stream exhaustion, missing ACK progress or a loss cooldown,
+new sessions take TCP immediately. When a new low or rising RTT reveals
+severe jitter relative to TCP, LINE can favor TCP for ten seconds.
 Once QUIC has no active streams, LINE compares the datagram payload bytes
 received in that batch with ciphertext delivered to clients. If at least
 128 KiB arrived and the extra bytes exceed 25% of the delivered volume,
@@ -181,7 +189,7 @@ expensive batches extend this to ten and then twenty seconds. An efficient
 batch of at least 128 KiB resets the penalty. This check cannot count
 packets lost before arrival or cap an ongoing download.
 
-Each QUIC stream carries one Handoff session. LANDING applies its current
+Each bidirectional QUIC stream carries one Handoff session. LANDING applies its current
 HND1 credentials to each new stream and shares the replay cache with all
 TCP listeners. If a QUIC write provably stopped short of a complete HND1
 message, LINE can make one fresh, separately sealed attempt on a new TCP

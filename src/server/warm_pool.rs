@@ -531,9 +531,15 @@ impl AdaptiveTcpPool {
         self.inner.notify.notify_one();
     }
 
-    pub(crate) fn connect_latency(&self) -> Option<Duration> {
-        let ms = lock(&self.inner.state).connect_latency_ewma_ms;
-        (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1000.0))
+    /// A hint only. The subsequent checkout still verifies socket health,
+    /// expiry and ownership under the normal pool rules.
+    pub(crate) fn handoff_hint(&self) -> (Option<Duration>, bool) {
+        let state = lock(&self.inner.state);
+        let ms = state.connect_latency_ewma_ms;
+        (
+            (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1000.0)),
+            state.failure_streak == 0 && !state.ready.is_empty(),
+        )
     }
 
     pub(crate) fn snapshot(&self) -> WarmPoolSnapshot {

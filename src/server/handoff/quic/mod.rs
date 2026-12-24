@@ -19,23 +19,26 @@ fn transport(server: bool) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     let mut ack = quinn::AckFrequencyConfig::default();
     ack.reordering_threshold(VarInt::from_u32(32));
+    let incoming = VarInt::from_u32(if server { STREAMS } else { 0 });
     config
         // A burst can arrive hundreds of packets out of order. Give those
         // packets time to arrive before retransmitting most of a window.
         .packet_threshold(512)
         .time_threshold(1.75)
         .ack_frequency_config(Some(ack))
-        .max_concurrent_uni_streams(VarInt::from_u32(0))
-        .max_concurrent_bidi_streams(VarInt::from_u32(if server { STREAMS } else { 0 }))
+        // Only LINE opens streams. An empty unidirectional FIN checks
+        // delivery before a bidirectional stream can carry a transfer.
+        .max_concurrent_uni_streams(incoming)
+        .max_concurrent_bidi_streams(incoming)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0)
-        .stream_receive_window(VarInt::from_u32(1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
         .receive_window(VarInt::from_u32(WINDOW_BYTES as u32))
         .send_window(WINDOW_BYTES)
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
         .max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     if !server {
-        config.keep_alive_interval(Some(Duration::from_millis(400)));
+        config.keep_alive_interval(Some(Duration::from_secs(2)));
     }
     Arc::new(config)
 }

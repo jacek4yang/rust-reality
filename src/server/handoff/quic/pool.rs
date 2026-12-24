@@ -28,6 +28,8 @@ use super::{STREAMS, socket, tls};
 // Sample the authenticated ACK counter in the existing connection driver.
 // A later checkout must never date an old ACK to the instant it was requested.
 const SAMPLE: Duration = Duration::from_millis(125);
+const IDLE_SAMPLE: Duration = Duration::from_millis(500);
+const PROBE_LIMIT: Duration = Duration::from_millis(350);
 const BURST: Duration = Duration::from_secs(8);
 const BULK_QUIET: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_secs(10);
@@ -65,11 +67,13 @@ impl Demand {
             .is_some_and(|last| now.duration_since(last) <= BURST)
     }
 
+    fn recent_bulk(&self, now: Instant) -> bool {
+        self.last_bulk
+            .is_some_and(|last| now.duration_since(last) < BULK_QUIET)
+    }
+
     fn expired(&self, last_use: Instant, now: Instant) -> bool {
-        now.duration_since(last_use) >= QUIET
-            && self
-                .last_bulk
-                .is_none_or(|last| now.duration_since(last) >= BULK_QUIET)
+        now.duration_since(last_use) >= QUIET && !self.recent_bulk(now)
     }
 }
 
@@ -87,11 +91,13 @@ struct Health {
     acknowledgements: u64,
     sampled_rtt: Duration,
     falling: u8,
+    min_rtt: Duration,
+    jitter_until: Option<Instant>,
     received: u64,
     sent: u64,
     lost: u64,
     hold_until: Option<Instant>,
-    // The oldest opening since the last ACK progress. New requests cannot
+    // The oldest probe or opening since the last ACK progress. New requests cannot
     // continually reset the deadline during an outage.
     pending: Option<(Instant, u64)>,
     expensive_batches: u8,
@@ -104,6 +110,8 @@ impl Health {
             acknowledgements: stats.frame_rx.acks,
             sampled_rtt: stats.path.rtt,
             falling: 0,
+            min_rtt: Duration::MAX,
+            jitter_until: None,
             received: stats.udp_rx.bytes,
             sent: stats.path.sent_packets,
             lost: stats.path.lost_packets,
@@ -121,9 +129,21 @@ impl Health {
             } else {
                 0
             };
+            // A slow but continuously progressing download can have few
+            // losses. Require a new low or a fresh rise, so a historical
+            // minimum alone cannot indefinitely suppress a settled path.
+            let rising = path.rtt.saturating_sub(self.sampled_rtt) > Duration::from_millis(10);
+            if !path.min_rtt.is_zero()
+                && (path.min_rtt < self.min_rtt || rising)
+                && path.rtt.saturating_sub(path.min_rtt)
+                    > path.min_rtt.max(Duration::from_millis(40))
+            {
+                self.jitter_until = Some(now + BACKOFF * 2);
+            }
+            self.min_rtt = path.min_rtt;
             self.sampled_rtt = path.rtt;
             self.acknowledgements = stats.frame_rx.acks;
-            self.observed = now;
+            self.observed = self.observed.max(now);
         }
         let sent = path.sent_packets.saturating_sub(self.sent);
         let lost = path.lost_packets.saturating_sub(self.lost);
@@ -131,7 +151,15 @@ impl Health {
             self.sent = path.sent_packets;
             self.lost = path.lost_packets;
             if lost >= 4 && lost.saturating_mul(10) >= sent {
-                self.hold(now + BACKOFF);
+                // Four lost control packets can end a sample before a
+                // full window. Recheck sooner after a short interruption.
+                // The next attempt still needs its own FIN acknowledged.
+                let cooldown = if sent < 32 {
+                    Duration::from_secs(1)
+                } else {
+                    BACKOFF
+                };
+                self.hold(now + cooldown);
             }
         }
     }
@@ -156,6 +184,13 @@ impl Health {
         }
     }
 
+    // A latency step affecting only UDP should be able to recover on
+    // the next timely FIN. Back off for jitter only with a TCP comparison.
+    fn jittery(&self, now: Instant, tcp: Option<Duration>) -> bool {
+        self.jitter_until.is_some_and(|until| now < until)
+            && tcp.is_some_and(|rtt| self.min_rtt < rtt * 3 / 4)
+    }
+
     fn hold(&mut self, until: Instant) {
         self.hold_until = Some(self.hold_until.map_or(until, |old| old.max(until)));
     }
@@ -178,20 +213,23 @@ impl Health {
         }
     }
 
-    fn usable(&self, path_rtt: Duration, now: Instant, tcp: Option<Duration>) -> bool {
-        // Opening a stream is local. A still-open connection by itself says
-        // nothing about recent delivery, especially after UDP goes silent.
-        let silent = (path_rtt * 4).clamp(Duration::from_millis(500), Duration::from_secs(3));
+    fn latency_limit(&self, path_rtt: Duration, tcp: Option<Duration>) -> Duration {
         // Quinn smooths RTT. Allow the wider bound only after two
         // consecutive ACK samples show improvement, never on a rise.
-        let limit = match tcp {
+        match tcp {
             Some(rtt) if self.falling >= 2 && path_rtt <= self.sampled_rtt => {
                 (rtt * 3).max(Duration::from_millis(250))
             }
             _ => Self::delay_limit(tcp),
-        };
+        }
+    }
+
+    fn usable(&self, path_rtt: Duration, now: Instant, tcp: Option<Duration>) -> bool {
+        // Opening a stream is local. A still-open connection by itself says
+        // nothing about recent delivery, especially after UDP goes silent.
+        let silent = (path_rtt * 4).clamp(Duration::from_millis(500), Duration::from_secs(3));
         self.hold_until.is_none_or(|until| now >= until)
-            && path_rtt <= limit
+            && path_rtt <= self.latency_limit(path_rtt, tcp)
             && now.duration_since(self.observed) <= silent
     }
 }
@@ -241,41 +279,78 @@ impl Pool {
         state.session = None;
     }
 
-    pub(in crate::server::handoff) fn checkout(
+    pub(in crate::server::handoff) async fn checkout(
         self: &Arc<Self>,
         address: &Arc<str>,
         connector: &DestinationConnector,
         budget: &FdBudget,
         timeout: Duration,
-        tcp: Option<Duration>,
+        (tcp, ready): (Option<Duration>, bool),
     ) -> Option<QuicStream> {
-        let mut state = self.lock();
-        let now = Instant::now();
-        if state.retired || !self.allowed(budget) {
-            return None;
-        }
-        if let Some(session) = &mut state.session {
+        let (probe, permit, started, wait) = {
+            let mut state = self.lock();
+            let now = Instant::now();
+            // A ready TCP socket avoids spending an RTT on a path check
+            // for a workload with no recent bulk transfers.
+            if state.retired || !self.allowed(budget) || (ready && !state.demand.recent_bulk(now)) {
+                return None;
+            }
+            let Some(session) = &mut state.session else {
+                if state.demand.repeated(now) {
+                    self.dial(&mut state, address, connector, budget, timeout, now);
+                }
+                return None;
+            };
             let conn = &session.connection;
             let stats = conn.stats();
-            let acks = stats.frame_rx.acks;
+            let health = &mut session.health;
             if conn.close_reason().is_some()
-                || !session.health.usable(stats.path.rtt, now, tcp)
-                || session.health.stalled(now, acks, tcp)
+                || health.hold_until.is_some_and(|until| now < until)
+                || health.jittery(now, tcp)
+                || health.stalled(now, stats.frame_rx.acks, tcp)
             {
                 return None;
             }
             let permit = session.slots.clone().try_acquire_owned().ok()?;
-            let (send, recv) = conn.open_bi().now_or_never()?.ok()?;
-            session.last_use = now;
-            session.health.opened(now, acks);
-            let delivered = Arc::clone(&session.delivered);
-            state.failures = 0;
-            return Some(QuicStream::new(send, recv).with_permit(permit, delivered));
+            let mut probe = conn.open_uni().now_or_never()?.ok()?;
+            probe.finish().ok()?;
+            health.opened(now, stats.frame_rx.acks);
+            let wait = health
+                .latency_limit(stats.path.rtt, Some(tcp.unwrap_or(stats.path.rtt)))
+                .min(PROBE_LIMIT)
+                .min(timeout / 4);
+            (probe, permit, now, wait)
+        };
+
+        // A local write can succeed into a black hole. Only this FIN's
+        // acknowledgement counts. No HND1 or client data has been sent.
+        let ack = time::timeout_at(started + wait, probe.stopped()).await;
+        let mut state = self.lock();
+        let now = Instant::now();
+        let session = state.session.as_mut()?;
+        // Each connection owns a distinct semaphore, including redials
+        // within a generation. Never transfer a proof to its replacement.
+        if !Arc::ptr_eq(permit.semaphore(), &session.slots) || !self.allowed(budget) {
+            return None;
         }
-        if state.demand.repeated(now) {
-            self.dial(&mut state, address, connector, budget, timeout, now);
+        if !matches!(ack, Ok(Ok(None))) || now.duration_since(started) > wait {
+            session.health.hold(now + Duration::from_millis(500));
+            return None;
         }
-        None
+        let conn = &session.connection;
+        let stats = conn.stats();
+        session.health.observe(&stats, now);
+        if session.health.jittery(now, tcp)
+            || !session.health.usable(now.duration_since(started), now, tcp)
+        {
+            return None;
+        }
+        let (send, recv) = conn.open_bi().now_or_never()?.ok()?;
+        session.last_use = now;
+        session.health.opened(now, stats.frame_rx.acks);
+        let delivered = Arc::clone(&session.delivered);
+        state.failures = 0;
+        Some(QuicStream::new(send, recv).with_permit(permit, delivered))
     }
 
     /// A completed transfer can warm the next one, never reserve a stream.
@@ -418,7 +493,7 @@ impl Pool {
                 let delivered = session.delivered.swap(0, Ordering::Relaxed);
                 session.health.drained(stats.udp_rx.bytes, delivered, now);
             }
-            check = now + SAMPLE;
+            check = now + if idle { IDLE_SAMPLE } else { SAMPLE };
         }
     }
 }
