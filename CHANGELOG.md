@@ -4,6 +4,13 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Optionally carry Handoff TCP sessions on independent QUIC streams by
+  setting `quicPort` on both peers. New sessions can use TCP while UDP is
+  unavailable or unhealthy. Existing transfers are never replayed.
+- Require a LANDING restart for changes to the bound Handoff UDP port.
+  On QUIC-enabled LANDING nodes, changing the active PSK also needs a restart.
+- Reset the client on Handoff setup failure before a transfer completes.
+
 ## [2.5.1] - 2026-12-24
 
 - Renew the minimum TCP reserve before idle sockets expire together. Keep

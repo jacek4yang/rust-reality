@@ -93,6 +93,7 @@ fn line(landing: SocketAddr, udp_mtu: Option<u16>, connect_timeout_ms: u64) -> H
     let landing_public = StaticX25519Key::new(&SECRET).public_key();
     HandoffLine::from_settings(&HandoffOutboundConfig {
         udp_port: Some(landing.port()),
+        quic_port: None,
         udp_mtu,
         address: landing.ip().to_string(),
         // The TCP port is never dialed by the UDP channel.

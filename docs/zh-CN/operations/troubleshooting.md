@@ -190,6 +190,16 @@ nc -vz 10.0.0.2 7443
 确认不了这一对的话就重新生成：在落地节点上跑 `rust-reality generate x25519`，私钥那半
 写进 `landing.privateKey`，公钥那半写进线路节点的 `landingPublicKey`。
 
+### 启用 QUIC 后 Handoff 仍走 TCP
+
+上面的 TCP 探测只能检查 TCP 监听。查看 LANDING 启动日志中是否有 `landing/quic`，
+核对两端 `quicPort` 和当前 PSK，检查该端口的 UDP 防火墙规则。XUDP 使用独立端口，
+即使 XUDP 可用，也需要单独验证 QUIC 的连通性。
+
+尝试建立多个新会话。QUIC 握手期间或没有可用的健康流时，LINE 会选 TCP。
+已建立的 QUIC 流如果失败，需要客户端重连。LINE 不会在 TCP 上重放已经写完的转移消息。
+详见 [Handoff](../configuration/handoff.md#通过-quic-流承载-tcp-会话)。
+
 ### 轮换密钥之后
 
 查窗口是不是还开着：
@@ -219,7 +229,8 @@ runtime profile, tuning, or resource-mode changes require a process restart
 
 | 报错 | 它点名的改动 |
 | --- | --- |
-| `listener addresses require a process restart` | `listeners` |
+| `listener addresses and Handoff UDP ports require a process restart` | `listeners`、落地协议或实际 `landing.udpPort` |
+| `changing the Handoff QUIC port or its active PSK requires a process restart` | `landing.quicPort` 或启用 QUIC 时的 `landing.psk` |
 | `network dial policy requires a process restart` | `network` |
 | `DNS resolver policy requires a process restart` | `dns` |
 | `runtime profile, tuning, or resource-mode changes require a process restart` | `runtime` 的任意字段 |

@@ -3,7 +3,7 @@
 //! Cold is structural: which sockets exist, how this process dials, which
 //! resolver it installed, and the resource posture every pool was sized
 //! against. Everything else — users, routing, outbounds, log level, assets,
-//! landing keys — is hot, and a reload simply publishes a new generation.
+//! landing keys other than an active QUIC identity — is hot.
 //!
 //! The comparison is deliberately a *shape* comparison, not a field-by-field
 //! diff of numbers. Since the effective policy stopped living inside the
@@ -14,7 +14,9 @@
 use std::{collections::HashMap, net::SocketAddr};
 
 use crate::{
-    config::{NodeConfig, node::landing::LandingProtocol, node::listener::ListenFamily},
+    config::{
+        NodeConfig, SecretString, node::landing::LandingProtocol, node::listener::ListenFamily,
+    },
     runtime::{machine::MachineReport, policy::resolve_resource_mode},
 };
 
@@ -39,6 +41,11 @@ pub(super) fn ensure_hot_compatible(
 ) -> Result<NodeConfig, RuntimeUpdateError> {
     if listener_topology(&candidate) != listener_topology(&current.node) {
         return Err(RuntimeUpdateError::ListenerTopologyChanged);
+    }
+    // The endpoint holds the certificate for the active PSK for its lifetime.
+    // A previous PSK only participates in the per-stream HND1 handshake.
+    if quic_identity(&candidate) != quic_identity(&current.node) {
+        return Err(RuntimeUpdateError::QuicListenerChanged);
     }
     if candidate.network() != current.node.network() {
         return Err(RuntimeUpdateError::NetworkDialPolicyChanged);
@@ -76,6 +83,13 @@ pub(super) fn ensure_hot_compatible(
     Ok(candidate)
 }
 
+fn quic_identity(node: &NodeConfig) -> Option<(u16, &SecretString)> {
+    let LandingProtocol::Handoff(settings) = &node.as_landing()?.landing else {
+        return None;
+    };
+    Some((settings.quic_port?, &settings.psk))
+}
+
 fn replay_retention(node: &NodeConfig) -> Option<u64> {
     node.as_landing().map(|landing| match &landing.landing {
         LandingProtocol::Handoff(settings) => settings.nonce_retention_seconds(),
@@ -93,7 +107,7 @@ enum ListenerRole {
     /// Internal NXR.
     Nxr,
     /// Internal Handoff.
-    Handoff,
+    Handoff { udp_port: u16 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,20 +117,16 @@ struct ListenerTopology {
 }
 
 fn listener_topology(node: &NodeConfig) -> HashMap<SocketAddr, ListenerTopology> {
-    let protocol = match node {
-        NodeConfig::Entry(_) => ListenerRole::Entry,
-        NodeConfig::Landing(landing) => match landing.landing {
-            LandingProtocol::Nxr(_) => ListenerRole::Nxr,
-            LandingProtocol::Handoff(_) => ListenerRole::Handoff,
-        },
-        NodeConfig::Client(_) => {
-            // Client nodes never enter ProductionServer reload.
-            ListenerRole::Entry
-        }
-    };
     node.listeners()
         .iter()
         .flat_map(|listener| {
+            let protocol = match node.as_landing().map(|landing| &landing.landing) {
+                Some(LandingProtocol::Nxr(_)) => ListenerRole::Nxr,
+                Some(LandingProtocol::Handoff(settings)) => ListenerRole::Handoff {
+                    udp_port: settings.udp_port.unwrap_or(listener.port),
+                },
+                None => ListenerRole::Entry,
+            };
             let topology = ListenerTopology {
                 protocol,
                 mode: listener.family(),

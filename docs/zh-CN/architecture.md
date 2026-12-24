@@ -265,7 +265,12 @@ LINE_OWNED -> HANDOFF_IN_PROGRESS -> LANDING_OWNED | ABORTED
   停滞或非 TLS 字节——就是拒绝信号，LINE 用 `SO_LINGER{on,0}` 重置客户端
   socket（RST，绝不是 FIN），而不会带着已消费的状态在本地继续服务。
 
-转移成功后 LINE 变成纯 raw relay：它在两个方向上对客户端密文与 handoff
+[启用 QUIC](../adr/0084-handoff-over-quic-streams.md) 后，一条已建立的连接可承载多个独立的
+TCP 会话。每条流都遵守相同的属主转移规则。LINE 用有界缓冲区复制客户端密文，
+LANDING 借用流的收发两端处理 Vision。切换到 Direct 时每个方向单独获取一次
+原始转发权限。共享 UDP 套接字始终归 Quinn 管理。只有新会话可以另选传输方式。
+
+使用独立 TCP 连接时，LINE 负责原始转发。它在两个方向上对客户端密文与 handoff
 socket 做 splice，不再触碰任何 TLS 记录——会话的逐字节密码学属主已移到
 LANDING。拆除时重置的客户端（最终 close_notify 未读就关闭）只让受影响的
 splice 方向按 EOF 结束，因为两个 socket 承载的都是 TLS 记录，其关闭语义由

@@ -79,6 +79,7 @@ impl LandingV18 {
             }],
             landing: LandingProtocol::Handoff(HandoffLandingConfig {
                 udp_port: None,
+                quic_port: None,
                 udp_mtu: None,
                 psk: settings.pre_shared_key,
                 private_key: settings.private_key,

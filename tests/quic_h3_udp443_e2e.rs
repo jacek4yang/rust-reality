@@ -13,7 +13,7 @@
 //! `127.0.0.1:443` is required — an unprivileged skip is a FAIL, never a pass.
 //!
 //! Not native QUIC on the REALITY LINE: XUDP still carries UDP datagrams.
-//! Test-only Quinn/h3 deps; never linked into the production binary.
+//! HTTP/3 remains test-only. Quinn also carries private Handoff TCP streams.
 
 #[path = "support/ports.rs"]
 mod ports;

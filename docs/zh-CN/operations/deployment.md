@@ -122,6 +122,10 @@ sudo iptables -A INPUT -p udp --dport 7443 -s <entry-node-address> -j ACCEPT
 sudo iptables -A INPUT -p udp --dport 7443 -j DROP
 ```
 
+如果启用 [Handoff TCP 的 QUIC 流](../configuration/handoff.md#通过-quic-流承载-tcp-会话)，
+对新增的 UDP 端口（例如 7444）施加相同的来源限制。保留 LINE 对 TCP 7443 和原生
+XUDP 端口的访问。启动后，在 `listener_started` 日志中核对 `landing/quic` 标签和监听地址。
+
 一个从互联网可达的落地节点，就是一个 IP 可以被发现的落地节点，这就把要它的理由抵消
 了。把它绑到私有地址而不是通配地址，这样防火墙配错也不会把它暴露出去：
 
@@ -229,9 +233,10 @@ sudo systemctl reload rust-reality
 编译不过的候选配置会让当前这一代继续服务，并记录 `configuration_rejected`，完整诊断
 打到 stderr。已建立的连接永远在接纳它们的那一代上跑完。
 
-冷配置需要重启而不是重载：`role`、`listeners`、`network`、`dns`，以及 `runtime` 的每个
-字段。改动其中之一的重载会被指名拒绝。完整表格见
-[热冷一览](../configuration/reference.md#热冷一览)。
+变更 `role`、`listeners`、`network`、`dns` 或 `runtime` 后需要重启。Handoff 落地节点
+变更 `landing.quicPort`、实际 `landing.udpPort`，或在启用 QUIC 时更换当前
+`landing.psk`，也需要先排空会话再重启。LINE 修改 `outbounds.<名字>.quicPort`
+后重载即可。完整表格见[热冷一览](../configuration/reference.md#热冷一览)。
 
 ```shell
 sudo systemctl restart rust-reality

@@ -66,10 +66,12 @@ use relay::{SessionContext, join_directions};
 use relay_downlink::relay_downlink;
 use relay_uplink::relay_uplink;
 
+mod handoff_quic;
 mod handoff_relay;
 mod handoff_resume;
 mod xudp_session;
 
+pub(crate) use handoff_quic::run_quic_resumed_session;
 pub(crate) use handoff_resume::run_resumed_session;
 
 /// Immutable Vision data path with UUID-grouped routing and outbound selection.

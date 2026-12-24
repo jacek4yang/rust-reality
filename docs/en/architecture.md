@@ -331,7 +331,14 @@ LINE_OWNED -> HANDOFF_IN_PROGRESS -> LANDING_OWNED | ABORTED
   `SO_LINGER{on,0}` (RST, never FIN) instead of serving the session locally
   with consumed state.
 
-After a successful transfer LINE becomes a thin raw relay: it splices client
+With [QUIC enabled](../adr/0084-handoff-over-quic-streams.md), a ready
+connection can carry several independent TCP sessions. Each stream follows
+the same ownership transition. LINE uses bounded copies of the client's
+ciphertext and LANDING processes Vision on borrowed stream halves. A Direct
+transition takes a raw grant for each direction. The shared UDP socket
+remains with Quinn. Only new sessions can change transport.
+
+On a dedicated TCP connection LINE becomes a thin raw relay. It splices client
 ciphertext against the handoff socket in both directions without touching a
 single TLS record — the session's per-byte cryptographic ownership has moved
 to LANDING. A client that resets at teardown (a close with the final

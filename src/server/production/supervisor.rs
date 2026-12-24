@@ -8,7 +8,7 @@
 //! one is in flight is dropped, not queued, because the newest configuration
 //! is the one the operator meant either way.
 
-use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -55,11 +55,17 @@ where
     let initial = server.runtime.load();
     let bound = bind_listeners(&server.listeners, &initial.logger).await?;
 
+    let quic = super::quic::bind(
+        &initial,
+        &server.runtime,
+        bound.iter().map(|(_, address)| *address),
+    )?;
     // Listener binding is complete, so this immutable generation may begin
     // speculative cover and fixed-peer dialing without delaying availability.
     initial.activate_warm_pools();
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut listener_tasks = JoinSet::new();
+    let mut xudp_addresses = HashSet::new();
     for (acceptor, address) in bound {
         let local_address = acceptor
             .local_addr()
@@ -86,6 +92,11 @@ where
             // Handoff landing address, on the same port number by default.
             let udp_address =
                 SocketAddr::new(local_address.ip(), handler.udp_port(local_address.port()));
+            // An explicit udpPort can map several TCP listeners to the
+            // same XUDP socket. They share the same landing policy.
+            if !xudp_addresses.insert(udp_address) {
+                continue;
+            }
             spawn_landing_udp(
                 &mut listener_tasks,
                 &server.runtime,
@@ -96,6 +107,9 @@ where
                 &shutdown_receiver,
             )?;
         }
+    }
+    for listener in quic {
+        listener_tasks.spawn(listener.run(Arc::clone(&server.runtime), shutdown_receiver.clone()));
     }
     let monitor_task = tokio::spawn(run_resource_monitor(
         Arc::clone(&server.runtime),

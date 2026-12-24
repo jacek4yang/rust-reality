@@ -174,6 +174,10 @@ pub struct HandoffLandingConfig {
     /// the entry nodes exactly like the TCP port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port: Option<u16>,
+    /// Dedicated UDP port for reliable Handoff TCP streams over QUIC.
+    /// Omit to disable QUIC. Must differ from the effective XUDP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
     /// Fixed IP-layer path MTU for the native UDP channel toward entry
     /// nodes, 576 to 9000. Absent means automatic path MTU discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]

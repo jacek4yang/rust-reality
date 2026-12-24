@@ -153,10 +153,15 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `firstByteTimeoutMs` | 整数 | 否 | `15000` |
 | `warmTcp` | 布尔 | 否 | 开启 |
 | `udpPort` | 整数 | 否 | `port` |
+| `quicPort` | 整数 | 否 | 关闭 QUIC |
 | `udpMtu` | 整数 | 否 | 自动路径 MTU 探测 |
 
 `landingPublicKey` 是公开材料，不是秘密：它是落地节点 `privateKey` 的公钥那半。
 `firstByteTimeoutMs` 是这个节点用来发现"被静默拒绝"的手段。
+
+`quicPort` 指定[承载 TCP 会话的 QUIC 流](handoff.md#通过-quic-流承载-tcp-会话)使用的 UDP 端口。
+取值 1–65535，必须与 `landing.quicPort` 相同，并与实际 `udpPort` 不同。
+TCP 的 `port` 仍然必填。
 
 `udpPort` 和 `udpMtu` 配置承载 Handoff XUDP 的原生 UDP 通道
 （[ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md)）：
@@ -225,7 +230,7 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 
 ## Landing
 
-热，包括密钥轮换。仅落地节点。用 `protocol` 做判别。
+仅落地节点。用 `protocol` 做判别。参见[热冷一览](#热冷一览)。
 
 ### `protocol: "nxr"`
 
@@ -253,13 +258,18 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `maxTimeDifferenceSeconds` | 整数 | 否 | `30` |
 | `nonceRetentionSeconds` | 整数 | 否 | `maxTimeDifferenceSeconds` 的两倍加一秒 |
 | `udpPort` | 整数 | 否 | 各监听器的端口 |
+| `quicPort` | 整数 | 否 | 关闭 QUIC |
 | `udpMtu` | 整数 | 否 | 自动路径 MTU 探测 |
+
+`quicPort` 在每个不同的监听 IP 上绑定专用 UDP 端口（1–65535），必须避开
+全部实际 XUDP 端口。增加、删除或修改 `quicPort`，以及启用 QUIC 时修改当前
+`psk`，都需要重启。实际 XUDP 端口变化也需要重启，无论是否启用 QUIC。
 
 重放保留时间是冷设置：有效值变化需要重启。它必须覆盖允许时钟偏差的两倍加一秒，且不得超过 86400 秒。重放缓存仍以 65536 条记录为上限。
 
 每个列表最多两个退役密钥，且都要与当前密钥不同。发送方永远用当前密钥封装；退役密钥
 的存在只是为了让轮换可以一台一台做。要尽快删掉——见
-[Handoff](handoff.md#不中断流量地轮换)。
+[Handoff](handoff.md#轮换-handoff-密钥)。
 
 ## Assets
 
@@ -385,7 +395,7 @@ short ID 是 2–16 个十六进制字符，个数为偶数。客户端每个连
 | `users` | ✓ | |
 | `outbounds` | ✓ | |
 | `routing` | ✓ | |
-| `landing` | ✓ | |
+| `landing` | 其他字段，包括退役密钥 | 协议、重放保留时间、实际 `udpPort`、`quicPort`、启用 QUIC 时的当前 `psk` |
 | `egress` | ✓ | |
 | `assets` | ✓ | |
 | `log` | ✓ | |

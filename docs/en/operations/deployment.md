@@ -138,6 +138,11 @@ sudo iptables -A INPUT -p udp --dport 7443 -s <entry-node-address> -j ACCEPT
 sudo iptables -A INPUT -p udp --dport 7443 -j DROP
 ```
 
+If you enable [QUIC streams for Handoff TCP](../configuration/handoff.md#optional-quic-streams-for-tcp),
+apply the same source restriction to the additional UDP port, for example
+7444. Keep both TCP 7443 and the native XUDP port open to LINE. At startup,
+check for `listener_started` with tag `landing/quic` and the expected address.
+
 A landing reachable from the internet is a landing whose IP can be discovered,
 which defeats the reason for having one. Bind it to its private address rather
 than the wildcard, so a firewall mistake does not expose it:
@@ -266,10 +271,12 @@ A candidate that fails to compile leaves the current generation serving and
 logs `configuration_rejected` with the full diagnostic on stderr. Established
 connections always finish on the generation that admitted them.
 
-Cold settings need a restart rather than a reload: `role`, `listeners`,
-`network`, `dns`, and every `runtime` field. A reload that changes one is
-refused by name. The complete table is
-[the reload summary](../configuration/reference.md#reload-summary).
+Restart for changes to `role`, `listeners`, `network`, `dns`, or `runtime`.
+On Handoff LANDING, changes to `landing.quicPort`, the effective
+`landing.udpPort`, or the active `landing.psk` with QUIC enabled also
+require a restart. Drain active sessions first. On LINE, changes to
+`outbounds.<name>.quicPort` take effect on reload. See the
+[reload summary](../configuration/reference.md#reload-summary).
 
 ```shell
 sudo systemctl restart rust-reality

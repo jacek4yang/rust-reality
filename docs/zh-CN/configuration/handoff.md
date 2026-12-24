@@ -16,36 +16,32 @@
 
 - **落地节点**重建 TLS 1.3 记录层、持有会话密钥、连接目标，并运行标准 Vision
   relay；
-- **线路节点**变成薄的 raw relay：在两个方向上把客户端 TLS 密文与 handoff
-  socket 做 splice，此后不再触碰该会话的任何 TLS 或 Vision 状态。
+- **线路节点**双向转发客户端的 TLS 密文。使用 TCP 时，可以在套接字间做
+  splice。使用 QUIC 时，通过可靠流转发数据。两种情况下，客户端 TLS 和 Vision
+  状态都由落地节点持有。
 
 | | NXR | Handoff |
 | --- | --- | --- |
 | 落地节点能读数据流 | 能 | **能**（持有转移来的会话密钥） |
-| 转移之后的线路节点 | 为整个连接周期转发明文 | 薄的 raw 密文 splice（无 TLS/Vision） |
+| 转移之后的线路节点 | 为整个连接周期转发明文 | 转发客户端密文 |
 | LINE↔LANDING 跳上的内容 | 已认证流的明文 | 客户端 TLS 密文 |
 | 建连后会话密钥所在 | 仅线路节点 | **落地节点**（其内存属于保密边界） |
 | 落地节点需要被信任能看内容 | 需要 | 需要 |
 
-由此推出两个后果，两个都值得要：
-
-**逐字节的 TLS/Vision 工作移到落地节点。** 一次性转移之后，线路节点的稳态是
-splice 泵，而不是 AEAD 或 Vision。这是边缘算力迁移：当有更强的私有落地机可用时，
-公网线路节点卸下加密 CPU。实测证据见
+**客户端 TLS 和 Vision 的逐字节处理移到落地节点。** 使用 QUIC 时，两个节点还需
+处理私有链路的 QUIC 包加密和拥塞控制。TCP splice 的测量结果仅适用于 TCP 路径，见
 [performance.md](../performance.md#handoff-line-node-offload-measured-single-host)。
 
-**私有跳上承载的是密文，而不是 NXR 明文。** 观测 LINE↔LANDING 链路的人看到的是
-TLS 记录大小和时序，不是载荷。这**并不**表示落地节点读不了数据流——它持有活跃
-会话密钥，位于会话保密边界之内。见
+**私有链路承载密文。** 观察者仍能看到流量大小和时序。落地节点持有活跃会话密钥，
+可以读取数据流。详见
 [architecture.md](../architecture.md#handoff-会话转移)、
 [protocol.md](../protocol.md) 与
 [threat-model.md](../threat-model.md)。
 
 ## 它的代价
 
-转移是每个连接一次的密码学操作，而不是每个字节一次，所以代价在建立阶段，不在吞吐
-上。LINE 与 LANDING 必须实现同一个续接状态契约。版本系列相同或配置未变，并不能
-证明线路兼容。
+LINE 每次尝试转移会话时都要封装消息，LANDING 验证通过后才会连接目标。
+两端必须实现同一个续接状态契约。版本系列相同或配置未变，并不能证明线路兼容。
 
 ## 密钥
 
@@ -139,6 +135,27 @@ rust-reality generate x25519    # 落地节点自己的一对
 
 没有实测出来的问题就别动它们。
 
+## 通过 QUIC 流承载 TCP 会话
+
+QUIC **默认关闭**。要在上面的示例中启用它，分别在 LANDING 的 `landing` 对象
+和 LINE 的 `outbounds.landing-1` 对象中添加 `"quicPort": 7444`。保留 TCP 7443
+的连通性。客户端配置和使用 UDP 7443 的原生 XUDP 通道保持不变。
+
+1. 选择 1 到 65535 之间的独立 UDP 端口。两端都要避开 XUDP 实际端口。
+   省略 `udpPort` 时，LINE 使用出站的 `port`，LANDING 使用各监听器的端口。
+2. 两端分别运行 `rust-reality check --config config.json`。LANDING 的 UDP 7444
+   仅向 LINE 地址开放。先排空并重启 LANDING，再重载 LINE。要关闭 QUIC，先在
+   LINE 删除该字段并重载，再在 LANDING 删除该字段，排空会话后重启。
+3. 建立多个 TCP 会话。LINE 按需在后台建立 QUIC 连接。握手尚未完成或暂时没有
+   可用的健康 QUIC 流时，新会话直接走 TCP。LINE 检测 UDP 中断需要时间，
+   在检测到故障前已选择 QUIC 的会话仍可能失败。
+
+每条 QUIC 流承载一个 Handoff 会话。LANDING 对每条新流使用当前 HND1 凭据，
+并与所有 TCP 监听器共用重放缓存。只有能确认 QUIC 未写完整条 HND1 消息时，
+LINE 才可以重新封装，在一条新 TCP 连接上再尝试一次。消息一旦写完，就不会在
+另一种传输上重放。已建立的会话无法迁移到 TCP，失败后需要客户端重新建连。
+详见 [ADR 0084](../../adr/0084-handoff-over-quic-streams.md)。
+
 ## 通过原生通道传输 UDP（XUDP）
 
 XUDP 关联保留在线路节点（LINE）。LINE 处理 REALITY/Vision/XUDP，按路由规则
@@ -222,6 +239,7 @@ TCP Handoff 和客户端配置保持不变。
 | `outbounds.landing-1.landingPublicKey` | `landing.privateKey` 的公钥那半 | 是同一对 |
 | `outbounds.landing-1.port` | `listeners[].port` | 相等 |
 | `outbounds.landing-1.udpPort`（默认 `port`） | `landing.udpPort`（默认监听端口） | 相等 |
+| `outbounds.landing-1.quicPort` | `landing.quicPort` | 启用 QUIC 时相等 |
 
 `check` 只读一个文件，验不了跨两台机器的密钥**对**。配错的一对会产生一个落地节点
 打不开的转移，表现为认证之后连接才失败——这和 `psk` 写错的表现不一样。
@@ -260,10 +278,10 @@ LANDING 会拒绝转移。接收端在读取消息体或连接目标之前拒绝
 也不能接管由 LANDING 持有的活跃会话。已有会话只有在原属主进程继续运行时才能
 继续工作。不要单独回滚仍可被访问的一个端点。
 
-## 不中断流量地轮换
+## 轮换 Handoff 密钥
 
-因为两台机器都是你的，Handoff 凭据可以带重叠窗口轮换。落地节点接受当前这一对，
-外加一份有界的已退役列表：
+在轮换窗口内，HND1 接受当前密钥和一份有数量上限的退役密钥列表。下面的示例
+同时更换两种密钥。
 
 ```json
 {
@@ -277,15 +295,23 @@ LANDING 会拒绝转移。接收端在读取消息体或连接目标之前拒绝
 }
 ```
 
-1. **落地节点**：新的一对设为当前，旧的写进 previous。重载。它现在两套都接受。
-2. **线路节点**：换成新的 `psk` 和 `landingPublicKey`。重载。它现在只发新的。
-3. **落地节点**：删掉已退役的条目。重载。窗口关闭。
+1. 在 LANDING 启用新密钥，把旧密钥列为退役密钥。启用了 QUIC 且更换了当前
+   `landing.psk` 时，须先排空会话，再**重启** LANDING。其他情况可重载。
+2. 逐台更新 LINE 的出站 `psk` 和 `landingPublicKey`，然后重载。确认新会话
+   可用后再关闭轮换窗口。
+3. 在 LANDING 删除退役密钥条目并重载。
+
+QUIC 双方的 TLS 身份只由当前 PSK 派生。`previousPsks` 为 HND1 转移和原生 XUDP
+OPEN 消息提供轮换窗口。两端当前 PSK 暂时不一致时，只要 LANDING 仍接受
+LINE 的 HND1 凭据，新会话就可以走 TCP。需要持续提供服务时，请先把新会话
+分配到其他落地节点，再排空并重启待轮换的节点。
 
 第 3 步不是可选的。退役密钥只要还列在那儿就仍然能打开封装转移，所以这次轮换本来要
 恢复的前向保密性质，在它被删掉之前并没有恢复。只要列表非空，落地节点每一代都会记录
 一次 `handoff_rotation_window_open`，让没做完的轮换保持可见。
 
-落地节点密钥是热配置，所以上面三次重载都是 SIGHUP，任何一次都不会掉连接。
+如果只变更 `landing.privateKey`、`previousPrivateKeys` 或 `previousPsks`，重载
+即可生效。已建立的会话继续使用原密钥。
 
 ## NXR 还是 Handoff
 

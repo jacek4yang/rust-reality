@@ -29,7 +29,7 @@ use tokio::{
 use super::{FdPermit, UNITS_SPLICE_DIRECTION, UNITS_SPLICE_RELAY};
 
 use super::{
-    FdBudget,
+    FdBudget, QuicStream,
     backend::{
         BackendCapability, BackendDeclineReason, BackendReport, BackendRequest, BackendRun,
         DirectionalRelayContext, DirectionalRelayOutcome, RelayBackend, RelayContext,
@@ -188,6 +188,85 @@ impl TcpRelay {
         // pending future needs the cancellation backstop below.
         sockets.completed = true;
         outcome
+    }
+
+    /// LINE has consumed a bounded first chunk to verify LANDING's response.
+    /// Forward the whole chunk before reading again and release it immediately.
+    /// QUIC RESET_STREAM is an abort, even though a TCP client reset at
+    /// teardown is a normal end of the uplink. Both stream owners stay armed
+    /// for cancellation while these borrowed halves run.
+    pub(crate) async fn relay_quic(
+        &self,
+        client: &mut TcpStream,
+        stream: &mut QuicStream,
+        first: quinn::Chunk,
+        timeout: Duration,
+    ) -> io::Result<RelayOutcome> {
+        let started = Instant::now();
+        let ledger = TransferLedger::new();
+        let mut pair = tokio::time::timeout(timeout, self.buffers.acquire_pair())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let (up, down) = pair.buffers_mut()?;
+        let (client_read, mut client_write) = client.split();
+        let (recv, send) = stream.halves();
+        let uplink = copy_direction(client_read, send, up, &ledger, true, Some(timeout), true);
+        let downlink = async {
+            tokio::time::timeout(timeout, client_write.write_all(&first.bytes))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+            record(&ledger, false, first.bytes.len())?;
+            drop(first);
+            copy_direction(
+                recv,
+                client_write,
+                down,
+                &ledger,
+                false,
+                Some(timeout),
+                false,
+            )
+            .await
+        };
+        tokio::try_join!(uplink, downlink).map_err(classify_abort)?;
+        Ok(RelayOutcome::new(
+            RelayBackend::Buffered,
+            ledger.inbound_to_outbound(),
+            ledger.outbound_to_inbound(),
+            started.elapsed(),
+            None,
+        ))
+    }
+
+    /// LANDING raw Direct cannot use splice when one side is a QUIC stream.
+    /// Bound buffer admission even if the opposite direction is busy.
+    pub(crate) async fn relay_buffered_direction(
+        &self,
+        source: impl AsyncRead + Unpin,
+        destination: impl AsyncWrite + Unpin,
+        direction: RelayDirection,
+        activity: Arc<crate::io_activity::SessionActivity>,
+        timeout: Duration,
+    ) -> io::Result<u64> {
+        let mut lease = tokio::time::timeout(timeout, self.buffers.acquire_single())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let ledger = TransferLedger::with_activity(Some(activity));
+        copy_direction(
+            source,
+            destination,
+            lease.buffer_mut()?,
+            &ledger,
+            direction.is_inbound_to_outbound(),
+            Some(timeout),
+            false,
+        )
+        .await
+        .map_err(classify_abort)?;
+        Ok(match direction {
+            RelayDirection::Uplink => ledger.inbound_to_outbound(),
+            RelayDirection::Downlink => ledger.outbound_to_inbound(),
+        })
     }
 
     /// Relays a single direction between two owned socket halves.

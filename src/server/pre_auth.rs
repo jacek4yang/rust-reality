@@ -14,8 +14,7 @@ use std::{
 };
 
 use tokio::{
-    io::AsyncReadExt,
-    net::TcpStream,
+    io::{AsyncRead, AsyncReadExt},
     sync::Notify,
     time::{self, Instant},
 };
@@ -98,7 +97,7 @@ pub(crate) enum PreAuthError {
 
 /// Waits for byte one without allocating protocol state or performing crypto.
 pub(crate) async fn begin_authentication(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     idle_timeout: Duration,
     authentication_timeout: Duration,
     governor: &ResourceGovernor,

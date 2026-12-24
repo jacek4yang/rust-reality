@@ -298,7 +298,7 @@ fn emit_startup_report(
     );
 }
 
-/// Builds the Handoff replay cache for every address a landing binds.
+/// Builds the Handoff replay cache shared by every address a landing binds.
 ///
 /// The capacity and retention are derived from the accepted clock skew rather
 /// than configured: the cache exists to bound memory while covering the window
@@ -326,7 +326,7 @@ pub(super) fn compile_handoff_replays(
     Ok(replays)
 }
 
-/// Builds the NXR replay cache for every address a landing binds.
+/// Builds the NXR replay cache shared by every address a landing binds.
 pub(super) fn compile_nxr_replays(
     node: &NodeConfig,
 ) -> Result<HashMap<SocketAddr, NxrReplayCache>, RuntimeUpdateError> {

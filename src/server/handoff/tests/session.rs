@@ -645,6 +645,7 @@ fn handoff_line_rejects_undecodable_settings() {
     assert!(
         HandoffLine::from_settings(&HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: "127.0.0.1".to_owned(),
             port: 443,
@@ -659,6 +660,7 @@ fn handoff_line_rejects_undecodable_settings() {
     assert!(
         HandoffLine::from_settings(&HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: "127.0.0.1".to_owned(),
             port: 443,

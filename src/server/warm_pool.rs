@@ -82,7 +82,7 @@ impl WarmPoolAuthority {
         self.ready.in_use() < self.ready.inner.capacity
     }
 
-    fn speculative_allowed(&self) -> bool {
+    pub(crate) fn speculative_allowed(&self) -> bool {
         self.pressure.state() == ResourcePressure::Normal
     }
 
@@ -529,6 +529,11 @@ impl AdaptiveTcpPool {
             .stale_discard
             .fetch_add(1, Ordering::Relaxed);
         self.inner.notify.notify_one();
+    }
+
+    pub(crate) fn connect_latency(&self) -> Option<Duration> {
+        let ms = lock(&self.inner.state).connect_latency_ewma_ms;
+        (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1000.0))
     }
 
     pub(crate) fn snapshot(&self) -> WarmPoolSnapshot {

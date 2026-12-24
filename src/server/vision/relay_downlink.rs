@@ -7,6 +7,8 @@
 use std::sync::Arc;
 
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
     time::Instant,
 };
@@ -65,7 +67,7 @@ pub(super) async fn relay_downlink(
 }
 
 /// What the framed downlink phase decided.
-enum DownlinkStep {
+pub(super) enum DownlinkStep {
     /// The direction finished inside the framed protocol.
     Framed(DirectionStats),
     /// An authenticated Direct boundary was reached after `bytes` framed bytes;
@@ -73,9 +75,9 @@ enum DownlinkStep {
     Direct { bytes: u64 },
 }
 
-async fn relay_downlink_framed(
-    destination: &mut NestedRecordReader,
-    client: &mut TlsApplicationWriter<OwnedWriteHalf>,
+pub(super) async fn relay_downlink_framed(
+    destination: &mut NestedRecordReader<impl AsyncRead + AsRef<TcpStream> + Unpin + Send>,
+    client: &mut TlsApplicationWriter<impl AsyncWrite + Unpin>,
     user_id: UserId,
     response_header: &[u8],
     context: &SessionContext<'_>,

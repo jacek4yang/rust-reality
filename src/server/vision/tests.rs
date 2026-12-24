@@ -40,8 +40,23 @@ use crate::{
     transport::{FdBudget, RelayBackend, TcpRelay, TcpRelayConfig},
 };
 
+mod quic;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const USER: UserId = UserId::new([0x33; 16]);
+
+#[tokio::test]
+async fn abandoned_handoff_before_carrier_commit_resets_the_client() {
+    let (mut client, inbound) = tcp_pair().await;
+    let (reader, writer) = inbound.into_split();
+    drop(super::abort::PendingHandoffWriter::new(writer));
+    drop(reader);
+    let error = timeout(TEST_TIMEOUT, client.read(&mut [0]))
+        .await
+        .expect("aborted transfer must release the socket")
+        .expect_err("aborted transfer must never send a clean FIN");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn successful_handoff_reunite_preserves_graceful_carrier_close() {
@@ -2129,6 +2144,7 @@ async fn xudp_keep_rejects_a_different_handoff_tag_in_the_opening_or_a_later_rec
         first_byte_timeout_ms: None,
         warm_tcp: Some(false),
         udp_port: None,
+        quic_port: None,
         udp_mtu: Some(1280),
     });
     let handler = handler_with_routes(

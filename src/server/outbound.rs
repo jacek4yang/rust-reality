@@ -559,6 +559,9 @@ impl CompiledOutbound {
     }
 
     fn deactivate_warm_pool(&self) {
+        if let Self::Handoff(Some(line)) = self {
+            line.retire_quic();
+        }
         if let Some(pool) = self.warm_pool() {
             let _deactivated = pool.deactivate();
         }

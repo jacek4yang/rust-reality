@@ -165,6 +165,10 @@ pub struct HandoffOutboundConfig {
     /// same number as `port`, on UDP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port: Option<u16>,
+    /// Dedicated UDP port for reliable Handoff TCP streams over QUIC.
+    /// Omit to disable QUIC. Must differ from the effective XUDP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
     /// Fixed IP-layer path MTU for the native UDP channel, 576 to 9000.
     /// Absent means automatic path MTU discovery, which is the recommended
     /// setting; set it only on paths that discard both probes and ICMP.

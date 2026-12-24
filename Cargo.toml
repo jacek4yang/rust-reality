@@ -23,7 +23,7 @@ base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 clap = { version = "4.6.5", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 chacha20 = { version = "0.10.1", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize", "pkcs8", "alloc"] }
 # All cryptographic draws enter through crypto::entropy::fill.
 getrandom = "0.4.3"
 futures-util = "0.3.33"
@@ -31,6 +31,10 @@ hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 ml-kem = { version = "0.3.2", default-features = false, features = ["zeroize"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh"] }
+# QUIC carries optional Handoff TCP streams between authenticated nodes.
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 regex = { version = "1.12.3", default-features = false, features = ["perf", "std", "unicode"] }
 # The cryptographic implementation boundary (ADR 0023): X25519 from
 # s2n-bignum's assembly, `no_std`, and the repository-owned cryptographic
@@ -114,13 +118,9 @@ allocation-counter = "0.8.1"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 ring = { version = "0.17.14", default-features = false }
 tokio = { version = "1.53.3", default-features = false, features = ["test-util", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
-# Test-only genuine HTTP/3 over SOCKS5 UDP ASSOCIATE (PR Q2). Never linked into
-# the production binary; `cargo tree -e normal` must not show these.
-quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
+# HTTP/3 stays test-only for genuine traffic over SOCKS5 UDP ASSOCIATE.
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-rcgen = "0.13.2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 bytes = "1"
 http = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }

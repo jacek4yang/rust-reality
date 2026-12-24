@@ -19,40 +19,35 @@ successful transfer:
 
 - the **landing** reconstructs the TLS 1.3 record layers, holds the session
   keys, dials the destination, and runs the standard Vision relay;
-- the **line node** becomes a thin raw relay: it splices client TLS ciphertext
-  against the handoff socket in both directions and never touches TLS or Vision
-  state for that session again.
+- the **line node** forwards the client's TLS ciphertext in both directions.
+  It can splice TCP sockets or copy bytes through a reliable QUIC stream.
+  LANDING owns the client TLS and Vision state in both cases.
 
 | | NXR | Handoff |
 | --- | --- | --- |
 | landing can read the stream | yes | **yes** (holds transferred session keys) |
-| line node after transfer | relays plaintext for the connection's life | thin raw ciphertext splice (no TLS/Vision) |
+| line node after transfer | relays plaintext for the connection's life | forwards client ciphertext |
 | LINE↔LANDING hop content | plaintext of the authenticated flow | client TLS ciphertext |
 | where session keys live after setup | line node only | **landing** (its memory is part of the secrecy boundary) |
 | landing must be trusted with content | yes | yes |
 
-Two consequences follow, and both are worth having:
-
-**Per-byte TLS/Vision work moves to the landing.** After the one-time transfer
-the line node's steady state is a splice pump, not AEAD or Vision. That is
-edge-compute migration: the public line node sheds crypto CPU when a stronger
-private landing is available. Measured evidence lives in
+**Per-byte client TLS and Vision work moves to the landing.** QUIC adds
+its own packet encryption and congestion control on the private hop. The
+TCP splice measurements apply to the TCP path. See
 [performance.md](../performance.md#handoff-line-node-offload-measured-single-host).
 
-**The private hop carries ciphertext, not NXR plaintext.** Observers of the
-LINE↔LANDING link see TLS record sizes and timing, not payload. That does
-*not* mean the landing cannot read the stream — it holds the live session
-keys and is inside the session's secrecy boundary. See
+**The private hop carries ciphertext.** Observers can still see traffic
+sizes and timing. The landing holds the live session keys and can read the
+stream. See
 [architecture.md](../architecture.md#handoff-session-transfer),
 [protocol.md](../protocol.md#handoff-the-internal-session-transfer-hop), and
 [threat-model.md](../threat-model.md#handoff-boundary).
 
 ## What it costs
 
-The transfer is a cryptographic operation per connection rather than per byte,
-so the cost is at setup, not throughput. LINE and LANDING must implement the
-same continuation-state contract. A shared release family or unchanged
-configuration is not proof of wire compatibility.
+LINE seals each transfer attempt and LANDING verifies it before dialing.
+Both nodes must implement the same continuation-state contract. A shared
+release family or unchanged configuration is not proof of wire compatibility.
 
 ## The keys
 
@@ -148,6 +143,35 @@ or unreliable:
 | `firstByteTimeoutMs` | 15000 | waiting for the landing's first byte |
 
 Leave them alone unless a measured problem says otherwise.
+
+## Optional QUIC streams for TCP
+
+QUIC is **off by default**. To enable it for the examples above, add
+`"quicPort": 7444` inside LANDING's `landing` object and LINE's
+`outbounds.landing-1` object. Keep TCP 7443 reachable. Client settings and
+the native XUDP channel on UDP 7443 stay unchanged.
+
+1. Choose a dedicated UDP port from 1 to 65535. It must differ from the
+   effective XUDP port on both ends. If `udpPort` is omitted, XUDP uses
+   `port` on LINE and each listener's port on LANDING.
+2. Run `rust-reality check --config config.json` on each node. Allow UDP
+   7444 on LANDING only from the LINE addresses. Drain and restart LANDING,
+   then reload LINE. To disable QUIC, remove the field and reload LINE
+   first, then drain and restart LANDING with its field removed.
+3. Open several TCP sessions. LINE starts the QUIC handshake on demand in
+   the background. A new session uses TCP whenever no healthy QUIC stream
+   is immediately available, including during setup. LINE may take time to
+   detect a new UDP outage. Sessions assigned to QUIC before detection can
+   still fail.
+
+Each QUIC stream carries one Handoff session. LANDING applies its current
+HND1 credentials to each new stream and shares the replay cache with all
+TCP listeners. If a QUIC write provably stopped short of a complete HND1
+message, LINE can make one fresh, separately sealed attempt on a new TCP
+connection. Once the complete message has been written, LINE never replays
+it on another transport. An established session cannot migrate to TCP.
+A failed session needs a new client connection. See
+[ADR 0084](../../adr/0084-handoff-over-quic-streams.md).
 
 ## UDP (XUDP) over the native channel
 
@@ -250,6 +274,7 @@ TCP Handoff and client configuration are unchanged.
 | `outbounds.landing-1.landingPublicKey` | public half of `landing.privateKey` | be a pair |
 | `outbounds.landing-1.port` | `listeners[].port` | be equal |
 | `outbounds.landing-1.udpPort` (default `port`) | `landing.udpPort` (default listener port) | be equal |
+| `outbounds.landing-1.quicPort` | `landing.quicPort` | match to enable QUIC |
 
 `check` reads one file and cannot verify a key *pair* across two machines. A
 mismatched pair produces a transfer the landing cannot open, which is a
@@ -300,11 +325,10 @@ admission. An earlier binary cannot import version-3 state or take over a live
 LANDING-owned session. Existing sessions continue only while their original
 owners remain running. Do not roll back one reachable endpoint independently.
 
-## Rotating without dropping traffic
+## Rotating Handoff keys
 
-Because both machines are yours, Handoff credentials can be rotated with an
-overlap window. The landing accepts its current pair plus a bounded list of
-retired ones:
+HND1 accepts the current keys and a bounded list of retired keys during
+rotation. The example below changes both keys.
 
 ```json
 {
@@ -318,11 +342,18 @@ retired ones:
 }
 ```
 
-1. **Landing**: new pair active, old pair listed as previous. Reload. It now
-   accepts both.
-2. **Line node**: switch to the new `psk` and `landingPublicKey`. Reload. It
-   now sends only the new one.
-3. **Landing**: delete the retired entries. Reload. The window closes.
+1. On LANDING, activate the new keys and list the old ones as previous.
+   If QUIC is enabled and the active `landing.psk` changes, drain the
+   landing and **restart** it. Otherwise reload it.
+2. On every LINE, update the outbound `psk` and `landingPublicKey`, then
+   reload. Verify new sessions before closing the rotation window.
+3. On LANDING, remove the retired entries and reload.
+
+Only the active PSK determines the two QUIC TLS identities.
+`previousPsks` covers HND1 transfers and native XUDP OPEN messages.
+While the active PSKs differ, LINE can use TCP if LANDING still accepts
+its HND1 credentials. To keep service available, route new sessions to
+another landing before draining the one being restarted.
 
 Step 3 is not optional. A retired key still opens a sealed transfer while it
 is listed, so the forward-secrecy property this rotation exists to restore is
@@ -330,8 +361,8 @@ not restored until it is gone. The landing logs
 `handoff_rotation_window_open` once per generation while the list is
 non-empty, so an unfinished rotation stays visible.
 
-Landing keys are hot, so each of those three reloads is a SIGHUP, and no
-connection is dropped by any of them.
+Changing only `landing.privateKey`, `previousPrivateKeys`, or `previousPsks`
+takes effect on reload. Existing sessions keep their original keys.
 
 ## Choosing between NXR and Handoff
 
