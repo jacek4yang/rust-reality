@@ -55,8 +55,11 @@
   这不是原生 QUIC，也不是已测量的加速。
 - TCP 和 XUDP 都由实际出网的节点[解析目标域名](docs/zh-CN/configuration/dns-and-network.md#路由与-dns)。
   Direct 由 LINE 解析，NXR 和 Handoff 由 LANDING 解析。IP 分流规则需要时，LINE 也会查询。
-  **升级到 v2.5.0 时，先升级 LANDING，再升级 LINE。** 旧版接收端可能丢弃以域名
-  为目标的数据报。升级后请分别使用 IP 地址和域名测试 XUDP 回包。
+  **从 v2.5.0 之前的版本升级时，先升级 LANDING，再升级 LINE。** 旧版接收端可能
+  丢弃以域名为目标的数据报。升级后请分别使用 IP 地址和域名测试 XUDP 回包。
+- [TCP 预连接池](docs/adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
+  会在空闲连接到期前提前补足最低储备。请求恰好遇到多条连接集中到期时，
+  可以省去一次 TCP 建连往返。
 - 方向级 Vision Direct：每个方向在认证完成的瞬间就切换到 raw 内核 relay
   （优先 `splice`），分裂脑从结构上不可能发生。
 - 可选 Handoff 拓扑：线路机可以通过一条已认证的密封信道，把已接受会话的
@@ -89,7 +92,7 @@
 
 ## 与 Xray-core 的性能对比
 
-v2.5.0 保留下表的历史测量结果及其原始硬件信息。
+v2.5.1 保留下表的历史测量结果及其原始硬件信息。
 当前密码学实现选择及证据边界见
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md)。
 

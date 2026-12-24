@@ -360,6 +360,18 @@ failure。顺序 collector 和会重复排队正在收集 class 的 controller �
 ClientHello class 会有意留在 warm-live 路径。这是保守的已验证 class 优化，
 不是对所有 TLS 行为都完全相同的声明。
 
+## v2.5.1 发布证据
+
+在[本地 Handoff 对照测试](benchmarks.md#v251-发布对比证据)中，恰好在空闲连接
+到期时发出的 48 次请求在 v2.5.1 中全部命中预连接，v2.5.0 在同一时段命中 0 次。
+RTT 为 100 ms 时，收到首个正文字节的时间中位数从 205 ms 降至 105 ms。
+RTT 为 200 ms 时，从 405 ms 降至 205 ms。到期前、到期后及关闭预连接时，
+各组中位数差异都小于 1 ms。[提前续接](../adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
+需要短暂容纳新旧连接。命中已验证的预建握手配置时，会跳过实时伪装站连接。
+
+当 ClientFinished 前有兼容用的 ChangeCipherSpec 时，服务端复用记录缓冲区和计时器。
+这一段读取与验证的内存分配从 4 次降至 2 次。没有 ChangeCipherSpec 时仍为 2 次。
+
 ## v2.5.0 发布证据
 
 v2.5.0 的 Handoff 将等待相同 DNS 结果的数据报分组，并限制[每个会话和监听器的排队量](../adr/0082-bound-handoff-dns-by-target-and-bytes.md)。
