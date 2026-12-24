@@ -17,10 +17,10 @@ use crate::protocol::reality::{
     AuthKey, ClientHello, SESSION_ID_LEN, X25519_GROUP, X25519_MLKEM768_GROUP,
     client_hello::fixtures,
     tls13::{
-        CertificateIdentity, CipherSuite, ContentType, CoverHandshakePlan,
+        CertificateIdentity, CipherSuite, ClientFinishedReadError, ContentType, CoverHandshakePlan,
         CoverHandshakeRecordShape, MAX_TLS_RECORD_WIRE_LEN, ServerHelloTemplate, Tls13KeySchedule,
-        Tls13RecordLayer, TrafficKeys, TrafficSecret, change_cipher_spec_record,
-        encrypted_extensions, finished_message, read_client_finished,
+        Tls13RecordLayer, TlsRecordReadErrorKind, TrafficKeys, TrafficSecret,
+        change_cipher_spec_record, encrypted_extensions, finished_message, read_client_finished,
     },
 };
 
@@ -789,6 +789,79 @@ fn flight_and_client_finished() -> (super::ServerFlight, Tls13RecordLayer, Vec<u
     )
     .expect("client record state must initialize");
     (flight, client_records, finished)
+}
+
+#[tokio::test]
+async fn client_finished_uses_one_record_buffer_and_timer_with_or_without_ccs() {
+    use std::task::{Context, Poll, Waker};
+
+    for with_ccs in [false, true] {
+        let (flight, mut client_records, finished) = flight_and_client_finished();
+        let mut record = Vec::new();
+        client_records
+            .seal_into(ContentType::Handshake, &finished, 0, &mut record)
+            .unwrap();
+        let mut wire = Vec::new();
+        if with_ccs {
+            wire.extend_from_slice(&change_cipher_spec_record());
+        }
+        wire.extend_from_slice(&record);
+        wire.extend_from_slice(b"next");
+        let mut reader = wire.as_slice();
+        let measured = allocation_counter::measure(|| {
+            let mut read = std::pin::pin!(read_client_finished(
+                &mut reader,
+                flight,
+                Duration::from_secs(1)
+            ));
+            assert!(matches!(
+                read.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        });
+        assert_eq!(reader, b"next");
+        assert!(
+            measured.count_total <= 2,
+            "with_ccs={with_ccs} {measured:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_finished_ccs_keeps_the_original_deadline_and_only_the_new_prefix() {
+    let (flight, _, _) = flight_and_client_finished();
+    let (mut peer, mut reader) = duplex(32);
+    let timeout = Duration::from_secs(3);
+    let start = tokio::time::Instant::now();
+    let prefix = [23, 3, 3];
+    let (result, ()) = tokio::join!(read_client_finished(&mut reader, flight, timeout), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        peer.write_all(&change_cipher_spec_record()).await.unwrap();
+        peer.write_all(&prefix).await.unwrap();
+    });
+    let Err(ClientFinishedReadError::Record(error)) = result else {
+        panic!("incomplete Finished must time out");
+    };
+    assert!(matches!(error.kind(), TlsRecordReadErrorKind::Timeout));
+    assert_eq!(error.wire_prefix(), prefix);
+    assert_eq!(start.elapsed(), timeout);
+}
+
+#[tokio::test]
+async fn client_finished_accepts_only_one_exact_ccs() {
+    let (flight, _, _) = flight_and_client_finished();
+    let mut invalid = change_cipher_spec_record();
+    invalid[5] ^= 1;
+    assert!(matches!(
+        read_client_finished(&mut invalid.as_slice(), flight, Duration::from_secs(1)).await,
+        Err(ClientFinishedReadError::InvalidChangeCipherSpec)
+    ));
+    let (flight, _, _) = flight_and_client_finished();
+    let repeated = change_cipher_spec_record().repeat(2);
+    assert!(matches!(
+        read_client_finished(&mut repeated.as_slice(), flight, Duration::from_secs(1)).await,
+        Err(ClientFinishedReadError::UnexpectedRecord)
+    ));
 }
 
 /// Seals `message` as the client's first handshake-direction record and asks

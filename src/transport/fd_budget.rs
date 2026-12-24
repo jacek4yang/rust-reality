@@ -168,6 +168,12 @@ impl FdBudget {
         self.inner.used.load(Ordering::Acquire)
     }
 
+    /// Whether speculative work fits below the listener's pause threshold.
+    /// This is only a scheduling hint. Each dial still needs a real permit.
+    pub(crate) fn below_pressure_with(&self, additional: u64) -> bool {
+        self.in_use().saturating_add(additional) < self.inner.high_watermark
+    }
+
     /// Returns the largest simultaneous reservation observed.
     #[must_use]
     pub fn peak_in_use(&self) -> u64 {

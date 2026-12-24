@@ -221,6 +221,9 @@ checkout 只转移一次 socket 及其 descriptor/authority permit；relay 不�
 速率、实测 connect latency、recent burst 与现有 ready/connecting 工作；压力和不可变
 generation 替换会先清理未用的推测状态。
 
+控制器会在最低储备即将到期时提前补拨。旧连接在被取用、被新连接替换或到期之前
+仍可使用。补拨时机和并发限制见 [ADR 0083](../adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)。
+
 Handoff/NXR LANDING 用独立有界阶段容纳这些安静 socket：
 
 ```text

@@ -123,3 +123,4 @@ of the law is what it is.
 | [0079](0079-handoff-udp-before-open.md) | Bound Handoff UDP ciphertext before OPEN | Accepted |
 | [0081](0081-resolve-destinations-at-egress.md) | Resolve destinations at egress | Accepted |
 | [0082](0082-bound-handoff-dns-by-target-and-bytes.md) | Bound Handoff DNS by target and bytes | Accepted |
+| [0083](0083-renew-the-warm-tcp-reserve-before-expiry.md) | Renew the warm TCP reserve before expiry | Accepted |

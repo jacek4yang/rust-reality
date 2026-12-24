@@ -5,11 +5,12 @@
 
 use std::{error::Error, fmt, time::Duration};
 
-use tokio::{io::AsyncRead, time::Instant};
+use tokio::io::AsyncRead;
 
 use super::{
-    EstablishedTls, RealityHandshakeError, ServerFlight, TlsRecordReadError,
-    change_cipher_spec_record, read_tls_record,
+    EstablishedTls, IdleDeadline, RealityHandshakeError, ServerFlight, TlsRecordReadError,
+    TlsRecordReadErrorKind, buffered_failure, change_cipher_spec_record, read_tls_record_into,
+    record_storage,
 };
 
 const OUTER_APPLICATION_DATA: u8 = 23;
@@ -71,27 +72,32 @@ pub async fn read_client_finished<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
-        return Err(ClientFinishedReadError::Timeout);
-    };
-    let first = read_tls_record(reader, deadline.saturating_duration_since(Instant::now()))
+    // Arm once for the entire flight. An optional CCS shares both the
+    // deadline and the exact-record storage with the following Finished.
+    let mut idle = IdleDeadline::new();
+    idle.reset(timeout)
+        .map_err(|_| ClientFinishedReadError::Timeout)?;
+    let mut wire = record_storage().map_err(|_| {
+        ClientFinishedReadError::Record(buffered_failure(
+            TlsRecordReadErrorKind::RecordTooLarge,
+            &[],
+        ))
+    })?;
+    let mut length = read_tls_record_into(reader, &mut wire, &mut idle)
         .await
         .map_err(ClientFinishedReadError::Record)?;
-    let encrypted = if first.outer_content_type() == OUTER_CHANGE_CIPHER_SPEC {
-        if first.wire() != change_cipher_spec_record() {
+    if wire[0] == OUTER_CHANGE_CIPHER_SPEC {
+        if wire[..length] != change_cipher_spec_record() {
             return Err(ClientFinishedReadError::InvalidChangeCipherSpec);
         }
-        read_tls_record(reader, deadline.saturating_duration_since(Instant::now()))
+        length = read_tls_record_into(reader, &mut wire, &mut idle)
             .await
-            .map_err(ClientFinishedReadError::Record)?
-    } else {
-        first
-    };
-    if encrypted.outer_content_type() != OUTER_APPLICATION_DATA {
+            .map_err(ClientFinishedReadError::Record)?;
+    }
+    if wire[0] != OUTER_APPLICATION_DATA {
         return Err(ClientFinishedReadError::UnexpectedRecord);
     }
-    let mut wire = encrypted.into_wire();
     flight
-        .verify_client_finished(&mut wire)
+        .verify_client_finished(&mut wire[..length])
         .map_err(ClientFinishedReadError::Verify)
 }
