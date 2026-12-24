@@ -142,6 +142,11 @@ impl VisionHandler {
                 HandoffLineError::LandingRejected,
             ));
         }
+        line.relay_completed(
+            self.relay.fd_budget(),
+            outcome.inbound_to_outbound(),
+            outcome.outbound_to_inbound(),
+        );
         // The counts are raw ciphertext bytes moved by the relay, matching how
         // the Direct transition counts its raw phase.
         Ok(VisionRelayStats {

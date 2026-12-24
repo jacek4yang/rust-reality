@@ -47,21 +47,32 @@ Quinn owns UDP I/O through an accounted socket until its last poller drops.
 
 ### Selection and failure
 
-LINE establishes a single connection on demand per configured outbound and
-generation. A cold request immediately takes TCP. A ready path must have
-recent acknowledgement progress, acceptable RTT relative to TCP where
-available, no recent excessive loss and available stream credit. Sample ACKs
-independently of checkouts. An old ACK discovered after a long silence must
-never make the first new request look healthy. Suppress repeated failed
-dials with capped exponential backoff. Release idle transports and stop
-speculation under pressure or on generation retirement.
+LINE shares one demand-driven carrier per configured outbound and generation.
+A cold request immediately takes TCP. Dial on the second cold request in
+eight seconds or after a successful relay moves at least 128 KiB of
+ciphertext in either direction. A completion can warm the pool but cannot
+open a stream. One unused handshake can cost more bytes than many small
+requests. A permanently warm carrier incurs keepalives and repeated handshakes
+at LANDING's idle limit. Retain a quiet connection for ten seconds and
+extend that deadline to thirty seconds after bulk use. Suppress repeated
+failed dials with capped exponential backoff. Retire idle connections under
+pressure or on generation retirement.
 
-Observe the reverse path too. At an idle sample compare all received QUIC
-datagram payload bytes since the preceding idle sample with the client
-ciphertext forwarded for that batch. This avoids counting queued concurrent
-responses as waste. Expensive batches trigger a cooldown for new streams.
-Aborted responses may contribute to the difference. The measurement cannot
-include datagrams lost before they arrive or provide a hard traffic limit.
+Check stream credit, RTT, loss and ACK freshness before granting a stream.
+Sample ACKs independently of checkouts so reading an old counter after a
+silence cannot refresh its timestamp. Also time the first stream opened
+without further ACK progress. Subsequent streams cannot renew that grace
+period. A falling smoothed RTT over two ACK samples allows a wider delay
+bound during recovery. Freshness, loss and traffic limits still apply.
+
+At idle samples compare received QUIC datagram payload bytes with the
+client ciphertext forwarded since the preceding idle point. This avoids
+counting queued concurrent responses as waste. Repeated expensive batches
+increase the cooldown on that carrier up to twenty seconds. A sufficiently
+large efficient batch clears the escalation. Small control exchanges cannot
+establish that a download path recovered. Aborted responses may contribute
+to the difference. The measurement cannot include datagrams lost before
+arrival or provide a hard traffic limit.
 
 Keep [ADR 0007](0007-adaptive-line-to-landing-warm-connections.md)'s
 irreversible complete-write boundary. A partial QUIC write permits exactly

@@ -158,18 +158,28 @@ the native XUDP channel on UDP 7443 stay unchanged.
    7444 on LANDING only from the LINE addresses. Drain and restart LANDING,
    then reload LINE. To disable QUIC, remove the field and reload LINE
    first, then drain and restart LANDING with its field removed.
-3. Open several TCP sessions. LINE starts the QUIC handshake on demand in
-   the background. A new session uses TCP whenever no healthy QUIC stream
-   is immediately available, including during setup. LINE may take time to
-   detect a new UDP outage. Sessions assigned to QUIC before detection can
-   still fail.
+3. Open two small TCP sessions on the same outbound within eight seconds.
+   Both use TCP while LINE starts a background QUIC handshake on the second
+   request. After the handshake, open another session and check
+   `handoff_transport` in LINE's debug log.
 
-When the connection goes idle, LINE compares QUIC payload bytes received
-with ciphertext delivered to clients. If at least 128 KiB arrived and the
-extra bytes exceed 25% of the delivered volume, new sessions prefer TCP for
-five seconds. This protects later sessions. It cannot cap an ongoing
-download or count lost packets. Idle QUIC connections send small keepalives
-and are normally released after ten seconds without active streams.
+One isolated small request does not start QUIC. A successful relay of at
+least 128 KiB of ciphertext in either direction also triggers a background
+dial, even after the first TCP session. LINE shares one QUIC connection
+across clients of that outbound. It sends small keepalives and normally
+releases the connection after ten seconds without streams. A large relay
+extends retention until 30 seconds after it completes. Resource pressure,
+reload or a peer closing the connection can end the reserve earlier.
+
+New sessions take TCP immediately during setup, when stream capacity runs
+out or when acknowledgements stall, delay grows or loss is excessive.
+Once QUIC has no active streams, LINE compares the datagram payload bytes
+received in that batch with ciphertext delivered to clients. If at least
+128 KiB arrived and the extra bytes exceed 25% of the delivered volume,
+LINE stops assigning streams to that connection for five seconds. Repeated
+expensive batches extend this to ten and then twenty seconds. An efficient
+batch of at least 128 KiB resets the penalty. This check cannot count
+packets lost before arrival or cap an ongoing download.
 
 Each QUIC stream carries one Handoff session. LANDING applies its current
 HND1 credentials to each new stream and shares the replay cache with all

@@ -211,8 +211,10 @@ in LANDING startup logs, compare `quicPort` and the active PSK on both
 nodes, and check the UDP firewall rule for that port. XUDP uses its own
 port. A working XUDP channel does not establish QUIC reachability.
 
-Temporarily set `log.level` to `debug` on LINE and reload. Open and close
-several Handoff TCP sessions, then inspect their `connection_completed` events.
+Temporarily set `log.level` to `debug` on LINE and reload. Start two small
+sessions on the same outbound within eight seconds, then a third after
+the handshake has had time to complete. Close them and inspect their
+`connection_completed` events. Isolated small requests can all take TCP.
 `handoff_transport` reports the transport actually used, `tcp` or `quic`.
 Other sessions omit the field. `relay_backend` describes how bytes moved.
 Restore the previous log level and reload after testing.

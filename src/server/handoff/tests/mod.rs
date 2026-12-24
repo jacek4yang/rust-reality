@@ -55,7 +55,7 @@ use crate::{
         vision::{VisionHandler, VisionSessionError},
         warm_pool::WarmPoolAuthority,
     },
-    transport::{FdBudget, TcpRelay, TcpRelayConfig},
+    transport::{FdBudget, RelayStats, TcpRelay, TcpRelayConfig},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -69,10 +69,14 @@ fn test_relay() -> TcpRelay {
 }
 
 fn test_landing_handler() -> HandoffLandingHandler {
+    test_landing_handler_with_psk(PSK)
+}
+
+fn test_landing_handler_with_psk(psk: [u8; 32]) -> HandoffLandingHandler {
     let replay = HandoffReplayCache::new(1_024, Duration::from_secs(120))
         .expect("test replay cache must compile");
     HandoffLandingHandler::new(
-        HandoffLandingKeys::single(HandoffPsk::new(PSK), StaticX25519Key::new(&LANDING_SECRET)),
+        HandoffLandingKeys::single(HandoffPsk::new(psk), StaticX25519Key::new(&LANDING_SECRET)),
         replay,
         30,
         Duration::from_secs(1),
@@ -314,6 +318,7 @@ async fn run_shared_landing_session(
         &line,
         accept_tcp(&landing_listener, &landing_handler),
         "tcp",
+        SMALL_SESSION,
     )
     .await;
 }
@@ -321,17 +326,20 @@ async fn run_shared_landing_session(
 async fn accept_tcp(
     listener: &TcpListener,
     handler: &HandoffLandingHandler,
-) -> io::Result<crate::transport::RelayStats> {
-    let (stream, _) = listener.accept().await?;
-    handler.handle(stream).await.map_err(io::Error::other)
+) -> Result<RelayStats, HandoffLandingError> {
+    let (stream, _) = listener.accept().await.expect("LANDING TCP accept");
+    handler.handle(stream).await
 }
+
+const SMALL_SESSION: (&[u8], &[u8]) = (b"ping-more", b"pong");
 
 async fn exchange_vision(
     consume_cover_shaped_fake_ticket: bool,
     line_handler: &VisionHandler,
-    landing: impl Future<Output = io::Result<crate::transport::RelayStats>>,
+    landing: impl Future<Output = Result<RelayStats, HandoffLandingError>>,
     expected_transport: &str,
-) {
+    (upload, reply): (&[u8], &[u8]),
+) -> crate::server::vision::VisionRelayStats {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("destination must bind");
@@ -356,7 +364,8 @@ async fn exchange_vision(
     );
     let established =
         RealityEstablished::from_test_parts(TlsApplicationIo::new(server, established_tls), USER);
-    let request = vision_request(destination_address.port(), b"ping");
+    let (prefetched, more) = upload.split_at(4);
+    let request = vision_request(destination_address.port(), prefetched);
 
     let exchange = async {
         let line = line_handler.handle(established);
@@ -369,11 +378,7 @@ async fn exchange_vision(
             client_write_records
                 .seal_into(ContentType::ApplicationData, &request, 0, &mut burst)
                 .map_err(io::Error::other)?;
-            let mut more = Vec::new();
-            client_write_records
-                .seal_into(ContentType::ApplicationData, b"-more", 0, &mut more)
-                .map_err(io::Error::other)?;
-            burst.extend_from_slice(&more);
+            burst.extend_from_slice(&seal_application_records(&mut client_write_records, more)?);
             let mut close_record = Vec::new();
             client_write_records
                 .seal_into(ContentType::Alert, &[1, 0], 0, &mut close_record)
@@ -428,7 +433,7 @@ async fn exchange_vision(
             let (mut destination, _) = destination_listener.accept().await?;
             let mut received = Vec::new();
             destination.read_to_end(&mut received).await?;
-            destination.write_all(b"pong").await?;
+            destination.write_all(reply).await?;
             destination.shutdown().await?;
             Ok::<_, io::Error>(received)
         };
@@ -443,25 +448,30 @@ async fn exchange_vision(
 
     assert_eq!(
         destination_result.expect("destination I/O must succeed"),
-        b"ping-more",
+        upload,
         "prefetched and post-boundary records must arrive byte-exactly, in order"
     );
     assert_eq!(
         client_result.expect("client I/O must succeed"),
-        b"pong",
+        reply,
         "the resumed downlink must decrypt byte-exactly at the client"
     );
-    assert_eq!(landing_stats.inbound_to_outbound_bytes(), 9);
-    assert_eq!(landing_stats.outbound_to_inbound_bytes(), 4);
+    assert_eq!(
+        landing_stats.inbound_to_outbound_bytes(),
+        upload.len() as u64
+    );
+    assert_eq!(
+        landing_stats.outbound_to_inbound_bytes(),
+        reply.len() as u64
+    );
     assert!(
         line_stats.downlink_bytes() > 0,
         "LINE must report the raw downlink ciphertext it relayed: up={} down={}",
         line_stats.uplink_bytes(),
         line_stats.downlink_bytes()
     );
-    // The whole client burst fit LINE's reader buffer, so it traveled
-    // inside the sealed continuation and the uplink relay legitimately
-    // moved zero bytes.
+    // Small uploads may fit entirely inside the sealed continuation.
+    line_stats
 }
 
 fn egress_registry(name: &str, outbound: OutboundConfig) -> OutboundRegistry {

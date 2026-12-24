@@ -177,6 +177,14 @@ impl HandoffLine {
         self.first_byte_timeout
     }
 
+    pub(crate) fn relay_completed(&self, budget: &FdBudget, uplink: u64, downlink: u64) {
+        if uplink.max(downlink) >= 128 * 1024
+            && let Some(pool) = &self.quic
+        {
+            pool.warm_after_bulk(&self.address, &self.connector, budget, self.connect_timeout);
+        }
+    }
+
     pub(crate) fn retire_quic(&self) {
         if let Some(pool) = &self.quic {
             pool.retire();

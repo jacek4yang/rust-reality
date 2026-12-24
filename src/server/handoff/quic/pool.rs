@@ -28,6 +28,8 @@ use super::{STREAMS, socket, tls};
 // Sample the authenticated ACK counter in the existing connection driver.
 // A later checkout must never date an old ACK to the instant it was requested.
 const SAMPLE: Duration = Duration::from_millis(125);
+const BURST: Duration = Duration::from_secs(8);
+const BULK_QUIET: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_secs(10);
 const BACKOFF: Duration = Duration::from_secs(5);
 
@@ -45,6 +47,30 @@ struct State {
     retry: Option<Instant>,
     failures: u32,
     retired: bool,
+    demand: Demand,
+}
+
+/// Only cold requests count toward opening a carrier. An established
+/// carrier has its own last-use clock, independent of individual flows.
+#[derive(Default)]
+struct Demand {
+    last_cold: Option<Instant>,
+    last_bulk: Option<Instant>,
+}
+
+impl Demand {
+    fn repeated(&mut self, now: Instant) -> bool {
+        self.last_cold
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) <= BURST)
+    }
+
+    fn expired(&self, last_use: Instant, now: Instant) -> bool {
+        now.duration_since(last_use) >= QUIET
+            && self
+                .last_bulk
+                .is_none_or(|last| now.duration_since(last) >= BULK_QUIET)
+    }
 }
 
 struct Session {
@@ -59,10 +85,16 @@ struct Session {
 struct Health {
     observed: Instant,
     acknowledgements: u64,
+    sampled_rtt: Duration,
+    falling: u8,
     received: u64,
     sent: u64,
     lost: u64,
     hold_until: Option<Instant>,
+    // The oldest opening since the last ACK progress. New requests cannot
+    // continually reset the deadline during an outage.
+    pending: Option<(Instant, u64)>,
+    expensive_batches: u8,
 }
 
 impl Health {
@@ -70,16 +102,26 @@ impl Health {
         Self {
             observed: now,
             acknowledgements: stats.frame_rx.acks,
+            sampled_rtt: stats.path.rtt,
+            falling: 0,
             received: stats.udp_rx.bytes,
             sent: stats.path.sent_packets,
             lost: stats.path.lost_packets,
             hold_until: None,
+            pending: None,
+            expensive_batches: 0,
         }
     }
 
     fn observe(&mut self, stats: &ConnectionStats, now: Instant) {
         let path = &stats.path;
         if stats.frame_rx.acks > self.acknowledgements {
+            self.falling = if path.rtt < self.sampled_rtt {
+                self.falling.saturating_add(1)
+            } else {
+                0
+            };
+            self.sampled_rtt = path.rtt;
             self.acknowledgements = stats.frame_rx.acks;
             self.observed = now;
         }
@@ -89,7 +131,7 @@ impl Health {
             self.sent = path.sent_packets;
             self.lost = path.lost_packets;
             if lost >= 4 && lost.saturating_mul(10) >= sent {
-                self.hold_until = Some(now + BACKOFF);
+                self.hold(now + BACKOFF);
             }
         }
     }
@@ -101,8 +143,38 @@ impl Health {
     fn drained(&mut self, received: u64, delivered: u64, now: Instant) {
         let wire = received.saturating_sub(self.received);
         self.received = received;
-        if wire >= 128 * 1024 && wire > delivered.saturating_add(delivered / 4) {
-            self.hold_until = Some(now + BACKOFF);
+        if wire < 128 * 1024 {
+            return;
+        }
+        if wire > delivered.saturating_add(delivered / 4) {
+            // A short run of control traffic cannot prove the reverse path
+            // recovered. Only a substantial, efficient batch resets this.
+            self.hold(now + BACKOFF * (1 << self.expensive_batches));
+            self.expensive_batches = (self.expensive_batches + 1).min(2);
+        } else {
+            self.expensive_batches = 0;
+        }
+    }
+
+    fn hold(&mut self, until: Instant) {
+        self.hold_until = Some(self.hold_until.map_or(until, |old| old.max(until)));
+    }
+
+    fn delay_limit(tcp: Option<Duration>) -> Duration {
+        tcp.map_or(Duration::from_secs(1), |rtt| {
+            (rtt * 2).max(Duration::from_millis(180))
+        })
+    }
+
+    fn stalled(&self, now: Instant, acks: u64, tcp: Option<Duration>) -> bool {
+        self.pending.is_some_and(|(opened, previous)| {
+            acks <= previous && now.duration_since(opened) >= Self::delay_limit(tcp)
+        })
+    }
+
+    fn opened(&mut self, now: Instant, acks: u64) {
+        if self.pending.is_none_or(|(_, previous)| acks > previous) {
+            self.pending = Some((now, acks));
         }
     }
 
@@ -110,9 +182,14 @@ impl Health {
         // Opening a stream is local. A still-open connection by itself says
         // nothing about recent delivery, especially after UDP goes silent.
         let silent = (path_rtt * 4).clamp(Duration::from_millis(500), Duration::from_secs(3));
-        let limit = tcp.map_or(Duration::from_secs(1), |rtt| {
-            (rtt * 3).max(Duration::from_millis(250))
-        });
+        // Quinn smooths RTT. Allow the wider bound only after two
+        // consecutive ACK samples show improvement, never on a rise.
+        let limit = match tcp {
+            Some(rtt) if self.falling >= 2 && path_rtt <= self.sampled_rtt => {
+                (rtt * 3).max(Duration::from_millis(250))
+            }
+            _ => Self::delay_limit(tcp),
+        };
         self.hold_until.is_none_or(|until| now >= until)
             && path_rtt <= limit
             && now.duration_since(self.observed) <= silent
@@ -179,21 +256,60 @@ impl Pool {
         }
         if let Some(session) = &mut state.session {
             let conn = &session.connection;
-            if conn.close_reason().is_some() || !session.health.usable(conn.rtt(), now, tcp) {
+            let stats = conn.stats();
+            let acks = stats.frame_rx.acks;
+            if conn.close_reason().is_some()
+                || !session.health.usable(stats.path.rtt, now, tcp)
+                || session.health.stalled(now, acks, tcp)
+            {
                 return None;
             }
             let permit = session.slots.clone().try_acquire_owned().ok()?;
             let (send, recv) = conn.open_bi().now_or_never()?.ok()?;
             session.last_use = now;
+            session.health.opened(now, acks);
             let delivered = Arc::clone(&session.delivered);
             state.failures = 0;
             return Some(QuicStream::new(send, recv).with_permit(permit, delivered));
         }
+        if state.demand.repeated(now) {
+            self.dial(&mut state, address, connector, budget, timeout, now);
+        }
+        None
+    }
+
+    /// A completed transfer can warm the next one, never reserve a stream.
+    pub(in crate::server::handoff) fn warm_after_bulk(
+        self: &Arc<Self>,
+        address: &Arc<str>,
+        connector: &DestinationConnector,
+        budget: &FdBudget,
+        timeout: Duration,
+    ) {
+        let mut state = self.lock();
+        if state.retired || !self.allowed(budget) {
+            return;
+        }
+        let now = Instant::now();
+        state.demand.last_bulk = Some(now);
+        self.dial(&mut state, address, connector, budget, timeout, now);
+    }
+
+    fn dial(
+        self: &Arc<Self>,
+        state: &mut State,
+        address: &Arc<str>,
+        connector: &DestinationConnector,
+        budget: &FdBudget,
+        timeout: Duration,
+        now: Instant,
+    ) {
+        // The same task owns the dial and the lifetime of the ready session.
         if state.task.is_some()
             || state.retry.is_some_and(|t| now < t)
             || !budget.below_pressure_with(2)
         {
-            return None;
+            return;
         }
 
         let weak = Arc::downgrade(self);
@@ -234,7 +350,6 @@ impl Pool {
             })
             .abort_handle(),
         );
-        None
     }
 
     async fn drive(weak: Weak<Self>, connection: Option<Connection>, budget: &FdBudget) {
@@ -277,7 +392,10 @@ impl Pool {
                 return;
             };
             let mut state = pool.lock();
-            let Some(session) = &mut state.session else {
+            let State {
+                session, demand, ..
+            } = &mut *state;
+            let Some(session) = session else {
                 return;
             };
             let now = Instant::now();
@@ -285,9 +403,7 @@ impl Pool {
             if !idle {
                 session.last_use = now;
             }
-            if closed
-                || (idle
-                    && (!pool.allowed(budget) || now.duration_since(session.last_use) >= QUIET))
+            if closed || (idle && (!pool.allowed(budget) || demand.expired(session.last_use, now)))
             {
                 state.session = None;
                 state.task = None;
