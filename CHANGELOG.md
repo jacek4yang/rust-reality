@@ -4,6 +4,8 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-24
+
 - Renew the minimum TCP reserve before idle sockets expire together. Keep
   usable connections available during replacement within the existing limits.
 - Reuse the server's TLS record buffer and timer when a compatibility

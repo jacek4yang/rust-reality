@@ -463,6 +463,22 @@ that is the consensus rule working, and relaxing it is a separate decision.
 The before/after binaries were built from the same tree with only
 `src/protocol/reality/tls13/cover_profile.rs` differing.
 
+## v2.5.1 release evidence
+
+In the [local Handoff comparison](benchmarks.md#v251-release-comparison-evidence),
+the v2.5.1 warm pool served all 48 requests timed to coincide with idle expiry,
+up from zero on v2.5.0. Median time to the first body byte fell from
+205 to 105 ms at 100 ms RTT and from 405 to 205 ms at 200 ms RTT.
+Before and after expiry and with preconnection disabled, median changes
+were under 1 ms. [Early renewal](../adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
+briefly needs capacity for both old and new connections. A validated
+cover profile bypasses the live cover connection.
+
+When a compatibility ChangeCipherSpec precedes ClientFinished, the
+server reuses its record buffer and timer. The read and verification
+step allocated twice instead of four times. Without ChangeCipherSpec
+it still allocated twice.
+
 ## v2.5.0 release evidence
 
 In v2.5.0, Handoff groups datagrams awaiting the same DNS answer within

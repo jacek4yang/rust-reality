@@ -434,6 +434,16 @@ and RSS growth over the soak with zero transfer failures.
 - Results are measurements of this host and are not a universal
   performance claim.
 
+## v2.5.1 release comparison evidence
+
+For v2.5.1, [PR #556](https://github.com/jacek4yang/rust-reality/pull/556) compares
+v2.5.0 with the development build at `fccca4d0`. Stock Xray 26.10.31
+sent one request per independent pool. The Handoff test alternated build
+order over 12 blocks and checked all 384 response bodies. It measured time
+from the local SOCKS connection attempt to the first HTTP body byte. Only
+the LINE to LANDING link had simulated delay. The historical Xray tables
+retain their original binaries and host attribution.
+
 ## v2.5.0 release comparison evidence
 
 The v2.5.0 DNS tests give LINE and LANDING different answers for one
