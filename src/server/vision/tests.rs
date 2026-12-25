@@ -1377,6 +1377,52 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
     );
 }
 
+#[tokio::test]
+async fn a_short_outer_prefix_still_leaves_the_next_record_in_the_first_flight() {
+    let (mut client, server) = tcp_pair().await;
+    let (mut source, destination) = tcp_pair().await;
+    let (tls, _, mut records) = tls_states();
+    let (_reader, mut writer) = TlsApplicationIo::new(server, tls).into_owned_split();
+    let (read, _write) = destination.into_split();
+    let mut nested = super::NestedRecordReader::new(read);
+    // Force a separate short read, then provide more than a full batch.
+    let prefix = [0x91; 123];
+    let body: Vec<_> = (0..100_000_u32).map(|n| (n % 251) as u8).collect();
+    let exchange = async {
+        source.write_all(&prefix).await.expect("prefix");
+        let mut response = Vec::new();
+        loop {
+            let mut wire = read_tls_record(&mut client, TEST_TIMEOUT)
+                .await
+                .expect("record")
+                .into_wire();
+            let opened = records.open_in_place(&mut wire).expect("open");
+            if opened.content_type() == ContentType::Alert {
+                assert_eq!(opened.plaintext(), [1, 0]);
+                break;
+            }
+            assert_eq!(opened.content_type(), ContentType::ApplicationData);
+            if response.len() < 1024 {
+                assert!(opened.plaintext().len() <= 8 * 1024);
+            }
+            response.extend_from_slice(opened.plaintext());
+            if response.len() == prefix.len() {
+                source.write_all(&body).await.expect("body");
+                source.shutdown().await.expect("end");
+            }
+        }
+        assert_eq!(response, [prefix.as_slice(), &body].concat());
+    };
+    let relay = super::framing::relay_outer_downlink(&mut nested, &mut writer, TEST_TIMEOUT);
+    let (copied, ()) = timeout(TEST_TIMEOUT, async { tokio::join!(relay, exchange) })
+        .await
+        .expect("exchange");
+    assert_eq!(
+        copied.expect("relay"),
+        length_u64(prefix.len() + body.len())
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn outer_downlink_forwards_bytes_buffered_by_classification() {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
