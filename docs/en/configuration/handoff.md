@@ -199,7 +199,10 @@ The check contains no client data and cannot open a destination. An outage
 after confirmation can still interrupt the session.
 
 When an active stream stops receiving, LINE can prefer a healthy TCP
-pool for new requests before waiting on another QUIC check.
+pool for new requests before waiting on another QUIC check. After one
+second of silence, new demand can also trigger one empty QUIC probe
+without delaying TCP. Another such probe requires ACK progress.
+A later transfer must still pass its own delivery check.
 During setup, stream exhaustion, missing ACK progress or a loss cooldown,
 new sessions take TCP immediately. When a new low or rising RTT reveals
 severe jitter relative to TCP, LINE can favor TCP for ten seconds.

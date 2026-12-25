@@ -267,6 +267,14 @@ impl Health {
             && tcp.is_some_and(|rtt| now.duration_since(self.last_rx.1) >= rtt.min(SAMPLE) / 2)
     }
 
+    // A stalled stream may wait several seconds for QUIC's next retransmit.
+    // Let renewed demand send one empty FIN after a second of silence.
+    // The current ACK counter must advance before we can do this again.
+    fn can_probe_silent_stream(&self, now: Instant, acks: u64) -> bool {
+        now.duration_since(self.last_rx.1) >= Duration::from_secs(1)
+            && self.pending.is_none_or(|(_, previous)| acks > previous)
+    }
+
     fn stalled(&self, now: Instant, acks: u64, tcp: Option<Duration>) -> bool {
         self.pending.is_some_and(|(opened, previous)| {
             acks <= previous && now.duration_since(opened) >= Self::delay_limit(tcp)
@@ -386,16 +394,24 @@ impl Pool {
                 || health.hold_until.is_some_and(|until| now < until)
                 || health.jittery(now, tcp)
                 || health.stalled(now, stats.frame_rx.acks, tcp)
-                || (prefer_tcp
-                    && session.slots.available_permits() < STREAMS as usize
-                    && health.quiet_in_flight(now, stats.udp_rx.bytes, tcp))
             {
+                return None;
+            }
+            let quiet = prefer_tcp
+                && session.slots.available_permits() < STREAMS as usize
+                && health.quiet_in_flight(now, stats.udp_rx.bytes, tcp);
+            if quiet && !health.can_probe_silent_stream(now, stats.frame_rx.acks) {
                 return None;
             }
             let permit = session.slots.clone().try_acquire_owned().ok()?;
             let mut probe = conn.open_uni().now_or_never()?.ok()?;
             probe.finish().ok()?;
             health.opened(now, stats.frame_rx.acks);
+            // Recovery probes never grant a stream. This request takes TCP
+            // immediately, and a future transfer still requires its own FIN.
+            if quiet {
+                return None;
+            }
             let wait = health
                 .latency_limit(stats.path.rtt, Some(tcp.unwrap_or(stats.path.rtt)))
                 .min(PROBE_LIMIT)

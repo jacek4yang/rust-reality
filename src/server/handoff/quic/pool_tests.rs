@@ -461,3 +461,85 @@ fn bulk_history_is_scoped_to_inbound_user_and_destination() {
     }
     assert!(demand.take_preference(pool.workload("in", &[1; 16], &first), now));
 }
+
+#[test]
+fn a_silent_stream_needs_a_full_second_and_ack_progress_to_probe_again() {
+    let start = Instant::now();
+    let mut stats = ConnectionStats::default();
+    let mut health = Health::new(&stats, start);
+    let second = Duration::from_secs(1);
+    assert!(!health.can_probe_silent_stream(start + second - Duration::from_millis(1), 9));
+    assert!(health.can_probe_silent_stream(start + second, 9));
+    health.opened(start + second, 9);
+    assert!(!health.can_probe_silent_stream(start + second * 3, 9));
+    stats.frame_rx.acks = 10;
+    stats.udp_rx.bytes += 1;
+    health.observe(&stats, start + second * 3);
+    assert!(!health.can_probe_silent_stream(start + second * 3, 10));
+    assert!(health.can_probe_silent_stream(start + second * 4, 10));
+}
+
+#[tokio::test]
+async fn recovery_fin_is_empty_immediate_and_never_shared_with_a_transfer() {
+    let budget = FdBudget::new(16);
+    let (client, peer) = super::super::test_pair().await;
+    let timeout = Duration::from_secs(3);
+    let connector = DestinationConnector::new(timeout);
+    let host = Arc::from("127.0.0.1");
+    let pool = Arc::new(Pool::new(1, &[33; 32]).unwrap());
+    let driver = Pool::drive(Arc::downgrade(&pool), Some(client), &budget);
+    tokio::pin!(driver);
+    assert!(driver.as_mut().now_or_never().is_none());
+    let checkout = || {
+        pool.checkout(
+            &host,
+            &connector,
+            &budget,
+            timeout,
+            (Some(Duration::from_millis(100)), true),
+            0,
+        )
+    };
+    let slots = {
+        let mut state = pool.lock();
+        let now = Instant::now();
+        state.demand.completed(7, true, now);
+        state.demand.completed(7, true, now);
+        let session = state.session.as_mut().unwrap();
+        session.health.last_rx.1 = now - Duration::from_secs(1);
+        session.slots.clone()
+    };
+    let active = slots.clone().try_acquire_owned().unwrap();
+    // No matching demand means no probe even after a long silence.
+    assert!(matches!(checkout().now_or_never(), Some(None)));
+    {
+        let mut state = pool.lock();
+        assert!(state.session.as_ref().unwrap().health.pending.is_none());
+        let now = Instant::now();
+        state.demand.completed(0, true, now);
+        state.demand.completed(0, true, now);
+    }
+    // Neither checkout yields to the peer. Only one FIN can be in flight.
+    for _ in 0..2 {
+        assert!(matches!(checkout().now_or_never(), Some(None)));
+        assert_eq!(slots.available_permits(), STREAMS as usize - 1);
+    }
+    let mut fin = time::timeout(timeout, peer.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fin.read_to_end(0).await.unwrap().is_empty());
+    drop(active);
+    pool.lock().demand.completed(0, true, Instant::now());
+    // Even after delivery the next checkout has to wait for its own FIN.
+    let mut next = Box::pin(checkout());
+    assert!(next.as_mut().now_or_never().is_none());
+    let _stream = time::timeout(timeout, next).await.unwrap().unwrap();
+    let mut second = time::timeout(timeout, peer.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second.read_to_end(0).await.unwrap().is_empty());
+    assert!(peer.accept_uni().now_or_never().is_none());
+    assert!(peer.accept_bi().now_or_never().is_none());
+}

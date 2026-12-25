@@ -37,6 +37,13 @@ the existing cold-demand path available. While a stream is in flight,
 unchanged receive counters can favor TCP before a new probe. The current
 counter overrides the sampler. This observation can only decline QUIC.
 
+A stream waiting for its final acknowledgement can otherwise leave
+recovery entirely to the transport retransmission timer. After one
+second of silence, demand may send one empty unidirectional FIN using
+the existing stream and pressure limits. Return to TCP immediately.
+The existing pending counter prevents repetition without ACK progress.
+This adds no timer or task and grants no delivery proof to a transfer.
+
 ## Capacity and consequences
 
 Extend [ADR 0083](0083-renew-the-warm-tcp-reserve-before-expiry.md) for
