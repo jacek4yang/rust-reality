@@ -62,7 +62,7 @@ impl Command {
 }
 
 /// A destination address carried by a VLESS request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Address {
     /// A four-byte IPv4 address.
     Ipv4(Ipv4Addr),
@@ -75,7 +75,7 @@ pub enum Address {
 }
 
 /// A destination address and port.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Destination {
     address: Address,
     port: u16,

@@ -2,6 +2,7 @@
 //! Never make this session wait for a dial or for another stream's credit.
 
 use std::{
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -37,6 +38,7 @@ const BACKOFF: Duration = Duration::from_secs(5);
 
 pub(in crate::server::handoff) struct Pool {
     config: quinn::ClientConfig,
+    workload_hash: RandomState,
     authority: Option<WarmPoolAuthority>,
     port: u16,
     state: Mutex<State>,
@@ -58,6 +60,16 @@ struct State {
 struct Demand {
     last_cold: Option<Instant>,
     last_bulk: Option<Instant>,
+    // Only keep a keyed fingerprint, never the credential or destination.
+    // Direct mapping bounds memory and makes eviction a TCP preference.
+    transfers: [Option<Bulk>; STREAMS as usize],
+}
+
+#[derive(Clone, Copy)]
+struct Bulk {
+    key: u64,
+    completed: Instant,
+    remaining: u8,
 }
 
 impl Demand {
@@ -65,6 +77,46 @@ impl Demand {
         self.last_cold
             .replace(now)
             .is_some_and(|last| now.duration_since(last) <= BURST)
+    }
+
+    fn slot(&mut self, key: u64) -> &mut Option<Bulk> {
+        &mut self.transfers[key as usize % STREAMS as usize]
+    }
+
+    fn completed(&mut self, key: u64, bulk: bool, now: Instant) {
+        if bulk {
+            self.last_bulk = Some(now);
+        }
+        let slot = self.slot(key);
+        if bulk {
+            let repeated = slot.is_some_and(|last| {
+                last.key == key && now.duration_since(last.completed) < BULK_QUIET
+            });
+            *slot = Some(Bulk {
+                key,
+                completed: now,
+                remaining: if repeated { 2 } else { 0 },
+            });
+        } else if slot.is_some_and(|last| last.key == key) {
+            *slot = None;
+        }
+    }
+
+    // A client can open the next connection before the previous QUIC
+    // relay has drained its FIN. Allow that one overlap, but never let
+    // one pair of downloads steer an entire burst away from ready TCP.
+    fn take_preference(&mut self, key: u64, now: Instant) -> bool {
+        let Some(last) = self.slot(key) else {
+            return false;
+        };
+        if last.key != key
+            || now.duration_since(last.completed) >= BULK_QUIET
+            || last.remaining == 0
+        {
+            return false;
+        }
+        last.remaining -= 1;
+        true
     }
 
     fn recent_bulk(&self, now: Instant) -> bool {
@@ -94,6 +146,7 @@ struct Health {
     min_rtt: Duration,
     jitter_until: Option<Instant>,
     received: u64,
+    last_rx: (u64, Instant),
     sent: u64,
     lost: u64,
     hold_until: Option<Instant>,
@@ -113,6 +166,7 @@ impl Health {
             min_rtt: Duration::MAX,
             jitter_until: None,
             received: stats.udp_rx.bytes,
+            last_rx: (stats.udp_rx.bytes, now),
             sent: stats.path.sent_packets,
             lost: stats.path.lost_packets,
             hold_until: None,
@@ -122,6 +176,9 @@ impl Health {
     }
 
     fn observe(&mut self, stats: &ConnectionStats, now: Instant) {
+        if self.last_rx.0 != stats.udp_rx.bytes {
+            self.last_rx = (stats.udp_rx.bytes, now);
+        }
         let path = &stats.path;
         if stats.frame_rx.acks > self.acknowledgements {
             self.falling = if path.rtt < self.sampled_rtt {
@@ -201,6 +258,15 @@ impl Health {
         })
     }
 
+    // If an existing stream has stopped receiving, spare the next
+    // session a probe timeout. The observation already lags by up to a
+    // sampling interval. Prefer TCP after half a TCP RTT of silence,
+    // capped at half a sample. Fresh counters override an old sample.
+    fn quiet_in_flight(&self, now: Instant, bytes: u64, tcp: Option<Duration>) -> bool {
+        bytes == self.last_rx.0
+            && tcp.is_some_and(|rtt| now.duration_since(self.last_rx.1) >= rtt.min(SAMPLE) / 2)
+    }
+
     fn stalled(&self, now: Instant, acks: u64, tcp: Option<Duration>) -> bool {
         self.pending.is_some_and(|(opened, previous)| {
             acks <= previous && now.duration_since(opened) >= Self::delay_limit(tcp)
@@ -245,6 +311,7 @@ impl Pool {
     pub(in crate::server::handoff) fn new(port: u16, psk: &[u8; 32]) -> std::io::Result<Self> {
         Ok(Self {
             config: super::client_config(psk)?,
+            workload_hash: RandomState::new(),
             authority: None,
             port,
             state: Mutex::default(),
@@ -279,20 +346,31 @@ impl Pool {
         state.session = None;
     }
 
+    pub(in crate::server::handoff) fn workload(
+        &self,
+        inbound: &str,
+        user: &[u8; 16],
+        destination: &crate::protocol::vless::Destination,
+    ) -> u64 {
+        self.workload_hash.hash_one((inbound, user, destination))
+    }
+
     pub(in crate::server::handoff) async fn checkout(
         self: &Arc<Self>,
         address: &Arc<str>,
         connector: &DestinationConnector,
         budget: &FdBudget,
         timeout: Duration,
-        (tcp, ready): (Option<Duration>, bool),
+        (tcp, prefer_tcp): (Option<Duration>, bool),
+        key: u64,
     ) -> Option<QuicStream> {
         let (probe, permit, started, wait) = {
             let mut state = self.lock();
             let now = Instant::now();
-            // A ready TCP socket avoids spending an RTT on a path check
-            // for a workload with no recent bulk transfers.
-            if state.retired || !self.allowed(budget) || (ready && !state.demand.recent_bulk(now)) {
+            if state.retired || !self.allowed(budget) {
+                return None;
+            }
+            if prefer_tcp && !state.demand.take_preference(key, now) {
                 return None;
             }
             let Some(session) = &mut state.session else {
@@ -308,6 +386,9 @@ impl Pool {
                 || health.hold_until.is_some_and(|until| now < until)
                 || health.jittery(now, tcp)
                 || health.stalled(now, stats.frame_rx.acks, tcp)
+                || (prefer_tcp
+                    && session.slots.available_permits() < STREAMS as usize
+                    && health.quiet_in_flight(now, stats.udp_rx.bytes, tcp))
             {
                 return None;
             }
@@ -353,21 +434,25 @@ impl Pool {
         Some(QuicStream::new(send, recv).with_permit(permit, delivered))
     }
 
-    /// A completed transfer can warm the next one, never reserve a stream.
-    pub(in crate::server::handoff) fn warm_after_bulk(
+    /// Warming a carrier and opting into its RTT cost are separate decisions.
+    pub(in crate::server::handoff) fn relay_completed(
         self: &Arc<Self>,
         address: &Arc<str>,
         connector: &DestinationConnector,
         budget: &FdBudget,
         timeout: Duration,
+        key: u64,
+        bulk: bool,
     ) {
         let mut state = self.lock();
-        if state.retired || !self.allowed(budget) {
+        if state.retired || (bulk && !self.allowed(budget)) {
             return;
         }
         let now = Instant::now();
-        state.demand.last_bulk = Some(now);
-        self.dial(&mut state, address, connector, budget, timeout, now);
+        state.demand.completed(key, bulk, now);
+        if bulk {
+            self.dial(&mut state, address, connector, budget, timeout, now);
+        }
     }
 
     fn dial(

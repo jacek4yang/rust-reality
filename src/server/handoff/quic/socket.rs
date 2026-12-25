@@ -72,6 +72,12 @@ pub(super) fn endpoint(
     permit: FdPermit,
 ) -> io::Result<Endpoint> {
     let fd = rr_linux::udp::bind_listener(addr)?;
+    if server.is_none() {
+        // LINE receives bursts from a shared download window. A small
+        // kernel queue can drop them before Quinn gets a chance to poll.
+        // Tuning is optional, including on hosts that deny setsockopt.
+        let _ = rr_linux::udp::request_receive_queue(&fd, super::WINDOW_BYTES as usize);
+    }
     let socket = TokioRuntime.wrap_udp_socket(fd.into())?;
     let socket = Arc::new(AccountedSocket {
         socket,

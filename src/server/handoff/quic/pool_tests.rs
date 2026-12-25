@@ -52,12 +52,12 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
     let host = Arc::from("127.0.0.1");
     let timeout = Duration::from_secs(3);
     let connector = DestinationConnector::new(timeout);
-    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false), 0);
     time::timeout(timeout, async {
         let pressure = budget.try_acquire(15).unwrap();
         assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
-        pool.warm_after_bulk(&host, &connector, &budget, timeout);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
         assert!(pool.lock().task.is_none());
         drop(pressure);
         assert!(checkout().await.is_none());
@@ -68,7 +68,7 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
             tokio::task::yield_now().await;
         }
         assert_eq!(budget.in_use(), 2);
-        pool.warm_after_bulk(&host, &connector, &budget, timeout);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
         let mut streams: Vec<_> = futures_util::future::join_all((0..STREAMS).map(|_| checkout()))
             .await
             .into_iter()
@@ -77,7 +77,7 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
         assert!(checkout().await.is_none());
         assert_eq!(budget.in_use(), 2);
         pool.retire();
-        pool.warm_after_bulk(&host, &connector, &budget, timeout);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
         assert!(pool.lock().task.is_none());
         assert!(checkout().await.is_none());
         streams[0].sender().write_all(b"active").await.unwrap();
@@ -98,7 +98,7 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     let timeout = Duration::from_millis(100);
     let connector = DestinationConnector::new(timeout);
     let budget = FdBudget::new(8);
-    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false), 0);
     for _ in 0..100 {
         assert!(checkout().await.is_none());
     }
@@ -112,7 +112,7 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     .await
     .unwrap();
     assert!(checkout().await.is_none());
-    pool.warm_after_bulk(&host, &connector, &budget, timeout);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
     let state = pool.lock();
     assert_eq!(state.failures, 1);
     assert!(state.task.is_none());
@@ -284,13 +284,14 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
             &budget,
             timeout,
             (Some(Duration::from_millis(100)), true),
+            0,
         )
     };
     for _ in 0..3 {
         assert!(checkout().await.is_none());
     }
     assert!(pool.lock().task.is_none());
-    pool.warm_after_bulk(&host, &connector, &budget, timeout);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
     let peer = time::timeout(timeout, async {
         let peer = server.accept().await.unwrap().await.unwrap();
         while pool.lock().session.is_none() {
@@ -305,7 +306,11 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
         let session = state.session.as_ref().unwrap();
         (session.slots.clone(), session.connection.clone())
     };
+    // The first bulk completion only warmed the path.
+    assert!(matches!(checkout().now_or_never(), Some(None)));
+    assert!(peer.accept_uni().now_or_never().is_none());
     // The first poll queues just a FIN, before the peer task can run.
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     assert_eq!(slots.available_permits(), STREAMS as usize - 1);
@@ -317,12 +322,14 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
         .unwrap();
     assert!(empty.read_to_end(0).await.unwrap().is_empty());
 
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     let pressure = budget.try_acquire(13).unwrap();
     assert!(pending.await.is_none());
     drop(pressure);
     assert_eq!(slots.available_permits(), STREAMS as usize);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     pool.retire();
@@ -349,7 +356,7 @@ async fn a_late_fin_cannot_grant_a_stream_or_make_the_next_request_wait() {
     let driver = Pool::drive(Arc::downgrade(&pool), Some(client), &budget);
     tokio::pin!(driver);
     assert!(driver.as_mut().now_or_never().is_none());
-    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false));
+    let checkout = || pool.checkout(&host, &connector, &budget, timeout, (None, false), 0);
     time::pause();
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
@@ -379,4 +386,78 @@ fn a_short_loss_sample_can_recover_sooner_but_never_cancels_a_longer_hold() {
     stats.path.lost_packets += 4;
     health.observe(&stats, now + SAMPLE);
     assert_eq!(health.hold_until, Some(now + BACKOFF));
+}
+
+#[test]
+fn repeated_bulk_allows_one_overlap_only_for_the_same_target() {
+    let now = Instant::now();
+    let mut demand = Demand::default();
+    let a = 1;
+    let b = 2;
+    let collision = a + u64::from(STREAMS);
+    demand.completed(a, true, now);
+    assert!(!demand.take_preference(a, now));
+    demand.completed(a, true, now);
+    assert!(!demand.take_preference(b, now));
+    assert!(!demand.take_preference(collision, now));
+    demand.completed(collision, false, now);
+    assert!(demand.take_preference(a, now));
+    assert!(demand.take_preference(a, now));
+    assert!(!demand.take_preference(a, now));
+    demand.completed(a, true, now);
+    demand.completed(b, true, now);
+    demand.completed(b, true, now);
+    demand.completed(a, false, now);
+    assert!(!demand.take_preference(a, now));
+    assert!(demand.take_preference(b, now));
+
+    demand.completed(a, true, now);
+    demand.completed(a, true, now);
+    demand.completed(collision, true, now);
+    assert!(!demand.take_preference(a, now));
+    assert!(!demand.take_preference(collision, now));
+    demand.completed(collision, true, now);
+    assert!(!demand.take_preference(collision, now + BULK_QUIET));
+    demand.completed(collision, true, now + BULK_QUIET);
+    assert!(!demand.take_preference(collision, now + BULK_QUIET));
+}
+
+#[test]
+fn reception_during_a_transfer_overrides_the_last_quiet_sample() {
+    let mut stats = ConnectionStats::default();
+    let now = Instant::now();
+    let mut health = Health::new(&stats, now);
+    let rtt = Some(Duration::from_millis(100));
+    assert!(!health.quiet_in_flight(now + Duration::from_millis(49), 0, rtt));
+    assert!(health.quiet_in_flight(now + Duration::from_millis(50), 0, rtt));
+    assert!(!health.quiet_in_flight(now + SAMPLE, 0, None));
+    assert!(health.quiet_in_flight(now + SAMPLE, 0, rtt));
+    stats.udp_rx.bytes = 80_000;
+    assert!(!health.quiet_in_flight(now + SAMPLE, stats.udp_rx.bytes, rtt));
+    health.observe(&stats, now + SAMPLE);
+    assert!(!health.quiet_in_flight(now + SAMPLE, stats.udp_rx.bytes, rtt));
+    assert!(health.quiet_in_flight(now + SAMPLE * 2, stats.udp_rx.bytes, rtt));
+}
+
+#[test]
+fn bulk_history_is_scoped_to_inbound_user_and_destination() {
+    use crate::protocol::vless::{Address, Destination};
+    let pool = Pool::new(443, &[5; 32]).unwrap();
+    let target = |name: &str, port| Destination::new(Address::Domain(name.into()), port);
+    let first = target("a.example", 443);
+    let key = pool.workload("in", &[1; 16], &first);
+    let now = Instant::now();
+    let mut demand = Demand::default();
+    demand.completed(key, true, now);
+    demand.completed(key, true, now);
+    for other in [
+        pool.workload("other", &[1; 16], &first),
+        pool.workload("in", &[2; 16], &first),
+        pool.workload("in", &[1; 16], &target("b.example", 443)),
+        pool.workload("in", &[1; 16], &target("a.example", 80)),
+    ] {
+        assert!(!demand.take_preference(other, now));
+        demand.completed(other, false, now);
+    }
+    assert!(demand.take_preference(pool.workload("in", &[1; 16], &first), now));
 }

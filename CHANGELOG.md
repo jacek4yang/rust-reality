@@ -9,6 +9,10 @@ All notable user-facing changes to this project are documented in this file.
   small workloads, checks QUIC delivery before submitting a new session
   and backs off on severe jitter or excess traffic. Each QUIC check costs
   about one RTT. A submitted transfer is never replayed.
+- Keep Handoff short requests on healthy TCP after isolated large downloads.
+  Scope QUIC preference to repeated transfers by the same user to the same
+  destination. Give slow Handoff peers one bounded startup batch and allow
+  more kernel receive space for LINE downloads over QUIC.
 - Require a LANDING restart for changes to the bound Handoff UDP port.
   On QUIC-enabled LANDING nodes, changing the active PSK also needs a restart.
 - Reset the client on Handoff setup failure before a transfer completes.

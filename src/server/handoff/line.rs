@@ -114,14 +114,17 @@ impl HandoffLine {
         if settings.warm_tcp.unwrap_or(true)
             && let Some((generation, authority, policy)) = warm
         {
-            line.pool = Some(AdaptiveTcpPool::new(
-                Arc::from(format!("{}:{}", settings.address, settings.port)),
-                generation,
-                line.connector.clone(),
-                fd_budget.clone(),
-                authority,
-                policy,
-            ));
+            line.pool = Some(
+                AdaptiveTcpPool::new(
+                    Arc::from(format!("{}:{}", settings.address, settings.port)),
+                    generation,
+                    line.connector.clone(),
+                    fd_budget.clone(),
+                    authority,
+                    policy,
+                )
+                .with_handoff_startup(),
+            );
         }
         Some(line)
     }
@@ -177,11 +180,22 @@ impl HandoffLine {
         self.first_byte_timeout
     }
 
-    pub(crate) fn relay_completed(&self, budget: &FdBudget, uplink: u64, downlink: u64) {
-        if uplink.max(downlink) >= 128 * 1024
-            && let Some(pool) = &self.quic
-        {
-            pool.warm_after_bulk(&self.address, &self.connector, budget, self.connect_timeout);
+    pub(crate) fn relay_completed(
+        &self,
+        budget: &FdBudget,
+        key: Option<u64>,
+        uplink: u64,
+        downlink: u64,
+    ) {
+        if let (Some(pool), Some(key)) = (&self.quic, key) {
+            pool.relay_completed(
+                &self.address,
+                &self.connector,
+                budget,
+                self.connect_timeout,
+                key,
+                uplink.max(downlink) >= 128 * 1024,
+            );
         }
     }
 
@@ -196,8 +210,11 @@ impl HandoffLine {
         fd_budget: &FdBudget,
         state: &ContinuationState,
         client_random: [u8; 32],
-    ) -> Result<HandoffCarrier, HandoffLineError> {
+    ) -> Result<(HandoffCarrier, Option<u64>), HandoffLineError> {
+        let mut workload = None;
         if let Some(quic) = &self.quic {
+            let key = quic.workload(state.inbound_tag(), state.user_id(), state.destination());
+            workload = Some(key);
             let tcp = self
                 .pool
                 .as_ref()
@@ -210,6 +227,7 @@ impl HandoffLine {
                     fd_budget,
                     self.connect_timeout,
                     tcp,
+                    key,
                 )
                 .await
             {
@@ -220,7 +238,7 @@ impl HandoffLine {
                 match write_all_counted_before(stream.sender(), &message, deadline).await {
                     Ok(committed) => {
                         committed.commit_transport_ownership();
-                        return Ok(HandoffCarrier::Quic(stream));
+                        return Ok((HandoffCarrier::Quic(stream), workload));
                     }
                     Err(failure) => {
                         // Only this error proves HND1 was never completely
@@ -231,14 +249,14 @@ impl HandoffLine {
                         return self
                             .transfer_cold(fd_budget, state, client_random)
                             .await
-                            .map(|(tcp, permit)| HandoffCarrier::Tcp(tcp, permit));
+                            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), workload));
                     }
                 }
             }
         }
         self.transfer(fd_budget, state, client_random)
             .await
-            .map(|(tcp, permit)| HandoffCarrier::Tcp(tcp, permit))
+            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), workload))
     }
 
     /// Dials LANDING and writes the one sealed transfer message.

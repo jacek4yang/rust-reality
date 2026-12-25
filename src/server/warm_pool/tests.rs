@@ -242,6 +242,7 @@ fn timeout_refill(pool: &AdaptiveTcpPool) {
     super::handle_dial_completion(
         &pool.inner,
         super::DialOutcome {
+            startup: false,
             result: Err(super::DestinationConnectError::TimedOut { timeout }),
             elapsed: timeout,
         },
@@ -1112,4 +1113,230 @@ async fn renewal_overlaps_only_the_floor_and_shrink_keeps_the_newest() {
         newest
     );
     pool.deactivate();
+}
+
+async fn handoff_startup_pool(policy: &WarmConnectionPolicy) -> (CoverFixture, AdaptiveTcpPool) {
+    use futures_util::StreamExt;
+    let (fixture, pool) = primed_pool(policy).await;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(&pool.inner, &mut dials);
+    assert!(dials.is_empty(), "other peers keep only the reserve");
+    let pool = pool.with_handoff_startup();
+    super::reconcile(&pool.inner, &mut dials);
+    super::reconcile(&pool.inner, &mut dials);
+    assert_eq!(pool.snapshot().connecting, policy.refill_batch);
+    // As in primed_pool, give the entire batch identical admission and
+    // renewal times. Real loopback completions differ by microseconds.
+    time::resume();
+    let mut completed = Vec::new();
+    while let Some(mut outcome) = dials.next().await {
+        assert!(outcome.result.is_ok());
+        outcome.elapsed = Duration::from_millis(200);
+        completed.push(outcome);
+    }
+    time::pause();
+    for outcome in completed {
+        super::handle_dial_completion(&pool.inner, outcome);
+        super::reconcile(&pool.inner, &mut dials);
+        assert!(dials.is_empty());
+    }
+    assert_eq!(
+        pool.snapshot().ready,
+        policy.min_ready + policy.refill_batch
+    );
+    assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+    assert_eq!(
+        pool.snapshot().refill,
+        u64::from(policy.min_ready + policy.refill_batch)
+    );
+    (fixture, pool)
+}
+
+#[tokio::test]
+async fn handoff_learns_the_first_burst_without_refilling_unused_startup_capacity() {
+    let policy = WarmConnectionPolicy {
+        min_ready: 2,
+        max_ready: 8,
+        max_connecting: 6,
+        refill_batch: 5,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    let inner = &pool.inner;
+    time::advance(Duration::from_secs(2)).await;
+    let start = time::Instant::now();
+    let mut dials = super::FuturesUnordered::new();
+    for _ in 0..4 {
+        drop(
+            pool.checkout()
+                .expect("one-shot reserve must survive the burst"),
+        );
+        super::adjust_if_due(inner, time::Instant::now());
+    }
+    assert_eq!(pool.snapshot().ready, 3);
+    assert_eq!(
+        super::next_maintenance_deadline(inner, start),
+        start + super::ADAPT_INTERVAL
+    );
+    time::advance(super::ADAPT_INTERVAL).await;
+    super::prune_and_adjust(inner, time::Instant::now());
+    super::reconcile(inner, &mut dials);
+    assert_eq!(pool.snapshot().target_ready, 4);
+    assert_eq!(dials.len(), 1);
+    assert_eq!(pool.snapshot().checkout_miss, 0);
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn idle_handoff_releases_the_startup_surplus_and_only_renews_the_floor() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    let inner = &pool.inner;
+    let now = time::Instant::now();
+    let trim = super::next_maintenance_deadline(inner, now);
+    assert!(trim > now && trim <= now + inner.policy.lifetime / 2);
+    time::advance(trim - now).await;
+    super::prune_and_adjust(inner, trim);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    assert!(dials.is_empty());
+    assert_eq!(pool.snapshot().ready, policy.min_ready);
+    assert_eq!(inner.fd_budget.in_use(), u64::from(policy.min_ready));
+    let renewal = super::next_maintenance_deadline(inner, trim);
+    assert!(renewal > trim);
+    time::advance(renewal - trim).await;
+    super::reconcile(inner, &mut dials);
+    assert_eq!(pool.snapshot().connecting, policy.min_ready);
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn handoff_startup_yields_to_other_pools_even_below_fd_pressure() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let pool = pool.with_handoff_startup();
+    let inner = &pool.inner;
+    let active = inner.fd_budget.try_acquire(30).expect("other users");
+    assert_eq!(inner.fd_budget.pressure(), FdPressure::Normal);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    assert!(dials.is_empty());
+    drop(active);
+    super::reconcile(inner, &mut dials);
+    assert!(dials.is_empty(), "a skipped startup is never retried");
+    pool.deactivate();
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn handoff_startup_skips_fast_peers_and_an_explicit_zero_floor() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let pool = pool.with_handoff_startup();
+    super::lock(&pool.inner.state).connect_latency_ewma_ms = 1.0;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(&pool.inner, &mut dials);
+    assert!(dials.is_empty());
+    pool.deactivate();
+    time::resume();
+
+    let policy = WarmConnectionPolicy {
+        min_ready: 0,
+        ..policy
+    };
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let pool = pool.with_handoff_startup();
+    super::lock(&pool.inner.state).connect_latency_ewma_ms = 200.0;
+    super::reconcile(&pool.inner, &mut dials);
+    assert!(dials.is_empty());
+    pool.deactivate();
+}
+
+#[tokio::test]
+async fn handoff_shortage_is_visible_until_growth_or_refills_are_blocked() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let inner = &pool.inner;
+    assert!(pool.handoff_hint().1);
+    for _ in 0..policy.min_ready {
+        drop(pool.checkout().unwrap());
+    }
+    assert_eq!(pool.snapshot().ready, 0);
+    assert!(pool.handoff_hint().1);
+    assert!(pool.checkout().is_none());
+    time::advance(super::ADAPT_INTERVAL).await;
+    super::adjust_if_due(inner, time::Instant::now());
+    assert!(pool.snapshot().target_ready > policy.min_ready);
+    super::lock(&inner.state).failure_streak = 1;
+    assert!(!pool.handoff_hint().1);
+    {
+        let mut state = super::lock(&inner.state);
+        state.failure_streak = 0;
+        state.target_ready = policy.max_ready;
+    }
+    assert!(!pool.handoff_hint().1);
+    pool.deactivate();
+}
+
+#[tokio::test]
+async fn extra_dial_failures_keep_the_trim_deadline_and_do_not_block_normal_refill() {
+    use futures_util::StreamExt;
+    for successes in [0, 2] {
+        let policy = WarmConnectionPolicy {
+            min_ready: 2,
+            max_ready: 10,
+            max_connecting: 8,
+            refill_batch: 8,
+            shrink_delay_ms: 500,
+            ..WarmConnectionPolicy::default()
+        };
+        let (_fixture, pool) = primed_pool(&policy).await;
+        let pool = pool.with_handoff_startup();
+        let inner = &pool.inner;
+        let mut dials = super::FuturesUnordered::new();
+        super::reconcile(inner, &mut dials);
+        let deadline = super::next_maintenance_deadline(inner, time::Instant::now());
+        assert_eq!(deadline, time::Instant::now() + Duration::from_millis(500));
+        time::resume();
+        let mut completed = Vec::new();
+        while let Some(outcome) = dials.next().await {
+            assert!(outcome.startup && outcome.result.is_ok());
+            completed.push(outcome);
+        }
+        time::pause();
+        assert_eq!(completed.len(), 8);
+        for (index, mut outcome) in completed.into_iter().enumerate() {
+            if index % 3 != 1 || index / 3 >= successes {
+                outcome.result = Err(super::DestinationConnectError::DescriptorBudget);
+            }
+            super::handle_dial_completion(inner, outcome);
+            super::reconcile(inner, &mut dials);
+            assert!(dials.is_empty());
+        }
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.ready, policy.min_ready + successes as u32);
+        assert_eq!(snapshot.connect_failure, (8 - successes) as u64);
+        assert_eq!(snapshot.connect_resource, snapshot.connect_failure);
+        assert_eq!(snapshot.failure_streak, 0);
+        assert_eq!(snapshot.backoff_remaining_ms, 0);
+        assert_eq!(
+            super::next_maintenance_deadline(inner, time::Instant::now()),
+            deadline
+        );
+        super::prune_and_adjust(inner, deadline);
+        assert_eq!(pool.snapshot().ready, policy.min_ready);
+        drop(pool.checkout().unwrap());
+        super::reconcile(inner, &mut dials);
+        assert_eq!(dials.len(), 1);
+        super::cancel_speculative_dials(inner, &mut dials);
+        pool.deactivate();
+        assert_eq!(inner.authority.counts(), (0, 0));
+        time::resume();
+    }
 }

@@ -144,6 +144,14 @@ or unreliable:
 
 Leave them alone unless a measured problem says otherwise.
 
+With the default `warmTcp` setting, LINE can prepare one extra batch of
+TCP sockets after filling the minimum reserve. This applies only at startup
+of a Handoff pool with no requests yet, measured connect time at least
+50 ms, healthy refills and sufficient descriptor headroom. The usual
+limits still apply. The first burst determines how many sockets to keep.
+Unused extras drain within the shorter of the shrink delay and half the
+socket lifetime. A reload creates a new pool and can incur this cost again.
+
 ## Optional QUIC streams for TCP
 
 QUIC is **off by default**. To enable it for the examples above, add
@@ -158,15 +166,27 @@ the native XUDP channel on UDP 7443 stay unchanged.
    7444 on LANDING only from the LINE addresses. Drain and restart LANDING,
    then reload LINE. To disable QUIC, remove the field and reload LINE
    first, then drain and restart LANDING with its field removed.
-3. Complete a download of at least 128 KiB, allow time for the background
-   handshake, then open another session on that outbound within 30 seconds.
-   Check `handoff_transport` in LINE's debug log.
+3. From one user on the same inbound, finish two consecutive downloads of
+   at least 128 KiB each to the same host and port. Allow time for the
+   background handshake. Within 30 seconds start another connection and
+   check `handoff_transport` in LINE's debug log.
 
-A successful transfer of at least 128 KiB of ciphertext in either direction
-warms QUIC. Without such a transfer in the last 30 seconds, LINE prefers a
-ready TCP reserve with healthy refills. When no such reserve is available,
-the second cold request in eight seconds starts a background QUIC dial.
-Both cold requests take TCP. Each outbound shares one QUIC connection.
+One successful transfer of at least 128 KiB of ciphertext in either
+direction can warm QUIC. With a healthy TCP reserve, two consecutive
+large completions within 30 seconds for the same inbound, user and
+destination let LINE try QUIC for up to two more sessions while the
+previous stream drains. Each further large completion renews that preference.
+A smaller completion for that destination clears it. The bounded history
+can evict a preference early. Other users keep their own routing history.
+
+When a healthy TCP pool temporarily runs out and can grow, new short
+requests still count towards TCP demand. Without a usable reserve or
+room to grow, the second cold request in eight seconds starts a background
+QUIC dial. Both cold requests take TCP. Each outbound shares one QUIC
+connection. On LINE, the kernel may grant up to 4 MiB of receive queue
+space for that socket, subject to local socket limits. The application
+does not change system settings.
+
 LINE sends keepalives at two-second intervals during silence. It normally
 releases the connection after ten seconds without streams, extended to
 30 seconds after bulk use. Pressure, reload or peer closure can end it earlier.
@@ -178,6 +198,8 @@ when healthy. The wait is capped at 350 ms and one quarter of
 The check contains no client data and cannot open a destination. An outage
 after confirmation can still interrupt the session.
 
+When an active stream stops receiving, LINE can prefer a healthy TCP
+pool for new requests before waiting on another QUIC check.
 During setup, stream exhaustion, missing ACK progress or a loss cooldown,
 new sessions take TCP immediately. When a new low or rising RTT reveals
 severe jitter relative to TCP, LINE can favor TCP for ten seconds.
@@ -196,7 +218,8 @@ message, LINE can make one fresh, separately sealed attempt on a new TCP
 connection. Once the complete message has been written, LINE never replays
 it on another transport. An established session cannot migrate to TCP.
 A failed session needs a new client connection. See
-[ADR 0084](../../adr/0084-handoff-over-quic-streams.md).
+[ADR 0084](../../adr/0084-handoff-over-quic-streams.md)
+and [ADR 0085](../../adr/0085-scope-handoff-transport-preferences.md).
 
 ## UDP (XUDP) over the native channel
 

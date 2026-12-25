@@ -70,7 +70,7 @@ impl VisionHandler {
         let (client_write_half, server_records, key_update_response_pending) =
             client_writer.into_handoff_parts();
         let client_writer = PendingHandoffWriter::new(client_write_half);
-        let (transferred, server_sequence) = {
+        let ((transferred, workload), server_sequence) = {
             let (suite, client_traffic_secret, client_sequence) = client_records
                 .into_exported_state()
                 .map_err(|_| HandoffLineError::Transfer(HandoffError::State))
@@ -144,6 +144,7 @@ impl VisionHandler {
         }
         line.relay_completed(
             self.relay.fd_budget(),
+            workload,
             outcome.inbound_to_outbound(),
             outcome.outbound_to_inbound(),
         );

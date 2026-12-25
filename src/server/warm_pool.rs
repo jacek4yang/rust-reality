@@ -50,6 +50,7 @@ pub(crate) struct WarmPoolAuthority {
     connecting: StrictCounter,
     ready: StrictCounter,
     pressure: PressureGauge,
+    startup_headroom: u64,
 }
 
 impl WarmPoolAuthority {
@@ -63,6 +64,8 @@ impl WarmPoolAuthority {
             connecting: StrictCounter::new(u64::from(policy.max_connecting).saturating_mul(pools)),
             ready: StrictCounter::new(u64::from(policy.max_ready).saturating_mul(pools)),
             pressure,
+            // Allow both address candidates for a whole batch on every pool.
+            startup_headroom: pools.saturating_mul(2 * u64::from(policy.refill_batch)),
         }
     }
 
@@ -219,7 +222,16 @@ impl From<&WarmConnectionPolicy> for PoolPolicy {
     }
 }
 
+/// An extra Handoff batch is offered only once. It is never a refill target.
+#[derive(Clone, Copy)]
+enum Startup {
+    Off,
+    AwaitingReserve,
+    Reserved { until: Instant, limit: u32 },
+}
+
 struct PoolState {
+    startup: Startup,
     ready: VecDeque<ReadySocket>,
     connecting: u32,
     target_ready: u32,
@@ -244,6 +256,44 @@ struct ReadySocket {
 }
 
 impl PoolState {
+    fn startup_slots(&mut self, inner: &PoolInner, ready: u32, now: Instant) -> u32 {
+        let policy = inner.policy;
+        if !matches!(self.startup, Startup::AwaitingReserve)
+            || ready < policy.min_ready
+            || self.connecting != 0
+        {
+            return 0;
+        }
+        self.startup = Startup::Off;
+        let extra = policy
+            .refill_batch
+            .min(policy.max_connecting)
+            .min(policy.max_ready.saturating_sub(ready));
+        // A cold connection costing less than half an adaptation window
+        // can be replaced quickly. Pay the extra startup cost only on a
+        // slow, healthy path with no demand and room for the other pools.
+        if policy.min_ready == 0
+            || extra == 0
+            || !inner.authority.ready_capacity_available()
+            || self.connect_latency_ewma_ms < (ADAPT_INTERVAL / 2).as_secs_f64() * 1_000.0
+            || inner.metrics.checkout_total.load(Ordering::Relaxed) != 0
+            || !inner
+                .fd_budget
+                .below_pressure_with(inner.authority.startup_headroom)
+        {
+            return 0;
+        }
+        let until = now + policy.shrink_delay.min(policy.lifetime / 2);
+        if until <= now || self.ready.front().is_none_or(|s| s.renew_at <= until) {
+            return 0;
+        }
+        self.startup = Startup::Reserved {
+            until,
+            limit: ready + extra,
+        };
+        extra
+    }
+
     // Only the steady reserve merits overlapping a dial with a live socket.
     // Leave excess burst capacity to normal expiry and shrink.
     fn reserve(&self, policy: PoolPolicy) -> impl Iterator<Item = &ReadySocket> {
@@ -385,6 +435,7 @@ impl AdaptiveTcpPool {
                 policy,
                 lifecycle: AtomicU8::new(LIFECYCLE_CREATED),
                 state: Mutex::new(PoolState {
+                    startup: Startup::Off,
                     ready: VecDeque::new(),
                     connecting: 0,
                     target_ready: policy.min_ready,
@@ -409,6 +460,12 @@ impl AdaptiveTcpPool {
                 before_wait: Mutex::new(None),
             }),
         }
+    }
+
+    /// Opt in only for Handoff peers, before activating the generation.
+    pub(crate) fn with_handoff_startup(self) -> Self {
+        lock(&self.inner.state).startup = Startup::AwaitingReserve;
+        self
     }
 
     /// Starts one controller task. Calling this more than once is a no-op.
@@ -475,6 +532,13 @@ impl AdaptiveTcpPool {
             let (candidate, ready_after, target_ready) = {
                 let mut state = lock(&self.inner.state);
                 if attempt == 0 {
+                    if state.arrivals_window == 0
+                        && let Startup::Reserved { until, .. } = &mut state.startup
+                    {
+                        // Let the first burst finish before shedding the surplus.
+                        *until = (*until).min(now + ADAPT_INTERVAL);
+                        self.inner.notify.notify_one();
+                    }
                     state.arrivals_window = state.arrivals_window.saturating_add(1);
                     state.last_demand = now;
                 }
@@ -536,9 +600,13 @@ impl AdaptiveTcpPool {
     pub(crate) fn handoff_hint(&self) -> (Option<Duration>, bool) {
         let state = lock(&self.inner.state);
         let ms = state.connect_latency_ewma_ms;
+        // Let temporary shortages reach checkout. Diverting every miss to
+        // QUIC conceals the burst from the TCP pool's demand estimator.
+        let growing =
+            ms > 0.0 && state.target_ready > 0 && state.target_ready < self.inner.policy.max_ready;
         (
             (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1000.0)),
-            state.failure_streak == 0 && !state.ready.is_empty(),
+            state.failure_streak == 0 && (!state.ready.is_empty() || growing),
         )
     }
 
@@ -597,6 +665,7 @@ impl WarmUsePermit {
 }
 
 struct DialOutcome {
+    startup: bool,
     result: Result<AccountedTcpStream, DestinationConnectError>,
     elapsed: Duration,
 }
@@ -687,6 +756,7 @@ fn cancel_speculative_dials(inner: &PoolInner, dials: &mut FuturesUnordered<Dial
 // that self-induced transition immediately start the same speculative work.
 // This runs only on the pool controller, under its existing state lock.
 fn defer_pressure_refill(state: &mut PoolState, now: Instant) {
+    state.startup = Startup::Off;
     let until = now + BASE_BACKOFF;
     // A successful concurrent dial may clear failure backoff, but must not
     // erase a pressure cooldown caused by another dial's released permit.
@@ -704,7 +774,9 @@ fn defer_pressure_refill(state: &mut PoolState, now: Instant) {
 fn next_maintenance_deadline(inner: &PoolInner, now: Instant) -> Instant {
     let state = lock(&inner.state);
     let mut next = now + QUIET_RECHECK;
-    if state.arrivals_window != 0 || state.misses_window != 0 {
+    if let Startup::Reserved { until, .. } = state.startup {
+        next = next.min(until);
+    } else if state.arrivals_window != 0 || state.misses_window != 0 {
         next = next.min(state.last_tick + ADAPT_INTERVAL);
     }
     if state.target_ready > inner.policy.min_ready {
@@ -762,6 +834,25 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
         }
     }
 
+    let first_burst = if let Startup::Reserved { until, .. } = state.startup {
+        // Do not defer normal replenishment when demand exhausts the batch.
+        if now < until && !state.ready.is_empty() {
+            return;
+        }
+        state.startup = Startup::Off;
+        // Learn only what was requested. The temporary reserve itself
+        // must never inflate the ordinary target or its renewal budget.
+        u32::try_from(state.arrivals_window)
+            .unwrap_or(u32::MAX)
+            .min(
+                inner
+                    .policy
+                    .min_ready
+                    .saturating_add(inner.policy.refill_batch),
+            )
+    } else {
+        0
+    };
     let elapsed = now.duration_since(state.last_tick).as_secs_f64().max(0.001);
     // A failed refill can empty the pool regardless of demand. Keep aging
     // earlier estimates, but do not grow on misses during backoff or while
@@ -787,7 +878,7 @@ fn prune_and_adjust(inner: &Arc<PoolInner>, now: Instant) {
     } else {
         0
     };
-    let mut desired = estimated.max(inner.policy.min_ready);
+    let mut desired = estimated.max(inner.policy.min_ready).max(first_burst);
     if misses > 0 {
         // A miss is an acceleration signal, not evidence that a complete
         // refill batch must remain idle forever. Growing by refill_batch made
@@ -868,10 +959,18 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
             vacancies
         };
     let deficit = wanted.saturating_sub(state.connecting);
+    let startup = state.startup_slots(inner, ready, now);
     let local_slots = inner.policy.max_connecting.saturating_sub(state.connecting);
-    let to_spawn = deficit.min(local_slots).min(inner.policy.refill_batch);
-    for _ in 0..to_spawn {
+    let to_spawn = deficit
+        .max(startup)
+        .min(local_slots)
+        .min(inner.policy.refill_batch);
+    for index in 0..to_spawn {
+        let extra = index >= deficit;
         let Some(global_permit) = inner.authority.try_connecting() else {
+            if startup != 0 && state.connecting == 0 {
+                state.startup = Startup::Off;
+            }
             break;
         };
         state.connecting = state.connecting.saturating_add(1);
@@ -890,6 +989,7 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
                 .connect_target_accounted(target.as_ref(), &fd_budget)
                 .await;
             DialOutcome {
+                startup: extra,
                 result,
                 elapsed: started.elapsed(),
             }
@@ -924,7 +1024,11 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
             // Checkout, shrink or another completion may have changed the
             // deficit during the dial. Fill real vacancies first. Replace a
             // still-usable socket only after the new TCP connection succeeds.
-            let vacant = saturating_u32(state.ready.len()) < state.target_ready;
+            let admission_limit = match state.startup {
+                Startup::Reserved { until, limit } if now < until => limit,
+                _ => state.target_ready,
+            };
+            let vacant = saturating_u32(state.ready.len()) < admission_limit;
             let permit = vacant.then(|| inner.authority.try_ready()).flatten();
             let ready_permit = if let Some(permit) = permit {
                 permit
@@ -974,16 +1078,21 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
         }
         Err(error) => {
             state.failures.record(&error);
-            record_dial_failure(inner, &mut state, now);
+            inner
+                .metrics
+                .connect_failure
+                .fetch_add(1, Ordering::Relaxed);
+            // An optional batch is never retried. Its failures must not
+            // back off ordinary refills or remove the surplus deadline.
+            if !outcome.startup {
+                record_dial_failure(inner, &mut state, now);
+            }
         }
     }
 }
 
 fn record_dial_failure(inner: &PoolInner, state: &mut PoolState, now: Instant) {
-    inner
-        .metrics
-        .connect_failure
-        .fetch_add(1, Ordering::Relaxed);
+    state.startup = Startup::Off;
     state.failure_streak = state.failure_streak.saturating_add(1);
     let exponent = state.failure_streak.saturating_sub(1).min(8);
     let multiplier = 1_u32.checked_shl(exponent).unwrap_or(u32::MAX);
