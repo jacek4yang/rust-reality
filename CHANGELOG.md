@@ -9,6 +9,10 @@ All notable user-facing changes to this project are documented in this file.
   small workloads, checks QUIC delivery before submitting a new session
   and backs off on severe jitter or excess traffic. Each QUIC check costs
   about one RTT. A submitted transfer is never replayed.
+- Reduce delays before the first response body by limiting initial Vision
+  outer records. Allow a Handoff download to use up to 3 MiB of the shared
+  4 MiB QUIC receive window and bound the probe wait using both paths
+  when the TCP pool is healthy.
 - Keep Handoff short requests on healthy TCP after isolated large downloads.
   Scope QUIC preference to repeated transfers by the same user to the same
   destination. Give slow Handoff peers one bounded startup batch and allow

@@ -298,6 +298,19 @@ impl Health {
         }
     }
 
+    fn probe_limit(&self, path: Duration, tcp: Option<Duration>, prefer_tcp: bool) -> Duration {
+        let limit = self
+            .latency_limit(path, Some(tcp.unwrap_or(path)))
+            .min(PROBE_LIMIT);
+        if prefer_tcp && let Some(rtt) = tcp {
+            // Keep a scheduling and delayed ACK allowance for short paths.
+            let baseline = path.min(rtt);
+            limit.min(baseline + (baseline / 2).max(Duration::from_millis(50)))
+        } else {
+            limit
+        }
+    }
+
     fn usable(&self, path_rtt: Duration, now: Instant, tcp: Option<Duration>) -> bool {
         // Opening a stream is local. A still-open connection by itself says
         // nothing about recent delivery, especially after UDP goes silent.
@@ -413,8 +426,7 @@ impl Pool {
                 return None;
             }
             let wait = health
-                .latency_limit(stats.path.rtt, Some(tcp.unwrap_or(stats.path.rtt)))
-                .min(PROBE_LIMIT)
+                .probe_limit(stats.path.rtt, tcp, prefer_tcp)
                 .min(timeout / 4);
             (probe, permit, now, wait)
         };

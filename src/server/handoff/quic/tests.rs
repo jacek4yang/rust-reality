@@ -38,3 +38,30 @@ async fn other_psk_cannot_establish_a_carrier_or_send_early_data() {
     assert!(dial.is_err());
     assert!(accepted.is_err());
 }
+
+#[tokio::test]
+async fn a_stalled_download_leaves_credit_for_an_independent_response() {
+    use futures_util::FutureExt as _;
+
+    let (client, server) = test_pair().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut first, mut stalled) = client.open_bi().await.unwrap();
+        first.finish().unwrap();
+        let (mut large, _) = server.accept_bi().await.unwrap();
+        let payload = vec![0x73; 3 * 1024 * 1024];
+        large.write_all(&payload).await.unwrap();
+        assert!(large.write(b"x").now_or_never().is_none());
+
+        let (mut second, mut reply) = client.open_bi().await.unwrap();
+        second.finish().unwrap();
+        let (mut small, _) = server.accept_bi().await.unwrap();
+        small.write_all(b"ok").await.unwrap();
+        small.finish().unwrap();
+        assert_eq!(reply.read_to_end(2).await.unwrap(), b"ok");
+
+        large.finish().unwrap();
+        assert_eq!(stalled.read_to_end(payload.len()).await.unwrap(), payload);
+    })
+    .await
+    .expect("an unread stream must not block other downloads");
+}

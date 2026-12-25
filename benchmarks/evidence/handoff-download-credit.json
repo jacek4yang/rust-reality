@@ -1,0 +1,338 @@
+{
+  "baseline": "9a1402947389bf88045ed3973cf53f13c0779561",
+  "client": "stock Xray 26.10.31",
+  "target": "x86_64-unknown-linux-gnu",
+  "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "environment": "Isolated Linux loopback. Private hop only. 50 ms netem each way, MTU 1500. One CPU per role. warmTcp enabled. HTTP over SOCKS and Vision. Short samples on one machine with competing work.",
+  "xraySha256": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+  "originSha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c",
+  "objects": {
+    "stream-credit.tgz": "86327d117ba9a1f6f39ce07559db9a7d8fd9809f4f421e60096c844397113bb2",
+    "early-body.tar.gz": "32a4fc1b046b8255dfe82129daae49f199a924ccb76e606968a87cf230ff206f",
+    "cut/export/requests.jsonl": "f5bf473d0e9f015dc00315a02ab805302a9f53fd3869e47567793e771d207fa3",
+    "cut/export/cases.json": "75aa39cce63547a4d479acd9536e9ebf5ba94507971270654be1aca48b665af9"
+  },
+  "builds": {
+    "base": {
+      "sha256": "83ce0c4784f97dfc63228289aa40741dd7a50b08402a329e7ee3ee98ed7ddc1a"
+    },
+    "credit": {
+      "deltaFromPrevious": "Increase QUIC stream receive credit on LINE from 2 to 3 MiB.",
+      "sha256": "60b03d6f9a6d04a4b6393e42417f049aa3e61b704c2c7adff7720bf21e7aea17",
+      "patchSha256": "e8dbfefb6be1fca22c462fb58ba80054f5aa42d875b705a18eac66a8cca38986"
+    },
+    "early": {
+      "deltaFromPrevious": "Also limit initial outer plaintext reads to 8 KiB until 1 KiB forwarded.",
+      "sha256": "b3bc006e7fe9cd101335b9a54aaaed57c9059ab27bb7389b252dbd2cf008eba6",
+      "patchSha256": "2d61c20e125af630f3294ba8a606411cd8d9a0426ecf40bb6d59ba3aa1241d21"
+    },
+    "checkfin": {
+      "deltaFromPrevious": "Also limit the FIN wait and test a single-probe jitter filter. Only the deadline change was retained. The filter runs after an ACK and cannot trigger on a lost FIN.",
+      "sha256": "36d533512b90a24d42ca63b31ed997e5de9f49bb91137234ff2a68aaf8769ae3",
+      "patchSha256": "ec7fcf27cd40735ba9dc608fc176c7b021d6a76af729a579a3dc938dd6470b5c"
+    }
+  },
+  "quicDownload": {
+    "scheduleMiB": [
+      4,
+      4,
+      4,
+      4,
+      4,
+      8,
+      32
+    ],
+    "lastObject": [
+      {
+        "run": "base-100-0-1",
+        "completeMs": 2081.308,
+        "medianMiBBetweenPauses": 1.859,
+        "ipBytes": 35191412,
+        "bothCpuMs": 523.724,
+        "landingPeakKiB": 13940,
+        "receiveErrors": 0
+      },
+      {
+        "run": "base-100-0-2",
+        "completeMs": 1926.557,
+        "medianMiBBetweenPauses": 1.859,
+        "ipBytes": 35120037,
+        "bothCpuMs": 215.561,
+        "landingPeakKiB": 13684,
+        "receiveErrors": 0
+      },
+      {
+        "run": "base-100-0-3",
+        "completeMs": 1857.815,
+        "medianMiBBetweenPauses": 1.883,
+        "ipBytes": 35125996,
+        "bothCpuMs": 240.732,
+        "landingPeakKiB": 13880,
+        "receiveErrors": 0
+      },
+      {
+        "run": "base-100-0-4",
+        "completeMs": 1928.775,
+        "medianMiBBetweenPauses": 1.875,
+        "ipBytes": 35119905,
+        "bothCpuMs": 212.018,
+        "landingPeakKiB": 14028,
+        "receiveErrors": 0
+      },
+      {
+        "run": "credit-100-0-1",
+        "completeMs": 1362.445,
+        "medianMiBBetweenPauses": 2.75,
+        "ipBytes": 35117467,
+        "bothCpuMs": 341.778,
+        "landingPeakKiB": 15112,
+        "receiveErrors": 0
+      },
+      {
+        "run": "credit-100-0-2",
+        "completeMs": 1331.599,
+        "medianMiBBetweenPauses": 2.766,
+        "ipBytes": 35116243,
+        "bothCpuMs": 206.65,
+        "landingPeakKiB": 15172,
+        "receiveErrors": 0
+      },
+      {
+        "run": "credit-100-0-3",
+        "completeMs": 1328.482,
+        "medianMiBBetweenPauses": 2.781,
+        "ipBytes": 35116614,
+        "bothCpuMs": 211.533,
+        "landingPeakKiB": 15060,
+        "receiveErrors": 0
+      },
+      {
+        "run": "credit-100-0-4",
+        "completeMs": 1335.332,
+        "medianMiBBetweenPauses": 2.766,
+        "ipBytes": 35118764,
+        "bothCpuMs": 217.73,
+        "landingPeakKiB": 15000,
+        "receiveErrors": 0
+      }
+    ]
+  },
+  "tcp": {
+    "schedule": "4 rounds of 8 independent 1 MiB downloads. Each pair runs concurrently. Loss drops each 100th packet in each direction. P95 by nearest rank.",
+    "groups": [
+      {
+        "pair": "main",
+        "build": "base",
+        "condition": "clean",
+        "n": 32,
+        "meanBodyMs": 119.8648,
+        "p95TtfbMs": 213.825,
+        "medianMs": 753.636,
+        "p95Ms": 756.096,
+        "maxMs": 756.449,
+        "cpuMs": 379.953,
+        "allInBytes": 36030901.0
+      },
+      {
+        "pair": "main",
+        "build": "early",
+        "condition": "clean",
+        "n": 32,
+        "meanBodyMs": 103.7623,
+        "p95TtfbMs": 107.263,
+        "medianMs": 753.7025,
+        "p95Ms": 755.985,
+        "maxMs": 757.378,
+        "cpuMs": 401.456,
+        "allInBytes": 36029563.0
+      },
+      {
+        "pair": "main",
+        "build": "base",
+        "condition": "loss",
+        "n": 32,
+        "meanBodyMs": 159.9624,
+        "p95TtfbMs": 214.986,
+        "medianMs": 1003.1635,
+        "p95Ms": 1214.446,
+        "maxMs": 1313.588,
+        "cpuMs": 258.289,
+        "allInBytes": 36519665.0
+      },
+      {
+        "pair": "main",
+        "build": "early",
+        "condition": "loss",
+        "n": 32,
+        "meanBodyMs": 117.1998,
+        "p95TtfbMs": 206.699,
+        "medianMs": 1005.3005,
+        "p95Ms": 1103.346,
+        "maxMs": 1212.228,
+        "cpuMs": 252.129,
+        "allInBytes": 36541321.0
+      },
+      {
+        "pair": "run",
+        "build": "credit",
+        "condition": "clean",
+        "n": 32,
+        "meanBodyMs": 140.9329,
+        "p95TtfbMs": 214.296,
+        "medianMs": 753.6485,
+        "p95Ms": 759.712,
+        "maxMs": 760.271,
+        "cpuMs": 601.724,
+        "allInBytes": 36029749.0
+      },
+      {
+        "pair": "run",
+        "build": "early",
+        "condition": "clean",
+        "n": 32,
+        "meanBodyMs": 104.6038,
+        "p95TtfbMs": 109.547,
+        "medianMs": 754.395,
+        "p95Ms": 757.878,
+        "maxMs": 758.249,
+        "cpuMs": 569.314,
+        "allInBytes": 36029236.0
+      },
+      {
+        "pair": "run",
+        "build": "credit",
+        "condition": "loss",
+        "n": 32,
+        "meanBodyMs": 129.9559,
+        "p95TtfbMs": 214.666,
+        "medianMs": 998.6695,
+        "p95Ms": 1102.772,
+        "maxMs": 1111.94,
+        "cpuMs": 278.736,
+        "allInBytes": 36497455.0
+      },
+      {
+        "pair": "run",
+        "build": "early",
+        "condition": "loss",
+        "n": 32,
+        "meanBodyMs": 110.4218,
+        "p95TtfbMs": 206.777,
+        "medianMs": 997.6315,
+        "p95Ms": 1104.261,
+        "maxMs": 1212.213,
+        "cpuMs": 291.899,
+        "allInBytes": 36527760.0
+      }
+    ]
+  },
+  "blackout": {
+    "schedule": "After 5, 6 or 7 consecutive 1 MiB responses, drop all QUIC packets for 4 seconds. Start next request immediately or after 500 ms. Continue downloads during recovery. Each pair of start offsets ran concurrently.",
+    "groups": [
+      {
+        "variant": "early",
+        "scenario": "immediate",
+        "verified": 118,
+        "extraGets": 0,
+        "firstTransport": [
+          "T",
+          "T",
+          "T"
+        ],
+        "firstMs": [
+          957.216,
+          1056.013,
+          957.577
+        ],
+        "firstTtfbMs": [
+          307.64,
+          405.615,
+          308.601
+        ],
+        "firstQBackMs": [
+          2249.198,
+          3843.487,
+          2351.911
+        ]
+      },
+      {
+        "variant": "early",
+        "scenario": "wait",
+        "verified": 126,
+        "extraGets": 0,
+        "firstTransport": [
+          "T",
+          "T",
+          "T"
+        ],
+        "firstMs": [
+          755.822,
+          753.48,
+          759.86
+        ],
+        "firstTtfbMs": [
+          107.009,
+          103.272,
+          109.878
+        ],
+        "firstQBackMs": [
+          1789.951,
+          1781.37,
+          1797.346
+        ]
+      },
+      {
+        "variant": "checkfin",
+        "scenario": "immediate",
+        "verified": 118,
+        "extraGets": 0,
+        "firstTransport": [
+          "T",
+          "T",
+          "T"
+        ],
+        "firstMs": [
+          906.101,
+          905.298,
+          904.721
+        ],
+        "firstTtfbMs": [
+          257.086,
+          254.955,
+          254.895
+        ],
+        "firstQBackMs": [
+          2208.851,
+          3694.637,
+          3715.054
+        ]
+      },
+      {
+        "variant": "checkfin",
+        "scenario": "wait",
+        "verified": 127,
+        "extraGets": 0,
+        "firstTransport": [
+          "T",
+          "T",
+          "T"
+        ],
+        "firstMs": [
+          754.758,
+          753.014,
+          753.118
+        ],
+        "firstTtfbMs": [
+          103.88,
+          103.487,
+          103.008
+        ],
+        "firstQBackMs": [
+          1813.024,
+          1777.099,
+          1800.369
+        ]
+      }
+    ]
+  }
+}

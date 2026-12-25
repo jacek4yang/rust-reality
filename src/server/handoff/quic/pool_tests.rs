@@ -543,3 +543,19 @@ async fn recovery_fin_is_empty_immediate_and_never_shared_with_a_transfer() {
     assert!(peer.accept_uni().now_or_never().is_none());
     assert!(peer.accept_bi().now_or_never().is_none());
 }
+
+#[test]
+fn bounded_fin_wait_uses_the_faster_path_only_with_a_healthy_tcp_pool() {
+    let now = Instant::now();
+    let health = Health::new(&ConnectionStats::default(), now);
+    let ms = Duration::from_millis;
+    assert_eq!(health.probe_limit(ms(100), Some(ms(100)), true), ms(150));
+    assert_eq!(health.probe_limit(ms(100), Some(ms(100)), false), ms(200));
+    assert_eq!(health.probe_limit(ms(100), None, true), ms(200));
+    assert_eq!(health.probe_limit(ms(5), Some(ms(100)), true), ms(55));
+    assert_eq!(health.probe_limit(ms(300), Some(ms(25)), true), ms(75));
+    assert_eq!(
+        health.probe_limit(ms(300), Some(ms(300)), true),
+        PROBE_LIMIT
+    );
+}

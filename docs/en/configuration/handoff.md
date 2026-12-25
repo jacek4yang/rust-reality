@@ -183,7 +183,9 @@ When a healthy TCP pool temporarily runs out and can grow, new short
 requests still count towards TCP demand. Without a usable reserve or
 room to grow, the second cold request in eight seconds starts a background
 QUIC dial. Both cold requests take TCP. Each outbound shares one QUIC
-connection. On LINE, the kernel may grant up to 4 MiB of receive queue
+connection. Each direction has 4 MiB of shared receive credit. One stream
+can use up to 3 MiB on LINE for downloads or 2 MiB on LANDING for uploads.
+On LINE, the kernel may grant up to 4 MiB of receive queue
 space for that socket, subject to local socket limits. The application
 does not change system settings.
 
@@ -194,7 +196,10 @@ releases the connection after ten seconds without streams, extended to
 Before sending a session on QUIC, LINE waits for LANDING's transport to
 acknowledge a fresh empty unidirectional stream. This costs about one RTT
 when healthy. The wait is capped at 350 ms and one quarter of
-`connectTimeoutMs`. If the check fails, LINE can still use a warm TCP socket.
+`connectTimeoutMs`. With a healthy TCP pool, LINE also takes the shorter
+of the measured TCP connect time and QUIC RTT, then allows that time plus
+the larger of 50 ms and half that time. The shortest limit wins. If the
+check fails, LINE can still use a warm TCP socket.
 The check contains no client data and cannot open a destination. An outage
 after confirmation can still interrupt the session.
 

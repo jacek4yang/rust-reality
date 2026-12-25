@@ -19,6 +19,11 @@ fn transport(server: bool) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     let mut ack = quinn::AckFrequencyConfig::default();
     ack.reordering_threshold(VarInt::from_u32(32));
+    let stream_window = if server {
+        WINDOW_BYTES / 2
+    } else {
+        WINDOW_BYTES * 3 / 4
+    };
     let incoming = VarInt::from_u32(if server { STREAMS } else { 0 });
     config
         // A burst can arrive hundreds of packets out of order. Give those
@@ -32,7 +37,9 @@ fn transport(server: bool) -> Arc<TransportConfig> {
         .max_concurrent_bidi_streams(incoming)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0)
-        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
+        // LINE can lend one download three quarters of the shared credit.
+        // Leave room for other streams even if that reader stops consuming.
+        .stream_receive_window(VarInt::from_u32(stream_window as u32))
         .receive_window(VarInt::from_u32(WINDOW_BYTES as u32))
         .send_window(WINDOW_BYTES)
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))

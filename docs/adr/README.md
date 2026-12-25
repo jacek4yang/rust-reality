@@ -126,3 +126,4 @@ of the law is what it is.
 | [0083](0083-renew-the-warm-tcp-reserve-before-expiry.md) | Renew the warm TCP reserve before expiry | Accepted |
 | [0084](0084-handoff-over-quic-streams.md) | Carry Handoff TCP sessions on independent QUIC streams | Accepted |
 | [0085](0085-scope-handoff-transport-preferences.md) | Scope Handoff transport preferences to repeated transfers | Accepted |
+| [0086](0086-bound-handoff-probe-wait-and-download-credit.md) | Bound Handoff probe wait and download credit | Accepted |
