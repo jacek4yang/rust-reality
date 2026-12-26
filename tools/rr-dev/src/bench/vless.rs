@@ -480,72 +480,6 @@ fn server_config(
     ])
 }
 
-/// Builds one mode's client config, pinned to its `encryption` string.
-fn client_config(
-    identity: &crate::bench::config::RealityIdentity,
-    server_port: u16,
-    socks_port: u16,
-    public_key: &str,
-    encryption: &str,
-) -> Json {
-    Json::object([
-        ("log", Json::object([("loglevel", Json::string("warning"))])),
-        (
-            "inbounds",
-            Json::Array(vec![Json::object([
-                ("listen", Json::string("127.0.0.1")),
-                ("port", Json::Int(i64::from(socks_port))),
-                ("protocol", Json::string("socks")),
-                (
-                    "settings",
-                    Json::object([("auth", Json::string("noauth")), ("udp", Json::Bool(false))]),
-                ),
-            ])]),
-        ),
-        (
-            "outbounds",
-            Json::Array(vec![Json::object([
-                ("protocol", Json::string("vless")),
-                (
-                    "settings",
-                    Json::object([(
-                        "vnext",
-                        Json::Array(vec![Json::object([
-                            ("address", Json::string("127.0.0.1")),
-                            ("port", Json::Int(i64::from(server_port))),
-                            (
-                                "users",
-                                Json::Array(vec![Json::object([
-                                    ("id", Json::string(identity.uuid.clone())),
-                                    ("encryption", Json::string(encryption)),
-                                    ("flow", Json::string("xtls-rprx-vision")),
-                                ])]),
-                            ),
-                        ])]),
-                    )]),
-                ),
-                (
-                    "streamSettings",
-                    Json::object([
-                        ("network", Json::string("tcp")),
-                        ("security", Json::string("reality")),
-                        (
-                            "realitySettings",
-                            Json::object([
-                                ("fingerprint", Json::string("chrome")),
-                                ("serverName", Json::string(identity.server_name.clone())),
-                                ("publicKey", Json::string(public_key)),
-                                ("shortId", Json::string(identity.short_id.clone())),
-                                ("spiderX", Json::string("/")),
-                            ]),
-                        ),
-                    ]),
-                ),
-            ])]),
-        ),
-    ])
-}
-
 /// One mode's running server and client, plus what the sampler needs.
 struct ModeLeg {
     mode: &'static str,
@@ -747,7 +681,7 @@ fn start_mode(
     let client_path = workspace.join(&format!("client-{mode}.json"));
     std::fs::write(
         &client_path,
-        client_config(
+        crate::bench::config::xray_client_with_encryption(
             identity,
             server_port,
             socks_port,
