@@ -23,6 +23,7 @@ async fn warm_handoff_sends_no_transfer_bytes_before_checkout() {
     let line = HandoffLine::from_settings_with_warm_pool(
         &HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: address.ip().to_string(),
             port: address.port(),
@@ -100,6 +101,7 @@ async fn stale_warm_handoff_socket_is_discarded_before_cold_fallback() {
     let line = HandoffLine::from_settings_with_warm_pool(
         &HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: address.ip().to_string(),
             port: address.port(),
@@ -408,6 +410,7 @@ async fn listen_only_handoff_landing_outage_keeps_idle_warm_socket_usable() {
     let line = HandoffLine::from_settings_with_warm_pool(
         &HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: address.ip().to_string(),
             port: address.port(),

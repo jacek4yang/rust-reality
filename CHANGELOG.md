@@ -4,6 +4,54 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Bound stalled relay buffer admission and abort a timed-out first write.
+  Quiet authenticated reads still have no read deadline. Cancelling a
+  pending relay resets the connection. Dial and handshake failures now
+  close the socket before returning its descriptor reservation.
+- End the reverse read after a reset interrupts a committed Vision Direct
+  transfer. Renew the Handoff QUIC first chunk's write deadline on progress.
+- Reject replies to an expired Handoff UDP OPEN even when data and the
+  deadline become ready together.
+- Keep a session slot available when admitting a Handoff QUIC connection.
+  Reset only the refused stream. An idle connection has at most one
+  second to accept a new session after a refusal.
+- Count distinct native Handoff UDP listeners in the descriptor reserve.
+  Start warm connections only after all binds succeed and release them
+  when supervision is cancelled. Stop UDP listeners on shutdown channel loss.
+- Reduce LINE CPU work on sustained, rate-limited Handoff TCP downloads.
+  Linux splice can briefly defer a read after forwarding two short chunks.
+- Allow a busy LANDING-to-LINE TCP download to use up to 8 MiB of nominal
+  send capacity on eligible Linux hosts. This applies only to blocked Vision
+  Direct splice downloads and uses a shared session limit. With the default
+  Linux unsent threshold, LANDING also limits how far it writes ahead to
+  reduce queued data on bandwidth-limited links.
+- Reduce cold TCP connects on high-latency paths. Handoff keeps unused
+  startup sockets briefly for follow-up requests. On one to three effective
+  CPUs, each warm TCP pool can now have up to 32 dials in progress.
+  Overlapping batches require descriptor headroom. Idle limits stay unchanged.
+- Recover warm TCP connections sooner after a brief outage. Concurrent
+  failures in one backoff window now count as one retry round in
+  `pool_failure_streak`. Per-socket failure counters still count every dial.
+- Optionally carry Handoff TCP sessions on independent QUIC streams by
+  setting `quicPort` on both peers. LINE prefers ready TCP sockets for
+  small workloads, checks QUIC delivery before submitting a new session
+  and backs off on severe jitter or excess traffic. Each QUIC check costs
+  about one RTT. A submitted transfer is never replayed.
+- Prefer healthy TCP when similar Handoff transfers slow down on QUIC.
+  Use bounded empty streams to help stalled QUIC downloads resume after
+  a brief interruption. Existing sessions stay on their original transport.
+- Reduce delays before the first response body by limiting initial Vision
+  outer records. Allow a Handoff download to use up to 3 MiB of the shared
+  4 MiB QUIC receive window and bound the probe wait using both paths
+  when the TCP pool is healthy.
+- Keep Handoff short requests on healthy TCP after isolated large downloads.
+  Scope QUIC preference to repeated transfers by the same user to the same
+  destination. Give slow Handoff peers one bounded startup batch and allow
+  more kernel receive space for LINE downloads over QUIC.
+- Require a LANDING restart for changes to the bound Handoff UDP port.
+  On QUIC-enabled LANDING nodes, changing the active PSK also needs a restart.
+- Reset the client on Handoff setup failure before a transfer completes.
+
 ## [2.5.1] - 2026-12-24
 
 - Renew the minimum TCP reserve before idle sockets expire together. Keep

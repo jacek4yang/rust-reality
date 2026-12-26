@@ -223,6 +223,31 @@ pub fn xray_client(
     socks_port: u16,
     public_key: &str,
 ) -> Json {
+    xray_client_with_encryption(identity, server_port, socks_port, public_key, "none")
+}
+
+pub(super) fn xray_vless_settings(
+    address: &str,
+    port: u16,
+    user_id: &str,
+    encryption: &str,
+) -> Json {
+    Json::object([
+        ("address", Json::string(address)),
+        ("port", Json::Int(i64::from(port))),
+        ("id", Json::string(user_id)),
+        ("encryption", Json::string(encryption)),
+        ("flow", Json::string("xtls-rprx-vision")),
+    ])
+}
+
+pub(super) fn xray_client_with_encryption(
+    identity: &RealityIdentity,
+    server_port: u16,
+    socks_port: u16,
+    public_key: &str,
+    encryption: &str,
+) -> Json {
     Json::object([
         ("log", Json::object([("loglevel", Json::string("warning"))])),
         (
@@ -243,21 +268,7 @@ pub fn xray_client(
                 ("protocol", Json::string("vless")),
                 (
                     "settings",
-                    Json::object([(
-                        "vnext",
-                        Json::Array(vec![Json::object([
-                            ("address", Json::string("127.0.0.1")),
-                            ("port", Json::Int(i64::from(server_port))),
-                            (
-                                "users",
-                                Json::Array(vec![Json::object([
-                                    ("id", Json::string(identity.uuid.clone())),
-                                    ("encryption", Json::string("none")),
-                                    ("flow", Json::string("xtls-rprx-vision")),
-                                ])]),
-                            ),
-                        ])]),
-                    )]),
+                    xray_vless_settings("127.0.0.1", server_port, &identity.uuid, encryption),
                 ),
                 (
                     "streamSettings",
@@ -269,7 +280,7 @@ pub fn xray_client(
                             Json::object([
                                 ("fingerprint", Json::string("chrome")),
                                 ("serverName", Json::string(identity.server_name.clone())),
-                                ("publicKey", Json::string(public_key.to_owned())),
+                                ("password", Json::string(public_key)),
                                 ("shortId", Json::string(identity.short_id.clone())),
                                 ("spiderX", Json::string("/")),
                             ]),
@@ -559,10 +570,24 @@ mod tests {
     fn the_client_config_binds_socks_and_pins_public_key() {
         let rendered = xray_client(&identity(), 8443, 1080, "PUBKEY").to_python_json();
         assert!(rendered.contains("\"protocol\": \"socks\""));
-        assert!(rendered.contains("\"publicKey\": \"PUBKEY\""));
+        assert!(rendered.contains("\"password\": \"PUBKEY\""));
         assert!(rendered.contains("\"port\": 1080"));
         assert!(rendered.contains("\"port\": 8443"));
         assert!(rendered.contains("\"fingerprint\": \"chrome\""));
+    }
+
+    #[test]
+    fn xray_vless_connects_to_one_endpoint_with_the_selected_encryption() {
+        let identity = identity();
+        let config = xray_client_with_encryption(&identity, 8443, 1080, "PUBKEY", "selected");
+        let json = crate::perf::json_in::parse(&config.to_python_json()).unwrap();
+        let outbound = &json.array_field("", "outbounds").unwrap()[0];
+        let settings = outbound.field("", "settings").unwrap();
+        assert_eq!(settings.str_field("", "address").unwrap(), "127.0.0.1");
+        assert_eq!(settings.int_field("", "port").unwrap(), 8443);
+        assert_eq!(settings.str_field("", "id").unwrap(), identity.uuid);
+        assert_eq!(settings.str_field("", "encryption").unwrap(), "selected");
+        assert_eq!(settings.str_field("", "flow").unwrap(), "xtls-rprx-vision");
     }
 
     /// rust-reality falls back automatically on an auth failure; Xray has to be

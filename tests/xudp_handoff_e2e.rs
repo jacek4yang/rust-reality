@@ -901,15 +901,11 @@ fn stock_xray_client_handoff_udp_echo_landing_is_sender() {
   "outbounds": [{{
     "protocol": "vless",
     "settings": {{
-      "vnext": [{{
-        "address": "127.0.0.1",
-        "port": {entry_port},
-        "users": [{{
-          "id": "{user_id}",
-          "encryption": "none",
-          "flow": "xtls-rprx-vision-udp443"
-        }}]
-      }}]
+      "address": "127.0.0.1",
+      "port": {entry_port},
+      "id": "{user_id}",
+      "encryption": "none",
+      "flow": "xtls-rprx-vision-udp443"
     }},
     "streamSettings": {{
       "network": "tcp",
@@ -917,7 +913,7 @@ fn stock_xray_client_handoff_udp_echo_landing_is_sender() {
       "realitySettings": {{
         "fingerprint": "chrome",
         "serverName": "localhost",
-        "publicKey": "{reality_public}",
+        "password": "{reality_public}",
         "shortId": "{short_id}",
         "spiderX": "/"
       }}
@@ -1084,15 +1080,11 @@ fn stock_xray_client_handoff_tcp_vision_landing_is_sender() {
   "outbounds": [{{
     "protocol": "vless",
     "settings": {{
-      "vnext": [{{
-        "address": "127.0.0.1",
-        "port": {entry_port},
-        "users": [{{
-          "id": "{user_id}",
-          "encryption": "none",
-          "flow": "xtls-rprx-vision"
-        }}]
-      }}]
+      "address": "127.0.0.1",
+      "port": {entry_port},
+      "id": "{user_id}",
+      "encryption": "none",
+      "flow": "xtls-rprx-vision"
     }},
     "streamSettings": {{
       "network": "tcp",
@@ -1100,7 +1092,7 @@ fn stock_xray_client_handoff_tcp_vision_landing_is_sender() {
       "realitySettings": {{
         "fingerprint": "chrome",
         "serverName": "localhost",
-        "publicKey": "{reality_public}",
+        "password": "{reality_public}",
         "shortId": "{short_id}",
         "spiderX": "/"
       }}
@@ -1591,11 +1583,11 @@ fn stock_xray_handoff_native_udp_user_routing_shape() {
   }}],
   "outbounds": [{{
     "protocol": "vless",
-    "settings": {{ "vnext": [{{ "address": "127.0.0.1", "port": {entry_port},
-      "users": [{{ "id": "{user_id}", "encryption": "none", "flow": "xtls-rprx-vision-udp443" }}] }}] }},
+    "settings": {{ "address": "127.0.0.1", "port": {entry_port},
+      "id": "{user_id}", "encryption": "none", "flow": "xtls-rprx-vision-udp443" }},
     "streamSettings": {{ "network": "tcp", "security": "reality",
       "realitySettings": {{ "fingerprint": "chrome", "serverName": "localhost",
-        "publicKey": "{reality_public}", "shortId": "{short_id}", "spiderX": "/" }} }}
+        "password": "{reality_public}", "shortId": "{short_id}", "spiderX": "/" }} }}
   }}]
 }}
 "#
@@ -2039,11 +2031,11 @@ fn stock_xray_dual_stack_domain_udp_after_ip_literals_direct_and_handoff() {
   }}],
   "outbounds": [{{
     "protocol": "vless",
-    "settings": {{ "vnext": [{{ "address": "127.0.0.1", "port": {entry_port},
-      "users": [{{ "id": "{user_id}", "encryption": "none", "flow": "xtls-rprx-vision-udp443" }}] }}] }},
+    "settings": {{ "address": "127.0.0.1", "port": {entry_port},
+      "id": "{user_id}", "encryption": "none", "flow": "xtls-rprx-vision-udp443" }},
     "streamSettings": {{ "network": "tcp", "security": "reality",
       "realitySettings": {{ "fingerprint": "chrome", "serverName": "localhost",
-        "publicKey": "{reality_public}", "shortId": "{short_id}", "spiderX": "/" }} }}
+        "password": "{reality_public}", "shortId": "{short_id}", "spiderX": "/" }} }}
   }}]
 }}
 "#

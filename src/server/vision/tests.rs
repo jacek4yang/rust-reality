@@ -40,8 +40,23 @@ use crate::{
     transport::{FdBudget, RelayBackend, TcpRelay, TcpRelayConfig},
 };
 
+mod quic;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const USER: UserId = UserId::new([0x33; 16]);
+
+#[tokio::test]
+async fn abandoned_handoff_before_carrier_commit_resets_the_client() {
+    let (mut client, inbound) = tcp_pair().await;
+    let (reader, writer) = inbound.into_split();
+    drop(super::abort::PendingHandoffWriter::new(writer));
+    drop(reader);
+    let error = timeout(TEST_TIMEOUT, client.read(&mut [0]))
+        .await
+        .expect("aborted transfer must release the socket")
+        .expect_err("aborted transfer must never send a clean FIN");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn successful_handoff_reunite_preserves_graceful_carrier_close() {
@@ -1362,6 +1377,52 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
     );
 }
 
+#[tokio::test]
+async fn a_short_outer_prefix_still_leaves_the_next_record_in_the_first_flight() {
+    let (mut client, server) = tcp_pair().await;
+    let (mut source, destination) = tcp_pair().await;
+    let (tls, _, mut records) = tls_states();
+    let (_reader, mut writer) = TlsApplicationIo::new(server, tls).into_owned_split();
+    let (read, _write) = destination.into_split();
+    let mut nested = super::NestedRecordReader::new(read);
+    // Force a separate short read, then provide more than a full batch.
+    let prefix = [0x91; 123];
+    let body: Vec<_> = (0..100_000_u32).map(|n| (n % 251) as u8).collect();
+    let exchange = async {
+        source.write_all(&prefix).await.expect("prefix");
+        let mut response = Vec::new();
+        loop {
+            let mut wire = read_tls_record(&mut client, TEST_TIMEOUT)
+                .await
+                .expect("record")
+                .into_wire();
+            let opened = records.open_in_place(&mut wire).expect("open");
+            if opened.content_type() == ContentType::Alert {
+                assert_eq!(opened.plaintext(), [1, 0]);
+                break;
+            }
+            assert_eq!(opened.content_type(), ContentType::ApplicationData);
+            if response.len() < 1024 {
+                assert!(opened.plaintext().len() <= 8 * 1024);
+            }
+            response.extend_from_slice(opened.plaintext());
+            if response.len() == prefix.len() {
+                source.write_all(&body).await.expect("body");
+                source.shutdown().await.expect("end");
+            }
+        }
+        assert_eq!(response, [prefix.as_slice(), &body].concat());
+    };
+    let relay = super::framing::relay_outer_downlink(&mut nested, &mut writer, TEST_TIMEOUT);
+    let (copied, ()) = timeout(TEST_TIMEOUT, async { tokio::join!(relay, exchange) })
+        .await
+        .expect("exchange");
+    assert_eq!(
+        copied.expect("relay"),
+        length_u64(prefix.len() + body.len())
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn outer_downlink_forwards_bytes_buffered_by_classification() {
     let destination_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -2129,6 +2190,7 @@ async fn xudp_keep_rejects_a_different_handoff_tag_in_the_opening_or_a_later_rec
         first_byte_timeout_ms: None,
         warm_tcp: Some(false),
         udp_port: None,
+        quic_port: None,
         udp_mtu: Some(1280),
     });
     let handler = handler_with_routes(
@@ -2556,6 +2618,62 @@ async fn a_quiet_raw_direction_waits_for_fin_with_its_stats() {
     assert_eq!(receiver.read(&mut [0]).await.expect("EOF"), 0);
     assert!(stats.direct);
     assert_eq!(stats.bytes, 3);
+}
+
+#[tokio::test]
+async fn reset_after_directional_progress_cancels_the_reverse_reader() {
+    for splice in [false, true] {
+        let relay = TcpRelay::new(
+            TcpRelayConfig {
+                splice,
+                ..TcpRelayConfig::for_test()
+            },
+            FdBudget::new(64),
+        )
+        .unwrap();
+        let (mut sender, source) = tcp_pair().await;
+        let (sink, mut receiver) = tcp_pair().await;
+        let (reader, _writer) = source.into_split();
+        let (mut reverse, writer) = sink.into_split();
+        let context = SessionContext {
+            activity: &Arc::new(super::SessionActivity::default()),
+            timeout: TEST_TIMEOUT,
+            handoff: &DirectHandoff::new(),
+            relay: &relay,
+        };
+        let forward = run_directional(
+            &context,
+            Direction::Uplink,
+            reader,
+            writer,
+            BoundaryBytes {
+                total: 3,
+                direct_at: 3,
+            },
+            Instant::now(),
+        );
+        // The destination will only respond after the request has ended.
+        let session = async {
+            tokio::try_join!(forward, async move {
+                reverse.read_u8().await.map_err(VisionSessionError::Relay)
+            })
+        };
+        let peers = async move {
+            sender.write_all(b"x").await.unwrap();
+            assert_eq!(receiver.read_u8().await.unwrap(), b'x');
+            rr_linux::socket::abort_linger(&sender).unwrap();
+            drop(sender);
+            receiver.read_u8().await.unwrap_err().kind()
+        };
+        let (result, end) = timeout(TEST_TIMEOUT, async { tokio::join!(session, peers) })
+            .await
+            .expect("a reset must wake the reverse reader");
+        let Some(VisionSessionError::Relay(error)) = result.err() else {
+            panic!("a reset after progress must abort the session");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(end, io::ErrorKind::ConnectionReset);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

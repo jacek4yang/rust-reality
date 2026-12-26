@@ -14,7 +14,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    net::tcp::OwnedReadHalf,
+    net::{TcpStream, tcp::OwnedReadHalf},
 };
 
 use crate::protocol::reality::tls13::{IdleDeadline, VectoredRead};
@@ -59,22 +59,22 @@ const NESTED_SOCKET_BUFFER_CAPACITY: usize =
 /// boundary stay owned by the reader: the outer downlink relay drains them
 /// first through the `AsyncRead` impl, and the Direct transition hands them to
 /// the caller via [`NestedRecordReader::into_inner_with_pending`].
-pub(crate) struct NestedRecordReader {
-    io: OwnedReadHalf,
+pub(crate) struct NestedRecordReader<R = OwnedReadHalf> {
+    io: R,
     socket_buffer: Vec<u8>,
     buffered_start: usize,
     buffered_end: usize,
     pub(crate) idle: IdleDeadline,
 }
 
-impl NestedRecordReader {
+impl<R: AsyncRead + AsRef<TcpStream> + Unpin> NestedRecordReader<R> {
     /// Borrows the destination descriptor for abort-path socket options.
     pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd as _;
         self.io.as_ref().as_fd()
     }
 
-    pub(crate) fn new(io: OwnedReadHalf) -> Self {
+    pub(crate) fn new(io: R) -> Self {
         Self {
             io,
             socket_buffer: Vec::new(),
@@ -221,7 +221,7 @@ impl NestedRecordReader {
     /// Every buffered byte is a post-boundary raw byte the destination
     /// pipelined behind its boundary record; the caller must deliver them, in
     /// order, ahead of every byte any raw relay moves.
-    pub(crate) fn into_inner_with_pending(self) -> (Vec<u8>, OwnedReadHalf) {
+    pub(crate) fn into_inner_with_pending(self) -> (Vec<u8>, R) {
         let pending = self
             .socket_buffer
             .get(self.buffered_start..self.buffered_end)
@@ -231,7 +231,7 @@ impl NestedRecordReader {
     }
 }
 
-impl AsyncRead for NestedRecordReader {
+impl<R: AsyncRead + Unpin> AsyncRead for NestedRecordReader<R> {
     /// Drains buffered bytes before touching the socket.
     ///
     /// The outer downlink relay reads through this impl, so bytes buffered by
@@ -258,7 +258,7 @@ impl AsyncRead for NestedRecordReader {
     }
 }
 
-impl VectoredRead for NestedRecordReader {
+impl<R: AsyncRead + AsRef<TcpStream> + Unpin + Send> VectoredRead for NestedRecordReader<R> {
     /// Drains buffered bytes into the first buffer, otherwise one `readv`.
     ///
     /// Buffered bytes are the rare post-classification leftovers; they fill
@@ -286,8 +286,8 @@ impl VectoredRead for NestedRecordReader {
             return Ok(count);
         }
         loop {
-            self.io.readable().await?;
-            match self.io.try_read_vectored(buffers) {
+            self.io.as_ref().readable().await?;
+            match self.io.as_ref().try_read_vectored(buffers) {
                 Ok(read) => return Ok(read),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),

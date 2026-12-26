@@ -23,9 +23,12 @@ std = ["rustix/std"]
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "param", "pipe", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# SOMAXCONN, glibc heap release (ADR 0072) and wildcard UDP packet
-# information (ADR 0074). Keep this boundary no_std on GNU and musl.
+# SOMAXCONN, glibc heap release (ADR 0072), wildcard UDP packet information
+# (ADR 0074), TCP_NOTSENT_LOWAT (ADR 0091) and TCP_INFO (ADR 0096).
 libc = { version = "0.2.180", default-features = false }
+# The GNU libc tcp_info layout lacks delivery rates. Use the Linux UAPI
+# layout on both GNU and musl without pulling in std.
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["no_std", "net"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

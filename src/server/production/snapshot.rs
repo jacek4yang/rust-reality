@@ -435,6 +435,11 @@ pub(super) fn listener_addresses(node: &NodeConfig) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// A landing shares one replay cache across addresses and transports.
+/// Reordering equivalent listeners on reload must keep its lookup key.
 pub(super) fn canonical_listener_address(node: &NodeConfig) -> SocketAddr {
-    listener_addresses(node)[0]
+    listener_addresses(node)
+        .into_iter()
+        .min()
+        .expect("validated node has a listener")
 }

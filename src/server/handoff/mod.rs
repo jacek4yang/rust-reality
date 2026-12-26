@@ -13,13 +13,14 @@
 mod error;
 mod landing;
 mod line;
+pub(crate) mod quic;
 pub mod udp;
 
 pub use error::{HandoffLandingConfigError, HandoffLandingError, HandoffLineError};
 pub use landing::HandoffLandingHandler;
 pub use line::HandoffLine;
 
-pub(crate) use line::first_downlink_landed;
+pub(crate) use line::{HandoffCarrier, TLS_APPLICATION_DATA, first_downlink_landed};
 
 #[cfg(test)]
 mod tests;

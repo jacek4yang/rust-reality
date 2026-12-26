@@ -347,15 +347,11 @@ fn stock_xray_client_udp_echo_via_rust_reality_entry() {
   "outbounds": [{{
     "protocol": "vless",
     "settings": {{
-      "vnext": [{{
-        "address": "127.0.0.1",
-        "port": {entry_port},
-        "users": [{{
-          "id": "{user_id}",
-          "encryption": "none",
-          "flow": "xtls-rprx-vision-udp443"
-        }}]
-      }}]
+      "address": "127.0.0.1",
+      "port": {entry_port},
+      "id": "{user_id}",
+      "encryption": "none",
+      "flow": "xtls-rprx-vision-udp443"
     }},
     "streamSettings": {{
       "network": "tcp",
@@ -363,7 +359,7 @@ fn stock_xray_client_udp_echo_via_rust_reality_entry() {
       "realitySettings": {{
         "fingerprint": "chrome",
         "serverName": "localhost",
-        "publicKey": "{public_key}",
+        "password": "{public_key}",
         "shortId": "{short_id}",
         "spiderX": "/"
       }}

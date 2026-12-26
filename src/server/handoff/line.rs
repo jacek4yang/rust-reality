@@ -1,8 +1,7 @@
 //! LINE-side Handoff transfer endpoint.
 //!
 //! Internal to [`crate::server::handoff`]: compiles the landing dial target and
-//! seals one authenticated session transfer. Behavior-preserving modularization
-//! only — no wire, crypto, or trust changes.
+//! selects a transport, then seals one authenticated session transfer.
 
 use std::{
     fmt, io,
@@ -19,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     protocol::handoff::{ContinuationState, HandoffPsk, seal_transfer},
-    transport::{FdBudget, FdPermit},
+    transport::{FdBudget, FdPermit, QuicStream},
 };
 use rr_session::AttemptTransport;
 
@@ -46,8 +45,14 @@ pub struct HandoffLine {
     first_byte_timeout: Duration,
     connector: DestinationConnector,
     pool: Option<AdaptiveTcpPool>,
+    quic: Option<Arc<super::quic::Pool>>,
     udp_port: u16,
     udp_mtu: Option<u16>,
+}
+
+pub(crate) enum HandoffCarrier {
+    Tcp(TcpStream, HandoffTransportPermit),
+    Quic(QuicStream),
 }
 
 impl HandoffLine {
@@ -84,6 +89,11 @@ impl HandoffLine {
             first_byte_timeout: Duration::from_millis(settings.first_byte_timeout_ms()),
             connector: connector.with_timeout(Duration::from_millis(settings.connect_timeout_ms())),
             pool: None,
+            quic: settings
+                .quic_port
+                .map(|port| super::quic::Pool::new(port, &psk).map(Arc::new))
+                .transpose()
+                .ok()?,
             udp_port: settings.udp_port(),
             udp_mtu: settings.udp_mtu,
         })
@@ -98,17 +108,23 @@ impl HandoffLine {
         warm: Option<(u64, WarmPoolAuthority, &WarmConnectionPolicy)>,
     ) -> Option<Self> {
         let mut line = Self::from_settings_with_connector(settings, connector)?;
+        if let (Some(quic), Some((_, authority, _))) = (&mut line.quic, &warm) {
+            Arc::get_mut(quic)?.set_authority(authority.clone());
+        }
         if settings.warm_tcp.unwrap_or(true)
             && let Some((generation, authority, policy)) = warm
         {
-            line.pool = Some(AdaptiveTcpPool::new(
-                Arc::from(format!("{}:{}", settings.address, settings.port)),
-                generation,
-                line.connector.clone(),
-                fd_budget.clone(),
-                authority,
-                policy,
-            ));
+            line.pool = Some(
+                AdaptiveTcpPool::new(
+                    Arc::from(format!("{}:{}", settings.address, settings.port)),
+                    generation,
+                    line.connector.clone(),
+                    fd_budget.clone(),
+                    authority,
+                    policy,
+                )
+                .with_handoff_startup(),
+            );
         }
         Some(line)
     }
@@ -164,6 +180,94 @@ impl HandoffLine {
         self.first_byte_timeout
     }
 
+    pub(crate) fn relay_completed(
+        &self,
+        budget: &FdBudget,
+        workload: Option<(u64, Instant)>,
+        quic: bool,
+        uplink: u64,
+        downlink: u64,
+    ) {
+        if let (Some(pool), Some((key, started))) = (&self.quic, workload) {
+            pool.relay_completed(
+                &self.address,
+                &self.connector,
+                budget,
+                self.connect_timeout,
+                key,
+                super::quic::Transfer {
+                    quic,
+                    elapsed: started.elapsed(),
+                    uplink,
+                    downlink,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn retire_quic(&self) {
+        if let Some(pool) = &self.quic {
+            pool.retire();
+        }
+    }
+
+    pub(crate) async fn transfer_carrier(
+        &self,
+        fd_budget: &FdBudget,
+        state: &ContinuationState,
+        client_random: [u8; 32],
+    ) -> Result<(HandoffCarrier, Option<(u64, Instant)>), HandoffLineError> {
+        let mut workload = None;
+        if let Some(quic) = &self.quic {
+            let key = quic.workload(state.inbound_tag(), state.user_id(), state.destination());
+            let started = Instant::now();
+            let tcp = self
+                .pool
+                .as_ref()
+                .map(AdaptiveTcpPool::handoff_hint)
+                .unwrap_or_default();
+            if let Some(mut stream) = quic
+                .checkout(
+                    &self.address,
+                    &self.connector,
+                    fd_budget,
+                    self.connect_timeout,
+                    tcp,
+                    key,
+                )
+                .await
+            {
+                let message = self.seal_fresh(state, client_random)?;
+                let deadline = Instant::now()
+                    .checked_add(self.connect_timeout)
+                    .ok_or(HandoffLineError::Timeout)?;
+                match write_all_counted_before(stream.sender(), &message, deadline).await {
+                    Ok(committed) => {
+                        committed.commit_transport_ownership();
+                        return Ok((HandoffCarrier::Quic(stream), Some((key, started))));
+                    }
+                    Err(failure) => {
+                        // Only this error proves HND1 was never completely
+                        // submitted. Discard the stream and seal once more on
+                        // a cold TCP socket. Never chain a third attempt.
+                        let _discarded = failure.progress().bytes_discarded();
+                        drop(stream);
+                        let cold = Some((key, Instant::now()));
+                        return self
+                            .transfer_cold(fd_budget, state, client_random)
+                            .await
+                            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), cold));
+                    }
+                }
+            }
+            // Do not charge the TCP control for a failed QUIC attempt.
+            workload = Some((key, Instant::now()));
+        }
+        self.transfer(fd_budget, state, client_random)
+            .await
+            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), workload))
+    }
+
     /// Dials LANDING and writes the one sealed transfer message.
     ///
     /// The dial and the bounded write share one deadline derived from the
@@ -184,18 +288,18 @@ impl HandoffLine {
         client_random: [u8; 32],
     ) -> Result<(TcpStream, HandoffTransportPermit), HandoffLineError> {
         if let Some(pool) = &self.pool {
-            if let Some(checkout) = pool.checkout() {
+            if let Some(mut checkout) = pool.checkout() {
                 let deadline = Instant::now()
                     .checked_add(self.connect_timeout)
                     .ok_or(HandoffLineError::Timeout)?;
-                let (connection, warm) = checkout.into_parts();
-                let (mut stream, fd_permit) = connection.into_parts();
                 let message = self.seal_fresh(state, client_random)?;
-                match write_all_counted_before(&mut stream, &message, deadline).await {
+                match write_all_counted_before(checkout.stream_mut(), &message, deadline).await {
                     Ok(committed) => {
                         // The warm socket carried its own fresh authentication
                         // to completion, so it now owns this session.
                         committed.commit_transport_ownership();
+                        let (connection, warm) = checkout.into_parts();
+                        let (stream, fd_permit) = connection.into_parts();
                         return Ok((
                             stream,
                             HandoffTransportPermit {
@@ -220,6 +324,15 @@ impl HandoffLine {
             pool.record_cold_fallback();
         }
 
+        self.transfer_cold(fd_budget, state, client_random).await
+    }
+
+    async fn transfer_cold(
+        &self,
+        fd_budget: &FdBudget,
+        state: &ContinuationState,
+        client_random: [u8; 32],
+    ) -> Result<(TcpStream, HandoffTransportPermit), HandoffLineError> {
         // The required cold path owns a fresh per-attempt deadline. A stale
         // warm socket may consume its complete write allowance before failing;
         // carrying that expired absolute deadline into the cold dial would
@@ -227,7 +340,7 @@ impl HandoffLine {
         let deadline = Instant::now()
             .checked_add(self.connect_timeout)
             .ok_or(HandoffLineError::Timeout)?;
-        let connected = time::timeout_at(
+        let mut connected = time::timeout_at(
             deadline,
             self.connector
                 .connect_host_accounted(self.address.as_ref(), self.port, fd_budget),
@@ -239,9 +352,8 @@ impl HandoffLine {
             DestinationConnectError::TimedOut { .. } => HandoffLineError::Timeout,
             error => HandoffLineError::Connect(error.into_io()),
         })?;
-        let (mut stream, fd_permit) = connected.into_parts();
         let message = self.seal_fresh(state, client_random)?;
-        write_all_counted_before(&mut stream, &message, deadline)
+        write_all_counted_before(connected.stream_mut(), &message, deadline)
             .await
             .map_err(|error| {
                 let source = error.into_source();
@@ -251,6 +363,7 @@ impl HandoffLine {
                     HandoffLineError::Connect(source)
                 }
             })?;
+        let (stream, fd_permit) = connected.into_parts();
         Ok((
             stream,
             HandoffTransportPermit {
@@ -302,7 +415,7 @@ impl fmt::Debug for HandoffLine {
 
 /// TLS record content type for application data: the resumed session's first
 /// record is always sealed application data.
-const TLS_APPLICATION_DATA: u8 = 23;
+pub(crate) const TLS_APPLICATION_DATA: u8 = 23;
 
 /// Waits, without consuming, for LANDING's first byte after the transfer and
 /// classifies it.

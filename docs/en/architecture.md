@@ -84,8 +84,10 @@ for the observation and resource tradeoffs.
      sampled by one connection coordinator every five minutes; completely idle
      framed sessions expire within two sampling windows, never because just
      one direction is quiet;
-   - a separate 120-second pending-write stall deadline, reset after actual
-     partial-write progress; authenticated reads never reset or poll a timer;
+   - a 120-second bound on waiting for raw relay buffers and a separate
+     120-second write deadline renewed by partial writes. A timeout before
+     the first payload write also aborts the session. Quiet authenticated
+     reads never reset or poll a timer.
    - the outer downlink reads destination bytes directly into the AEAD
      plaintext region and seals in place (one copy: the socket read);
    - raw-mode Vision records pass through as borrowed slices (no per-record
@@ -175,6 +177,12 @@ snapshot when available. For NXR and Handoff, LINE forwards the authorized
 name even if it needed an address to select the route. LANDING uses its own
 resolver for direct egress. Numeric literals enter the planner directly.
 
+[Accounted TCP dials](../adr/0092-stagger-accounted-tcp-candidates.md)
+can stagger a second candidate even within one address family. They follow
+planner order and share a deadline. The next attempt starts after the
+fallback delay (250 ms by default) or an earlier failure, subject to socket
+budget. Only the winning connection receives application data.
+
 Startup route/source selection is cached once. Runtime work is
 connection-setup-only: fixed atomic loads in ordinary plans, periodic
 kernel-only refresh, and classified passive updates after connect completion.
@@ -245,7 +253,7 @@ registration per progress step, no hot-path logging.
 | fallback | conn task | prefix vecs (bounded) | fallback CAS, FD CAS ×2, connect | connect, prefix write, then relay | prefix writes only |
 | VLESS request | conn task | 533 B initial buffer; grows only for coalesced payload; accepted domain owned once | 0 | TLS records | Addons/domain/prefetch parsed borrowed |
 | routing | conn task | 0 no-DNS hit path | one UUID lookup; group policy shared by Arc | optional bounded lookup through the shared resolver | 0 |
-| outbound connect | conn task | one bounded address plan; numeric/single family skips DNS and task spawning | one tag lookup; warm checkout or 1 FD CAS/candidate; lock-free rate + concurrency CAS | checkout or connect | 0 |
+| outbound connect | conn task | one bounded plan, no child dial tasks, IP literals skip DNS | one tag lookup; warm checkout or 1 FD CAS/candidate; lock-free rate + concurrency CAS | checkout or connect | 0 |
 | Vision framed uplink | direction task | socket buffer once (grow-only) | 0 in loop | 1 read/refill (≤64 KiB), 1 write/record | AEAD open in place; borrowed Vision decode (0) |
 | Vision framed downlink | direction task | socket buffer once | 0 in loop | 1 read/refill, 1 write per packed record set | AEAD seal in place; Vision frames packed |
 | Direct transition | both tasks | 0 | 2 atomics + 1 mutex (once) | 0 | pending-drain write |
@@ -331,7 +339,14 @@ LINE_OWNED -> HANDOFF_IN_PROGRESS -> LANDING_OWNED | ABORTED
   `SO_LINGER{on,0}` (RST, never FIN) instead of serving the session locally
   with consumed state.
 
-After a successful transfer LINE becomes a thin raw relay: it splices client
+With [QUIC enabled](../adr/0084-handoff-over-quic-streams.md), a ready
+connection can carry several independent TCP sessions. Each stream follows
+the same ownership transition. LINE uses bounded copies of the client's
+ciphertext and LANDING processes Vision on borrowed stream halves. A Direct
+transition takes a raw grant for each direction. The shared UDP socket
+remains with Quinn. Only new sessions can change transport.
+
+On a dedicated TCP connection LINE becomes a thin raw relay. It splices client
 ciphertext against the handoff socket in both directions without touching a
 single TLS record — the session's per-byte cryptographic ownership has moved
 to LANDING. A client that resets at teardown (a close with the final
@@ -410,6 +425,8 @@ it still compiles every mechanism. The daemon itself remains a std/Tokio
 application and still links glibc on the GNU target: this is a boundary
 property, not a libc-free binary. Wildcard Handoff UDP sockets use the narrow
 packet-info exception in [ADR 0074](../adr/0074-handoff-udp-local-reply-address.md).
+On eligible Handoff downloads rr-linux also sets the unsent threshold
+described in [ADR 0091](../adr/0091-limit-unsent-handoff-download-data.md).
 
 Raw relay liveness uses a Transport-local reusable idle deadline. TLS record and
 application I/O retain their protocol-owned deadline, so Transport does not

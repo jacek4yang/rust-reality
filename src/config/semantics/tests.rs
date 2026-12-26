@@ -352,22 +352,49 @@ fn socks5_credentials_must_come_as_a_pair() {
     );
 }
 
-#[test]
-fn a_handoff_outbound_must_answer_after_it_connects() {
-    let handoff = |timeouts: &str| {
-        format!(
-            r#"{{"role":"entry","listeners":[{{"port":443}}],
+fn handoff(options: &str) -> String {
+    format!(
+        r#"{{"role":"entry","listeners":[{{"port":443}}],
                      "reality":{{"cover":"www.example.com:443","privateKey":"{}"}},
                      "users":[{{"id":"11111111-1111-4111-8111-111111111111","shortIds":["ab"]}}],
                      "outbounds":{{"l":{{"type":"handoff","address":"10.0.0.2","port":7443,
-                       "psk":"{}","landingPublicKey":"{}"{timeouts}}}}},
+                       "psk":"{}","landingPublicKey":"{}"{options}}}}},
                      "routing":{{"default":"l"}}}}"#,
-            key(1),
-            key(2),
-            key(3)
+        key(1),
+        key(2),
+        key(3)
+    )
+}
+
+#[test]
+fn quic_requires_a_dedicated_udp_port_on_both_peers() {
+    let landing = |options: &str| {
+        landing_json("").replace(
+            r#""protocol": "handoff""#,
+            &format!(r#""protocol": "handoff"{options}"#),
         )
     };
+    for options in [
+        r#","quicPort":0"#,
+        r#","quicPort":7443"#,
+        r#","udpPort":8443,"quicPort":8443"#,
+    ] {
+        assert_eq!(reject(&handoff(options)).path(), "outbounds.l.quicPort");
+        assert_eq!(reject(&landing(options)).path(), "landing.quicPort");
+    }
+    for options in [r#","quicPort":8443"#, r#","udpPort":8443,"quicPort":7443"#] {
+        accept(&handoff(options));
+        accept(&landing(options));
+    }
+    let second = landing(r#","quicPort":8443"#).replace(
+        r#"{ "port": 7443 }"#,
+        r#"{ "port": 7443 }, { "port": 8443 }"#,
+    );
+    assert_eq!(reject(&second).path(), "landing.quicPort");
+}
 
+#[test]
+fn a_handoff_outbound_must_answer_after_it_connects() {
     accept(&handoff(""));
     let error = reject(&handoff(
         r#","connectTimeoutMs":20000,"firstByteTimeoutMs":10000"#,

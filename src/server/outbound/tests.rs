@@ -888,6 +888,63 @@ fn socks5_registry(
     )
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_socks_negotiation_closes_the_socket_before_waking_a_descriptor_waiter() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    // Observe the peer inside the synchronous budget notification. Checking
+    // only after cancellation has returned would miss reversed drop order.
+    struct OnRelease {
+        peer: std::net::TcpStream,
+        saw_eof: AtomicBool,
+    }
+    impl Wake for OnRelease {
+        fn wake(self: Arc<Self>) {
+            self.saw_eof
+                .store(matches!(self.peer.peek(&mut [0]), Ok(0)), Ordering::Relaxed);
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut registry = socks5_registry(address, None, Duration::from_secs(5));
+    registry.fd_budget = FdBudget::new(1);
+    let destination = Destination::from(address);
+    let mut dial = Box::pin(registry.connect("socks", &destination));
+    let peer = tokio::select! {
+        result = &mut dial => panic!("unexpected SOCKS result: {result:?}"),
+        peer = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.read_exact(&mut [0; 3]).await.unwrap();
+            peer.into_std().unwrap()
+        } => peer,
+    };
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let observer = Arc::new(OnRelease {
+        peer,
+        saw_eof: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&observer));
+    let mut waiter = std::pin::pin!(registry.fd_budget.acquire(1));
+    assert!(
+        waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(dial);
+    assert!(observer.saw_eof.load(Ordering::Relaxed));
+    assert_eq!(registry.fd_budget.in_use(), 0);
+}
+
 fn socks_protocol_error(error: OutboundConnectError) -> Socks5ProtocolError {
     match error {
         OutboundConnectError::SocksProtocol(error) => error,

@@ -1,0 +1,893 @@
+{
+  "baseline": "a593af48aadf0d539c5a77aebcbe8cb1c4bdc10a",
+  "client": "stock Xray 26.10.31",
+  "target": "x86_64-unknown-linux-gnu",
+  "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "xraySha256": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+  "originSha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c",
+  "environment": "Private Linux loopback. Client connects by SOCKS to stock Xray. Vision ingress. Both Handoff carriers warm on demand. Only LINE to LANDING shaped, 50 ms each way, MTU 1500. Roles pinned, profiles can run concurrently on the same cores. Development measurements under competing load, not a WAN qualification.",
+  "builds": {
+    "base": {
+      "sha256": "9a7084d19501b7c1edb8aa3684b6dd1150b30e9d1be3deee50ba34c92676c3c1",
+      "textSha256": "554bf217bcfa24a162c28ed58990b47a912150168940ebf1d256ac88bbdd6496"
+    },
+    "wake": {
+      "sha256": "9a2b25725a1c9a87fb80900f5515439e5e388062b26311835122bd5f91167c45",
+      "textSha256": "412661b08b736501e0314c499b3b92cc121d56f717f0c12690dab77820670381",
+      "patchSha256": "0de968f42d9ccc838e1b254fa5de02b9be6a605e724a48383e9f10e9e95e9a8d"
+    },
+    "active": {
+      "sha256": "b3628164e0b02351f45b7555fba0ce4ed7cb352dc1d3e7aae2453fee57ce64a9",
+      "textSha256": "a580afcf8e5ff427558b02058ddfc18d7cbf926dc9c66b33dab3b219c9cedbd7",
+      "patchSha256": "7a9eb58b0121c7d4eb5c4cb4c9cbc41ca486c3191d38082c45d401f725e265c3"
+    },
+    "rate": {
+      "sha256": "183a70cbf0e78c3741780ab27dba052cb2d3f642f2ad3cb78f2324f0ff543d2f",
+      "textSha256": "323a6196a50bad3089f74e0b0f6e90ad3bbc0bc4dacf449e8dfd38b87ba2927f",
+      "patchSha256": "eb364acb00cdca064a6c40fb5260edbfb68bd08f57c38109a307bfda5a0fa2a9"
+    },
+    "bias": {
+      "sha256": "c854b93c87835120c0d89aed45642984bc1e7f03c0abc0fcd7828febc7a92429",
+      "textSha256": "be597361f3a1a771ea494f4f681088e6b8814642da9d9abbca1aee723a103ca3",
+      "patchSha256": "001e655667e50a02c42a6d0cef173dd9a2008bc24ece8d67b3c330bd2e7990df"
+    },
+    "latefix": {
+      "sha256": "bc06b58f07cede6e4f2dc95fe785c2b6b8bd8eaf62a20ed964bbb0e6365bea4c",
+      "textSha256": "b773bd420d8e81b5f79b37c20fbe8ed161bfe6a877c9cf25fb39301dbd9a2f4b",
+      "patchSha256": "8d84fdabf8d82618b49c6ec6d956e7d1215f03e89ce4fa738423e77f4e94072e"
+    },
+    "overlap": {
+      "sha256": "c0f5ae9838858e07c8f0eb49eccea4d5fc3799c8108d1d6c65215c795c61cb97",
+      "textSha256": "c6a7d01eec2fda11f452154419da7e56442b326f363fcfa5ac0c0bed1425ede0",
+      "patchSha256": "b61ddbddd47fb6df4f8d49939e7c1174a6f1b0238e36ef70b5b5917af103aa84"
+    },
+    "boundary": {
+      "sha256": "a52974444f0b481a0d034a988f848e86a11ca5c2922c8ffeaa8fff28ef2596d8",
+      "textSha256": "fe23fb6054ee70b7a58dab6acd66584235ff41fd8579b7a6e9af2c8db48697a1",
+      "patchSha256": "9de901389890d23cce27e393e9375b67bb6e2283e12136f234ad98ee2f66e952"
+    }
+  },
+  "selection": "The candidate is boundary. Its version field identifies the first 40 hex digits of the patch digest. Older trial builds are controls. The post-commit binary has a distinct identity.",
+  "assembly": {
+    "completed": {
+      "address": "0x64c030",
+      "bytes": 1853,
+      "sha": "9c979e4322fa6b22170cf0893b7a1b3f9e373c7e65ef3a94ec84e0157fbf8ac0",
+      "calls": 5,
+      "lock": 0,
+      "alloc": 0
+    },
+    "probe_recovery": {
+      "address": "0x695e60",
+      "bytes": 1352,
+      "sha": "e4cddf11ee755780f20aff7b7a41b9502b876599ced10a6ba676b87f6f865e98",
+      "calls": 20,
+      "lock": 4,
+      "alloc": 0
+    }
+  },
+  "assemblyScope": "Inspected x86-64 disassembly with stripped and unstripped .text equality. Completion uses elapsed time comparisons with no direct allocator calls or lock prefixes in the inspected symbol. Recovery checks STREAM count before semaphore acquisition and Quinn poll_open. Counts are static instruction or symbol matches, not transitive costs.",
+  "syscalls": {
+    "pretest/raw/trace_slow_1/slow": {
+      "requests": 23,
+      "line": {
+        "epoll_wait": 5799,
+        "sendto": 1877,
+        "splice": 1757,
+        "recvmmsg": 3748,
+        "sendmsg": 1959,
+        "sha256": "d5e030449602886e91cf22b8682420afabc8805818537ccfba0d2aec50be3f3f"
+      },
+      "landing": {
+        "epoll_wait": 5317,
+        "sendmsg": 1999,
+        "recvmmsg": 3801,
+        "sendto": 80,
+        "sha256": "a0dcabd9cf3705b409a48205de0ec80d9617e2758b9a058a44b404a5ee71ab7e"
+      }
+    },
+    "lab/raw/trace_immediate_1/immediate": {
+      "requests": 28,
+      "line": {
+        "splice": 10775,
+        "epoll_wait": 5177,
+        "sendto": 899,
+        "recvmmsg": 912,
+        "sendmsg": 650,
+        "sha256": "0a3aa54d789df071b013f974fb17b35ecebb1f8938693c4121ad5ba2e227a2d6"
+      },
+      "landing": {
+        "epoll_wait": 1738,
+        "sendmsg": 1366,
+        "recvmmsg": 1212,
+        "sendto": 352,
+        "sha256": "2ab8d0276fee206009ca3fa57a6104e97be003c3460e69e2b3bf7f106ba3e281"
+      }
+    }
+  },
+  "traceScope": "Baseline aggregate strace counts cover a full run. The rate-limited trace had 21 QUIC sessions among 23 requests, despite sustained slow delivery. Its harness did not remove the limit after the impaired phase. Exclude all pretest timings. One pretest exceeded the harness shutdown wait after all bodies verified. Main comparisons explicitly restore 10 Gbit/s and check process exit.",
+  "trial": "Each run has 5 to 7 warmup sessions, 10 serial 1 MiB measurements and 8 more after removing the cap. The late and edge runs add two warmups and pause 11 or 9.3 s before each of the last three warmups. Caps are per direction on UDP only. Record sums of request completion times in ms, ordered by repetition, and median observed IPv4 bytes across both paths during the 10 requests. Counters include ACKs and control traffic. No drain between phases.",
+  "capsMbit": {
+    "clean": 10000,
+    "medium": 8,
+    "slow": 4
+  },
+  "trials": {
+    "compare": {
+      "base": {
+        "clean": {
+          "sumMs": [
+            2350,
+            2301,
+            2379
+          ],
+          "postMs": [
+            1803,
+            1708,
+            1905
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 10998705
+        },
+        "medium": {
+          "sumMs": [
+            13210,
+            13162,
+            13132
+          ],
+          "postMs": [
+            2470,
+            2704,
+            2118
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 11041224
+        },
+        "slow": {
+          "sumMs": [
+            24238,
+            24220,
+            24212
+          ],
+          "postMs": [
+            2583,
+            2110,
+            2202
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 11039386
+        }
+      },
+      "bias": {
+        "clean": {
+          "sumMs": [
+            2265,
+            2336,
+            2321
+          ],
+          "postMs": [
+            1737,
+            1855,
+            1858
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 10999904
+        },
+        "medium": {
+          "sumMs": [
+            9232,
+            11595,
+            9227
+          ],
+          "postMs": [
+            2494,
+            2599,
+            2933
+          ],
+          "tcp": [
+            7,
+            6,
+            7
+          ],
+          "ipBytes": 11192581
+        },
+        "slow": {
+          "sumMs": [
+            12556,
+            16006,
+            12549
+          ],
+          "postMs": [
+            2429,
+            5528,
+            2431
+          ],
+          "tcp": [
+            7,
+            6,
+            7
+          ],
+          "ipBytes": 11191552
+        }
+      },
+      "boundary": {
+        "clean": {
+          "sumMs": [
+            2265,
+            2215,
+            2190
+          ],
+          "postMs": [
+            1724,
+            1712,
+            1721
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 10998145
+        },
+        "medium": {
+          "sumMs": [
+            9223,
+            9234,
+            9232
+          ],
+          "postMs": [
+            2866,
+            2797,
+            2419
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11194107
+        },
+        "slow": {
+          "sumMs": [
+            12556,
+            12554,
+            12558
+          ],
+          "postMs": [
+            2593,
+            3110,
+            2430
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11192062
+        }
+      },
+      "latefix": {
+        "clean": {
+          "sumMs": [
+            2203
+          ],
+          "postMs": [
+            1729
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 10996869
+        },
+        "medium": {
+          "sumMs": [
+            9230
+          ],
+          "postMs": [
+            3133
+          ],
+          "tcp": [
+            7
+          ],
+          "ipBytes": 11191494
+        },
+        "slow": {
+          "sumMs": [
+            12548
+          ],
+          "postMs": [
+            2733
+          ],
+          "tcp": [
+            7
+          ],
+          "ipBytes": 11191632
+        }
+      },
+      "overlap": {
+        "clean": {
+          "sumMs": [
+            2262,
+            2221,
+            2192
+          ],
+          "postMs": [
+            1708,
+            1912,
+            1903
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 10998685
+        },
+        "medium": {
+          "sumMs": [
+            9236,
+            9229,
+            9233
+          ],
+          "postMs": [
+            2473,
+            2972,
+            2431
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11193374
+        },
+        "slow": {
+          "sumMs": [
+            12551,
+            12555,
+            12553
+          ],
+          "postMs": [
+            2737,
+            2959,
+            2840
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11192418
+        }
+      },
+      "rate": {
+        "clean": {
+          "sumMs": [
+            2242,
+            2208,
+            2184
+          ],
+          "postMs": [
+            1690,
+            1917,
+            1727
+          ],
+          "tcp": [
+            0,
+            0,
+            0
+          ],
+          "ipBytes": 10997554
+        },
+        "medium": {
+          "sumMs": [
+            9226,
+            9237,
+            9230
+          ],
+          "postMs": [
+            5694,
+            5634,
+            5802
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11192250
+        },
+        "slow": {
+          "sumMs": [
+            12551,
+            12547,
+            12666
+          ],
+          "postMs": [
+            5647,
+            5457,
+            5761
+          ],
+          "tcp": [
+            7,
+            7,
+            7
+          ],
+          "ipBytes": 11192027
+        }
+      }
+    },
+    "late": {
+      "bias": {
+        "clean": {
+          "sumMs": [
+            2171
+          ],
+          "postMs": [
+            1722
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 10997515
+        },
+        "medium": {
+          "sumMs": [
+            13258
+          ],
+          "postMs": [
+            2708
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 11038979
+        },
+        "slow": {
+          "sumMs": [
+            24228
+          ],
+          "postMs": [
+            1973
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 11051774
+        }
+      },
+      "latefix": {
+        "clean": {
+          "sumMs": [
+            2506
+          ],
+          "postMs": [
+            1772
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 11000996
+        },
+        "medium": {
+          "sumMs": [
+            9793
+          ],
+          "postMs": [
+            2895
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11161119
+        },
+        "slow": {
+          "sumMs": [
+            14225
+          ],
+          "postMs": [
+            3487
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11159701
+        }
+      },
+      "overlap": {
+        "clean": {
+          "sumMs": [
+            2671
+          ],
+          "postMs": [
+            2135
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 10999386
+        },
+        "medium": {
+          "sumMs": [
+            9785
+          ],
+          "postMs": [
+            3353
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11159526
+        },
+        "slow": {
+          "sumMs": [
+            14216
+          ],
+          "postMs": [
+            3747
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11160559
+        }
+      }
+    },
+    "edge": {
+      "boundary": {
+        "clean": {
+          "sumMs": [
+            2157
+          ],
+          "postMs": [
+            1685
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 10998610
+        },
+        "medium": {
+          "sumMs": [
+            9834
+          ],
+          "postMs": [
+            3526
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11161249
+        },
+        "slow": {
+          "sumMs": [
+            14289
+          ],
+          "postMs": [
+            3855
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11160184
+        }
+      },
+      "overlap": {
+        "clean": {
+          "sumMs": [
+            2166
+          ],
+          "postMs": [
+            1720
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 10998967
+        },
+        "medium": {
+          "sumMs": [
+            9784
+          ],
+          "postMs": [
+            3117
+          ],
+          "tcp": [
+            6
+          ],
+          "ipBytes": 11160567
+        },
+        "slow": {
+          "sumMs": [
+            24225
+          ],
+          "postMs": [
+            2378
+          ],
+          "tcp": [
+            0
+          ],
+          "ipBytes": 11036004
+        }
+      }
+    }
+  },
+  "verifiedSerialWithWarmupAndPost": 1542,
+  "recoveryScope": "8 MiB download after three 1 MiB transfers. Drop UDP both ways after at least 256 KiB. No request during short cuts. Time from restoration to next body read. Count LINE UDP packets and IP bytes after 300 ms until restoration. Deltas between medians include changes in control traffic. Long cuts also include two short requests. Matched long-cut EOF has one origin GET.",
+  "recovery": {
+    "base": {
+      "1500": {
+        "resumeMs": [
+          636.88,
+          643.54,
+          627.11
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 0
+      },
+      "1950": {
+        "resumeMs": [
+          186.0,
+          180.29,
+          184.67
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 0
+      },
+      "2400": {
+        "resumeMs": [
+          1768.68,
+          1757.34,
+          1761.87
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 0
+      },
+      "4000": {
+        "resumeMs": [
+          159.14,
+          165.88,
+          163.74
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 0
+      },
+      "32500": {
+        "resumeMs": [],
+        "extraPackets": 0,
+        "extraIpBytes": 0,
+        "eofMs": 30429.64
+      }
+    },
+    "latefix": {
+      "1500": {
+        "resumeMs": [
+          268.41,
+          304.14,
+          308.66
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 1
+      },
+      "1950": {
+        "resumeMs": [
+          186.7,
+          194.26,
+          191.7
+        ],
+        "extraPackets": 1,
+        "extraIpBytes": 84
+      },
+      "2400": {
+        "resumeMs": [
+          375.12,
+          424.44,
+          414.8
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 9
+      },
+      "4000": {
+        "resumeMs": [
+          166.56,
+          207.58,
+          151.22
+        ],
+        "extraPackets": 3,
+        "extraIpBytes": 218
+      },
+      "32500": {
+        "resumeMs": [],
+        "extraPackets": 7,
+        "extraIpBytes": 523,
+        "eofMs": 30414.48
+      }
+    },
+    "overlap": {
+      "1500": {
+        "resumeMs": [
+          345.28
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 1
+      },
+      "1950": {
+        "resumeMs": [
+          190.65
+        ],
+        "extraPackets": 1,
+        "extraIpBytes": 72
+      },
+      "2400": {
+        "resumeMs": [
+          412.05
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 33
+      },
+      "4000": {
+        "resumeMs": [
+          162.67
+        ],
+        "extraPackets": 3,
+        "extraIpBytes": 242
+      },
+      "32500": {
+        "resumeMs": [],
+        "extraPackets": 7,
+        "extraIpBytes": 451,
+        "eofMs": 30408.81
+      }
+    },
+    "boundary": {
+      "1500": {
+        "resumeMs": [
+          358.4
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 10
+      },
+      "1950": {
+        "resumeMs": [
+          192.72
+        ],
+        "extraPackets": 1,
+        "extraIpBytes": 73
+      },
+      "2400": {
+        "resumeMs": [
+          463.77
+        ],
+        "extraPackets": 0,
+        "extraIpBytes": 19
+      },
+      "4000": {
+        "resumeMs": [
+          157.0
+        ],
+        "extraPackets": 3,
+        "extraIpBytes": 242
+      },
+      "32500": {
+        "resumeMs": [],
+        "extraPackets": 7,
+        "extraIpBytes": 451,
+        "eofMs": 30417.83
+      }
+    }
+  },
+  "otherControls": [
+    "Demand-only retries after a four second interruption improved the first return to QUIC with immediate demand but were inconsistent when demand arrived 500 ms later. Keep per-session FIN checks.",
+    "TCP first-record variants and QUICKACK did not consistently beat the existing 8 KiB policy. Resetting deterministic drop counters after prewarming reversed the HTTP first-byte comparison against 9dd1cb91184724d82dc023ef53bc2b206168c89e. Completion p95 increased from 1103 to 1156 ms in that diagnostic.",
+    "QUIC chunked forwarding did not demonstrate repeatable CPU savings. Parallel transfers can contend even with the overlap filter. No general tail-latency or traffic saving is inferred."
+  ],
+  "concurrencyScope": "Base and overlap on 3 and 8 parallel large downloads and bursts of 64 and 128 requests. Four runs per arm. A 128-way all-TCP burst spiked in overlap. Keep the tail outlier. Three batches have uncertain per-request carrier timing. Use aggregate events for totals.",
+  "concurrency": {
+    "b3-base": {
+      "n": 180.0,
+      "ok": 180.0,
+      "gets": 180.0,
+      "quic": 109.0,
+      "p50": 272.17,
+      "p95": 863.45,
+      "p99": 1087.266,
+      "window": 7829.741
+    },
+    "b3-overlap": {
+      "n": 180.0,
+      "ok": 180.0,
+      "gets": 180.0,
+      "quic": 114.0,
+      "p50": 251.033,
+      "p95": 858.703,
+      "p99": 906.726,
+      "window": 7586.142
+    },
+    "b8-base": {
+      "n": 320.0,
+      "ok": 320.0,
+      "gets": 320.0,
+      "quic": 110.0,
+      "p50": 754.447,
+      "p95": 857.093,
+      "p99": 1063.737,
+      "window": 6957.472
+    },
+    "b8-overlap": {
+      "n": 320.0,
+      "ok": 320.0,
+      "gets": 320.0,
+      "quic": 136.0,
+      "p50": 754.838,
+      "p95": 922.954,
+      "p99": 966.708,
+      "window": 6474.228
+    },
+    "s128-base": {
+      "n": 3072.0,
+      "ok": 3072.0,
+      "gets": 3072.0,
+      "quic": 494.0,
+      "p50": 339.34,
+      "p95": 410.568,
+      "p99": 447.485,
+      "window": 2879.849
+    },
+    "s128-overlap": {
+      "n": 3072.0,
+      "ok": 3072.0,
+      "gets": 3072.0,
+      "quic": 496.0,
+      "p50": 344.536,
+      "p95": 460.217,
+      "p99": 770.153,
+      "window": 2875.91
+    },
+    "s64-base": {
+      "n": 2048.0,
+      "ok": 2048.0,
+      "gets": 2048.0,
+      "quic": 643.0,
+      "p50": 272.493,
+      "p95": 319.055,
+      "p99": 389.225,
+      "window": 3795.292
+    },
+    "s64-overlap": {
+      "n": 2048.0,
+      "ok": 2048.0,
+      "gets": 2048.0,
+      "quic": 623.0,
+      "p50": 270.602,
+      "p95": 313.278,
+      "p99": 330.07,
+      "window": 3789.351
+    }
+  },
+  "objects": {
+    "bias-stress.tgz": "747c24ce892385dfd356ae3481d44afdd09b6d4f8b7ad62bae46c933026c4cb5",
+    "forwarding.tgz": "ea936509a895b00494ed20eea8c089eff7e3f14dbbc3132ce5c6c32af3ccff64",
+    "meter-boundary.tar.gz": "d98d6361cff9abfbd8b811eee1a2f76cabc2133dad9381cfd8284f76218415af",
+    "overlap-stress.tgz": "539f830320b4507ca4cb3b7d4355fbf7bd014feea92b543213c8aab6affedfd3",
+    "recovery.tar.gz": "7e1237882d6463d4ca5003055beb12c6bb169f5399374c0faf02995c8b1e6e94",
+    "tcp-weak-a593af48.tar.gz": "71203b6eef810816d1fd6f6e96a885658be9cdb8a58550503779a3b87537261d",
+    "tcp-weak-counter-reset.tar.gz": "3cfb7a8181aa8f5b4bcbf470154b78c0aafec5f268795e2b4a3ae1b618da42a5",
+    "pilot.csv": "4fa08d5c0e67cde68c11b86ed413044874f347ea460f84bcc2ae77d220c35dcc"
+  }
+}

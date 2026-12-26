@@ -93,6 +93,7 @@ pub(super) async fn run_connection(
                     uplink_handoff_delay_us: stats.uplink_handoff_delay_us(),
                     downlink_handoff_delay_us: stats.downlink_handoff_delay_us(),
                     handoff_server_sequence: stats.handoff_server_sequence(),
+                    handoff_transport: stats.handoff_transport(),
                     pipe_capacity_downgraded: stats.pipe_capacity_downgraded(),
                 });
             }

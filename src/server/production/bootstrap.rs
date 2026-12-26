@@ -132,6 +132,12 @@ pub(super) fn build(
         nxr: compile_nxr_replays(&node)?,
         handoff: compile_handoff_replays(&node)?,
     };
+    #[cfg(target_os = "linux")]
+    let send_slots = if policy.relay.splice && !listener_replays.handoff.is_empty() {
+        machine.landing_send_slots()
+    } else {
+        0
+    };
     let startup = derive_fd_budget(&node, &policy, resource_mode, machine)
         .map_err(ProductionServerError::DescriptorBudget)?;
     let tcp_relay = TcpRelay::new(
@@ -139,6 +145,18 @@ pub(super) fn build(
         startup.budget.clone(),
     )
     .map_err(RuntimeUpdateError::Relay)?;
+    #[cfg(target_os = "linux")]
+    let tcp_relay = if send_slots == 0 {
+        tcp_relay
+    } else {
+        let gauge = pressure.clone();
+        let fds = startup.budget.clone();
+        let limit_unsent = MachineReport::default_notsent_lowat();
+        tcp_relay.with_landing_downloads(send_slots, limit_unsent, move || {
+            gauge.state() == crate::runtime::ResourcePressure::Normal
+                && fds.pressure() == crate::transport::FdPressure::Normal
+        })
+    };
     let initial = RuntimeSnapshot::compile(
         node,
         &policy,
@@ -298,7 +316,7 @@ fn emit_startup_report(
     );
 }
 
-/// Builds the Handoff replay cache for every address a landing binds.
+/// Builds the Handoff replay cache shared by every address a landing binds.
 ///
 /// The capacity and retention are derived from the accepted clock skew rather
 /// than configured: the cache exists to bound memory while covering the window
@@ -326,7 +344,7 @@ pub(super) fn compile_handoff_replays(
     Ok(replays)
 }
 
-/// Builds the NXR replay cache for every address a landing binds.
+/// Builds the NXR replay cache shared by every address a landing binds.
 pub(super) fn compile_nxr_replays(
     node: &NodeConfig,
 ) -> Result<HashMap<SocketAddr, NxrReplayCache>, RuntimeUpdateError> {

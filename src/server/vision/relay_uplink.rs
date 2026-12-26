@@ -7,6 +7,7 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
     time::Instant,
 };
@@ -76,7 +77,7 @@ pub(super) async fn relay_uplink(
 }
 
 /// What the framed uplink phase decided.
-enum UplinkStep {
+pub(super) enum UplinkStep {
     /// The direction finished inside the framed protocol.
     Framed(DirectionStats),
     /// An authenticated Direct boundary was reached after `bytes` framed bytes;
@@ -84,9 +85,9 @@ enum UplinkStep {
     Direct { bytes: u64 },
 }
 
-async fn relay_uplink_framed(
-    client: &mut TlsApplicationReader<OwnedReadHalf>,
-    destination: &mut OwnedWriteHalf,
+pub(super) async fn relay_uplink_framed(
+    client: &mut TlsApplicationReader<impl AsyncRead + Unpin>,
+    destination: &mut (impl AsyncWrite + Unpin),
     user_id: UserId,
     request_buffer: Vec<u8>,
     prefetched: Range<usize>,
@@ -208,7 +209,7 @@ fn grow_uplink_stage(stage: &mut Vec<u8>) -> Result<(), VisionSessionError> {
 /// costs no timer registration and no syscall.
 async fn flush_uplink(
     stage: &mut Vec<u8>,
-    destination: &mut OwnedWriteHalf,
+    destination: &mut (impl AsyncWrite + Unpin),
     idle: &mut IdleDeadline,
     timeout: Duration,
     bytes: &mut u64,
