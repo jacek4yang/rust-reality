@@ -410,12 +410,13 @@ impl DestinationConnector {
         let (stream, permit) = self
             .race(addresses, deadline, Some(fd_budget.clone()))
             .await?;
-        crate::transport::TcpAcceptor::configure_stream(&stream)
-            .map_err(DestinationConnectError::Io)?;
-        Ok(AccountedTcpStream {
+        let connection = AccountedTcpStream::from_parts(
             stream,
-            fd_permit: permit.ok_or(DestinationConnectError::DescriptorBudget)?,
-        })
+            permit.ok_or(DestinationConnectError::DescriptorBudget)?,
+        );
+        crate::transport::TcpAcceptor::configure_stream(&connection.stream)
+            .map_err(DestinationConnectError::Io)?;
+        Ok(connection)
     }
 
     async fn race(
@@ -447,6 +448,11 @@ impl AccountedTcpStream {
     #[must_use]
     pub(crate) fn from_parts(stream: TcpStream, fd_permit: FdPermit) -> Self {
         Self { stream, fd_permit }
+    }
+
+    /// Borrow for setup so failure or cancellation drops the socket before its permit.
+    pub(crate) fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
     }
 
     /// Separates the socket and its lifetime permit.

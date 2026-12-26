@@ -1185,13 +1185,9 @@ async fn a_destination_accepting_zero_bytes_ends_the_direction_instead_of_spinni
     };
     let error = time::timeout(
         Duration::from_secs(2),
-        super::copy_direction(
+        super::BufferedSink::new(writer, &ledger, true, None).copy_from(
             &b"payload"[..],
-            writer,
             &mut buffer,
-            &ledger,
-            true,
-            None,
             false,
         ),
     )
@@ -1216,16 +1212,9 @@ async fn a_failed_closing_shutdown_is_tolerated_only_with_reset_as_eof() {
             accepts: true,
             shutdown_error: Some(kind),
         };
-        let result = super::copy_direction(
-            &b"payload"[..],
-            writer,
-            &mut buffer,
-            &ledger,
-            true,
-            None,
-            source_reset_is_eof,
-        )
-        .await;
+        let result = super::BufferedSink::new(writer, &ledger, true, None)
+            .copy_from(&b"payload"[..], &mut buffer, source_reset_is_eof)
+            .await;
         assert_eq!(
             result.is_ok(),
             tolerated,
@@ -1297,7 +1286,7 @@ async fn download_probe_skips_short_transfers_and_rechecks_a_growing_buffer_only
         slots: Arc::new(tokio::sync::Semaphore::new(1)),
         available: Arc::new(|| true),
     };
-    let ledger = TransferLedger::with_activity(None);
+    let ledger = TransferLedger::with_activity(Some(Arc::default()));
     let mut probe = DownloadProbe::new(&budget);
     probe.window = super::DownloadWindow::Automatic {
         started: std::time::Instant::now() - Duration::from_secs(1),
@@ -1333,7 +1322,7 @@ async fn pressure_or_exhausted_download_budget_stops_speculation_without_waiting
 
     let (_peer, stream) = tcp_pair().await;
     let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
-    let ledger = TransferLedger::with_activity(None);
+    let ledger = TransferLedger::with_activity(Some(Arc::default()));
     ledger
         .add_outbound_to_inbound(DownloadProbe::FIRST)
         .unwrap();
@@ -1649,4 +1638,152 @@ fn download_review_preserves_headroom_and_stops_after_a_failed_resize() {
         ))
     );
     assert_eq!(probe.next, 0);
+}
+
+fn two_buffer_relay() -> TcpRelay {
+    TcpRelay::new(
+        TcpRelayConfig {
+            splice: false,
+            max_pooled_buffers: 2,
+            ..TcpRelayConfig::for_test()
+        },
+        FdBudget::new(4096),
+    )
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_admission_returns_a_partially_reserved_pair_without_reading() {
+    let relay = two_buffer_relay();
+    let permits = &relay.buffers.inner.permits;
+    let held = permits.acquire().await.unwrap();
+    let (mut client, inbound) = tcp_pair().await;
+    let (outbound, _server) = tcp_pair().await;
+    let window = Duration::from_secs(2);
+    let pending = relay.relay_owned(
+        inbound,
+        outbound,
+        RelayContext::owned().with_write_stall(window),
+    );
+    let failure = time::timeout(window * 2, pending)
+        .await
+        .expect("buffer admission must end")
+        .expect_err("pair is unavailable");
+    assert_timeout_abort(&failure);
+    assert_eq!(permits.available_permits(), 1);
+    drop(held);
+    assert_eq!(permits.available_permits(), 2);
+    assert_eq!(
+        client.read(&mut [0]).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_admission_in_one_direction_aborts_instead_of_sending_fin() {
+    assert_directional_wait_resets(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_directional_buffer_wait_does_not_send_a_clean_fin() {
+    assert_directional_wait_resets(true).await;
+}
+
+async fn assert_directional_wait_resets(cancel: bool) {
+    let relay = two_buffer_relay();
+    let permits = &relay.buffers.inner.permits;
+    let held = permits.acquire_many(2).await.unwrap();
+    let (_sender, source) = tcp_pair().await;
+    let (destination, mut receiver) = tcp_pair().await;
+    let (read, _write) = source.into_split();
+    let (other, write) = destination.into_split();
+    let window = Duration::from_secs(2);
+    let pending = relay.relay_direction(
+        read,
+        write,
+        RelayDirection::Uplink,
+        DirectionalRelayContext::owned_direction().with_write_stall(window),
+    );
+    if cancel {
+        // The outer deadline drops the in-flight direction before admission.
+        assert!(time::timeout(window / 2, pending).await.is_err());
+    } else {
+        let failure = time::timeout(window * 2, pending)
+            .await
+            .expect("buffer admission must end")
+            .expect_err("buffer is unavailable");
+        assert_timeout_abort(&failure);
+    }
+    assert_eq!(permits.available_permits(), 0);
+    drop(held);
+    drop(other);
+    assert_eq!(permits.available_permits(), 2);
+    assert_eq!(
+        receiver.read(&mut [0]).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_first_write_is_an_abort_even_with_an_empty_ledger() {
+    let ledger = super::TransferLedger::new();
+    let (mut writer, _receiver) = tokio::io::duplex(1);
+    writer.write_all(b"x").await.unwrap();
+    let failure = super::BufferedSink::new(writer, &ledger, true, Some(Duration::from_secs(1)))
+        .copy_from(&b"y"[..], &mut [0; 1], false)
+        .await
+        .unwrap_err();
+    assert!(ledger.is_untouched());
+    assert_timeout_abort(&failure);
+}
+
+#[test]
+fn unobserved_raw_transfer_allocates_no_activity_record() {
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..128 {
+            let ledger = super::TransferLedger::with_activity(None);
+            ledger.progress(1);
+            std::hint::black_box(ledger);
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffer_admission_recovers_when_capacity_returns_and_respects_external_deadlines() {
+    let relay = two_buffer_relay();
+    for limit in [None, Some(Duration::from_secs(10))] {
+        let permits = &relay.buffers.inner.permits;
+        let held = permits.acquire().await.unwrap();
+        let pending = relay.buffers.acquire_pair(limit);
+        tokio::pin!(pending);
+        let wait = Duration::from_secs(if limit.is_none() { 300 } else { 1 });
+        assert!(time::timeout(wait, &mut pending).await.is_err());
+        assert_eq!(permits.available_permits(), 0);
+        drop(held);
+        let pair = pending.await.expect("capacity returned");
+        assert_eq!(permits.available_permits(), 0);
+        drop(pair);
+        assert_eq!(permits.available_permits(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_quic_chunk_renews_its_deadline_after_every_partial_write() {
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    writer.write_all(b"a").await.unwrap();
+    let ledger = super::TransferLedger::new();
+    let window = Duration::from_millis(100);
+    let mut sink = super::BufferedSink::new(writer, &ledger, false, Some(window));
+    let forward = sink.write_payload(b"bc");
+    let drain = async {
+        for byte in b"ab" {
+            time::sleep(Duration::from_millis(75)).await;
+            assert_eq!(reader.read_u8().await.unwrap(), *byte);
+        }
+    };
+    let (result, ()) = tokio::join!(forward, drain);
+    result.expect("each write progressed within its own window");
+    assert_eq!(reader.read_u8().await.unwrap(), b'c');
+    assert_eq!(ledger.outbound_to_inbound(), 2);
 }

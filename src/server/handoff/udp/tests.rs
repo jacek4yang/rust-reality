@@ -1637,24 +1637,29 @@ async fn ready_downlink_preserves_frame_limits_controls_and_overflow_across_upli
         .expect("downlink stalled");
 }
 
-async fn exercise_downlink_batch() {
+pub(super) async fn manual_landing(
+    globals: &XudpGlobalMap,
+) -> (
+    XudpHandoffUdpAssociation<'_>,
+    UdpSocket,
+    SocketAddr,
+    UdpChannel,
+) {
     use crate::protocol::handoff::{
         HandoffReplayCache,
-        udp::{OPEN_LEN, accept_open, split_fragments},
+        udp::{OPEN_LEN, accept_open},
     };
 
     // A manual LANDING lets us queue an exact burst before LINE starts reading.
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = socket.local_addr().unwrap();
-    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
-    let globals = XudpGlobalMap::new();
-    let mut assoc = XudpHandoffUdpAssociation::open(
+    let assoc = XudpHandoffUdpAssociation::open(
         &line(addr, Some(1_500), 3_000),
         &FdBudget::new(1),
         &Destination::from(addr),
         USER,
         None,
-        &globals,
+        globals,
         Instant::now(),
     )
     .await
@@ -1662,8 +1667,18 @@ async fn exercise_downlink_batch() {
     let mut open = [0; OPEN_LEN];
     let (_, peer) = socket.recv_from(&mut open).await.unwrap();
     let replay = HandoffReplayCache::new(1, Duration::from_secs(61)).unwrap();
-    let (_, mut channel) =
-        accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+    let (_, channel) = accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+
+    (assoc, socket, peer, channel)
+}
+
+async fn exercise_downlink_batch() {
+    use crate::protocol::handoff::udp::split_fragments;
+
+    let globals = XudpGlobalMap::new();
+    let (mut assoc, socket, peer, mut channel) = manual_landing(&globals).await;
+    let addr = socket.local_addr().unwrap();
+    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
     let mut wire = Vec::new();
     let mut send = async |kind, body: &[u8]| {
         channel.seal(kind, body, &mut wire).unwrap();

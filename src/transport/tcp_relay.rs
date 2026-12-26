@@ -118,6 +118,23 @@ impl Drop for OwnedRelaySockets {
     }
 }
 
+// Keep the write half armed while an asynchronous attempt can be
+// cancelled. A normal OwnedWriteHalf drop would send FIN ahead of RST.
+struct PendingDirection {
+    source: OwnedReadHalf,
+    destination: Option<OwnedWriteHalf>,
+}
+
+impl Drop for PendingDirection {
+    fn drop(&mut self) {
+        if let Some(destination) = self.destination.take() {
+            let _ = rr_linux::socket::abort_linger(self.source.as_ref());
+            let _ = rr_linux::socket::abort_linger(destination.as_ref());
+            destination.forget();
+        }
+    }
+}
+
 impl TcpRelay {
     /// Compiles immutable relay settings and pre-reserves all pool metadata.
     ///
@@ -262,29 +279,17 @@ impl TcpRelay {
     ) -> io::Result<RelayOutcome> {
         let started = Instant::now();
         let ledger = TransferLedger::new();
-        let mut pair = tokio::time::timeout(timeout, self.buffers.acquire_pair())
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let mut pair = self.buffers.acquire_pair(Some(timeout)).await?;
         let (up, down) = pair.buffers_mut()?;
-        let (client_read, mut client_write) = client.split();
+        let (client_read, client_write) = client.split();
         let (recv, send) = stream.halves();
-        let uplink = copy_direction(client_read, send, up, &ledger, true, Some(timeout), true);
+        let uplink =
+            BufferedSink::new(send, &ledger, true, Some(timeout)).copy_from(client_read, up, true);
         let downlink = async {
-            tokio::time::timeout(timeout, client_write.write_all(&first.bytes))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)??;
-            record(&ledger, false, first.bytes.len())?;
+            let mut sink = BufferedSink::new(client_write, &ledger, false, Some(timeout));
+            sink.write_payload(&first.bytes).await?;
             drop(first);
-            copy_direction(
-                recv,
-                client_write,
-                down,
-                &ledger,
-                false,
-                Some(timeout),
-                false,
-            )
-            .await
+            sink.copy_from(recv, down, false).await
         };
         tokio::try_join!(uplink, downlink).map_err(classify_abort)?;
         Ok(RelayOutcome::new(
@@ -306,19 +311,15 @@ impl TcpRelay {
         activity: Arc<crate::io_activity::SessionActivity>,
         timeout: Duration,
     ) -> io::Result<u64> {
-        let mut lease = tokio::time::timeout(timeout, self.buffers.acquire_single())
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let mut lease = self.buffers.acquire_single(Some(timeout)).await?;
         let ledger = TransferLedger::with_activity(Some(activity));
-        copy_direction(
-            source,
+        BufferedSink::new(
             destination,
-            lease.buffer_mut()?,
             &ledger,
             direction.is_inbound_to_outbound(),
             Some(timeout),
-            false,
         )
+        .copy_from(source, lease.buffer_mut()?, false)
         .await
         .map_err(classify_abort)?;
         Ok(match direction {
@@ -345,12 +346,12 @@ impl TcpRelay {
     ///
     /// Returns allocation, socket, pipe, or shutdown errors. A backend error
     /// after transfer starts terminates the relay and is never replayed through
-    /// another backend. With `write_stall` set, a direction that moves no byte for
-    /// that long fails with [`io::ErrorKind::TimedOut`].
+    /// another backend. With `write_stall` set, a timeout waiting for a buffer
+    /// or writing pending bytes aborts the relay. Quiet reads have no deadline.
     pub async fn relay_direction(
         &self,
-        mut source: OwnedReadHalf,
-        mut destination: OwnedWriteHalf,
+        source: OwnedReadHalf,
+        destination: OwnedWriteHalf,
         direction: RelayDirection,
         context: DirectionalRelayContext,
     ) -> io::Result<DirectionalRelayOutcome> {
@@ -359,7 +360,11 @@ impl TcpRelay {
             write_stall,
             activity,
         } = context;
-        let order = directional_selection_order(request);
+        let mut sockets = PendingDirection {
+            source,
+            destination: Some(destination),
+        };
+        let order = selection_order(request);
         let mut last_decline = BackendDeclineReason::Disabled;
         for backend in order {
             let ledger = TransferLedger::with_activity(activity.clone());
@@ -369,21 +374,30 @@ impl TcpRelay {
                 ledger: &ledger,
                 started: Instant::now(),
             };
-            let run = self
-                .run_direction_backend(*backend, &mut source, &mut destination, &attempt)
+            let writer = sockets
+                .destination
+                .as_mut()
+                .ok_or_else(|| io::Error::other("relay direction already completed"))?;
+            let result = self
+                .run_direction_backend(*backend, &mut sockets.source, writer, &attempt)
                 .await;
-            let run = match run {
-                Err(error) if !ledger.is_untouched() => {
-                    // True abort: the peer must observe a reset, not a clean
-                    // short EOF. Pre-first-byte declines never reach here.
-                    let _ignored = rr_linux::socket::abort_linger(source.as_ref());
-                    let _ignored = rr_linux::socket::abort_linger(destination.as_ref());
-                    return Err(classify_abort(error));
+            match result {
+                Err(error) if must_abort(&ledger, &error) => {
+                    // Drop suppresses FIN here. The other direction can be
+                    // waiting for a response that requires EOF, so it must
+                    // be cancelled even when the source simply reset.
+                    return Err(if is_peer_gone(&error) {
+                        io::Error::new(io::ErrorKind::ConnectionAborted, error)
+                    } else {
+                        classify_abort(error)
+                    });
                 }
-                run => run?,
-            };
-            match run {
-                BackendRun::Completed(outcome) => {
+                Err(error) => {
+                    drop(sockets.destination.take());
+                    return Err(error);
+                }
+                Ok(BackendRun::Completed(outcome)) => {
+                    drop(sockets.destination.take());
                     let bytes = if direction.is_inbound_to_outbound() {
                         outcome.inbound_to_outbound()
                     } else {
@@ -396,7 +410,7 @@ impl TcpRelay {
                         outcome.pipe_downgrade(),
                     ));
                 }
-                BackendRun::Declined(decline) => last_decline = decline.reason(),
+                Ok(BackendRun::Declined(decline)) => last_decline = decline.reason(),
             }
         }
         Err(io::Error::other(format!(
@@ -490,7 +504,7 @@ impl TcpRelay {
                 .run_backend(*backend, inbound, outbound, io, &ledger, started)
                 .await;
             let run = match run {
-                Err(error) if !ledger.is_untouched() => {
+                Err(error) if must_abort(&ledger, &error) => {
                     // True abort: the peer must observe a reset, not a clean
                     // short EOF. Pre-first-byte declines never reach here.
                     let _ignored = rr_linux::socket::abort_linger(&*inbound);
@@ -593,23 +607,14 @@ fn selection_order(request: BackendRequest) -> &'static [RelayBackend] {
     }
 }
 
-/// Returns the backend order for one single-direction request.
-fn directional_selection_order(request: BackendRequest) -> &'static [RelayBackend] {
-    match request {
-        BackendRequest::Automatic | BackendRequest::Explicit(RelayBackend::Splice) => {
-            &[RelayBackend::Splice, RelayBackend::Buffered]
-        }
-        BackendRequest::Explicit(RelayBackend::Buffered) => &[RelayBackend::Buffered],
-    }
+// The first payload may already be in a pipe or user buffer while the
+// destination has accepted zero bytes. An admission timeout is also fatal.
+fn must_abort(ledger: &TransferLedger, error: &io::Error) -> bool {
+    !ledger.is_untouched() || is_write_stall_timeout_abort(error)
 }
 
-/// Reclassifies a write_stall timeout that truncated a live transfer.
-///
-/// An idle timeout before the first byte is a clean teardown, and callers may
-/// treat it as one. Once the ledger has moved bytes, the timeout aborts both
-/// sockets with RST; surfacing it as `TimedOut` would let the session layer
-/// mistake a truncated transfer for a clean idle close, so the abort is
-/// reported as `ConnectionAborted` with the original error as its payload.
+/// Keep the timeout as the cause while distinguishing an interrupted
+/// transfer from a benign teardown at the session boundary.
 fn classify_abort(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::TimedOut {
         io::Error::new(io::ErrorKind::ConnectionAborted, error)
@@ -618,7 +623,7 @@ fn classify_abort(error: io::Error) -> io::Error {
     }
 }
 
-/// Returns whether an error is the mid-transfer write_stall abort that
+/// Returns whether a buffer admission or pending write timeout is the abort that
 /// `classify_abort` produces: `ConnectionAborted` carrying the original
 /// `TimedOut` as its payload.
 ///
@@ -720,26 +725,18 @@ impl BufferPool {
         write_stall: Option<Duration>,
         source_reset_is_eof: bool,
     ) -> io::Result<()> {
-        let mut pair = self.acquire_pair().await?;
+        let mut pair = self.acquire_pair(write_stall).await?;
         let (inbound_reader, inbound_writer) = tokio::io::split(inbound);
         let (outbound_reader, outbound_writer) = tokio::io::split(outbound);
         let (inbound_buffer, outbound_buffer) = pair.buffers_mut()?;
-        let uplink = copy_direction(
+        let uplink = BufferedSink::new(outbound_writer, ledger, true, write_stall).copy_from(
             inbound_reader,
-            outbound_writer,
             inbound_buffer,
-            ledger,
-            true,
-            write_stall,
             source_reset_is_eof,
         );
-        let downlink = copy_direction(
+        let downlink = BufferedSink::new(inbound_writer, ledger, false, write_stall).copy_from(
             outbound_reader,
-            inbound_writer,
             outbound_buffer,
-            ledger,
-            false,
-            write_stall,
             source_reset_is_eof,
         );
         tokio::try_join!(uplink, downlink)?;
@@ -755,25 +752,45 @@ impl BufferPool {
         ledger: &TransferLedger,
         write_stall: Option<Duration>,
     ) -> io::Result<()> {
-        let mut lease = self.acquire_single().await?;
+        let mut lease = self.acquire_single(write_stall).await?;
         let buffer = lease.buffer_mut()?;
-        copy_direction(
-            source,
+        BufferedSink::new(
             destination,
-            buffer,
             ledger,
             direction.is_inbound_to_outbound(),
             write_stall,
-            false,
         )
+        .copy_from(source, buffer, false)
         .await
     }
 
-    async fn acquire_pair(&self) -> io::Result<BufferPair> {
-        let permit = Arc::clone(&self.inner.permits)
-            .acquire_many_owned(2)
-            .await
-            .map_err(|_| io::Error::other("TCP relay buffer pool is unavailable"))?;
+    // Once Direct begins the shared inactivity timer is disarmed. Waiting
+    // for local buffer space needs its own bound, even before the first read.
+    // Reserve a pair atomically so a timeout cannot strand half a relay.
+    async fn reserve(
+        &self,
+        count: u32,
+        limit: Option<Duration>,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        let permits = &self.inner.permits;
+        if let Ok(permit) = Arc::clone(permits).try_acquire_many_owned(count) {
+            return Ok(permit);
+        }
+        let waiting = Arc::clone(permits).acquire_many_owned(count);
+        match limit {
+            Some(window) => tokio::time::timeout(window, waiting).await.map_err(|_| {
+                classify_abort(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay buffer admission timed out",
+                ))
+            })?,
+            None => waiting.await,
+        }
+        .map_err(|_| io::Error::other("TCP relay buffer pool is unavailable"))
+    }
+
+    async fn acquire_pair(&self, limit: Option<Duration>) -> io::Result<BufferPair> {
+        let permit = self.reserve(2, limit).await?;
         let first = self.take_buffer()?;
         let second = match self.take_buffer() {
             Ok(buffer) => buffer,
@@ -790,11 +807,8 @@ impl BufferPool {
         })
     }
 
-    async fn acquire_single(&self) -> io::Result<PooledBuffer> {
-        let permit = Arc::clone(&self.inner.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| io::Error::other("TCP relay buffer pool is unavailable"))?;
+    async fn acquire_single(&self, limit: Option<Duration>) -> io::Result<PooledBuffer> {
+        let permit = self.reserve(1, limit).await?;
         let buffer = self.take_buffer()?;
         Ok(PooledBuffer {
             pool: self.clone(),
@@ -873,77 +887,86 @@ impl Drop for PooledBuffer {
     }
 }
 
-/// Copies one direction, recording every transferred byte in the shared ledger.
-///
-/// The count is recorded only after the write completes, so a byte is never
-/// claimed as transferred before it actually reached the peer socket.
-///
-/// With `write_stall` set, one idle window is armed per chunk and shared by that
-/// chunk's read and write: steady progress never times out, while a peer that
-/// stalls for the whole window ends the direction with
-/// [`io::ErrorKind::TimedOut`] instead of parking on its permit forever.
-/// `None` keeps the unbounded behavior and constructs no timer at all.
-///
-/// With `source_reset_is_eof`, a source reset ends the direction like an EOF
-/// and a closing shutdown that only reports the destination is already gone
-/// is tolerated; see [`RelayContext::source_reset_is_eof`].
-async fn copy_direction<R, W>(
-    mut reader: R,
-    mut writer: W,
-    buffer: &mut [u8],
-    ledger: &TransferLedger,
+/// Buffered writes, including LINE's first QUIC chunk, share one reusable
+/// deadline. Renew on each partial write and account only accepted bytes.
+/// Quiet reads are unbounded. A caller without a stall policy allocates no timer.
+struct BufferedSink<'a, W> {
+    writer: W,
+    ledger: &'a TransferLedger,
     inbound_to_outbound: bool,
     write_stall: Option<Duration>,
-    source_reset_is_eof: bool,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut idle = write_stall.map(|_| IdleDeadline::new());
-    loop {
-        // Quiet reads are not stalled writes. TCP keepalive and peer FIN
-        // govern raw lifetime, including when only the other direction moves.
-        let read = reader.read(buffer).await;
-        let read = match read {
-            Ok(read) => read,
-            Err(error) if source_reset_is_eof && is_peer_reset(&error) => 0,
-            Err(error) => return Err(error),
-        };
-        ledger.progress(read);
-        if read == 0 {
-            if let (Some(idle), Some(window)) = (&mut idle, write_stall) {
-                idle.reset(window).map_err(idle_io_error)?;
-            }
-            let shutdown = match &mut idle {
-                Some(idle) => idle.shutdown(&mut writer).await.map_err(idle_io_error),
-                None => writer.shutdown().await,
-            };
-            if let Err(error) = shutdown
-                && !(source_reset_is_eof && is_peer_gone(&error))
-            {
-                return Err(error);
-            }
-            return Ok(());
+    idle: IdleDeadline,
+}
+
+impl<'a, W: AsyncWrite + Unpin> BufferedSink<'a, W> {
+    fn new(
+        writer: W,
+        ledger: &'a TransferLedger,
+        inbound_to_outbound: bool,
+        write_stall: Option<Duration>,
+    ) -> Self {
+        Self {
+            writer,
+            ledger,
+            inbound_to_outbound,
+            write_stall,
+            idle: IdleDeadline::new(),
         }
-        let mut payload = buffer
-            .get(..read)
-            .ok_or_else(|| io::Error::other("TCP relay read exceeded its buffer"))?;
+    }
+
+    async fn write_payload(&mut self, mut payload: &[u8]) -> io::Result<()> {
         while !payload.is_empty() {
-            let written = match (&mut idle, write_stall) {
-                (Some(idle), Some(window)) => {
-                    idle.reset(window).map_err(idle_io_error)?;
-                    idle.guard(writer.write(payload))
-                        .await
-                        .map_err(idle_io_error)?
-                }
-                _ => writer.write(payload).await?,
+            let written = if let Some(window) = self.write_stall {
+                self.idle.reset(window).map_err(pending_write_error)?;
+                self.idle
+                    .guard(self.writer.write(payload))
+                    .await
+                    .map_err(pending_write_error)?
+            } else {
+                self.writer.write(payload).await?
             };
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
-            record(ledger, inbound_to_outbound, written)?;
+            record(self.ledger, self.inbound_to_outbound, written)?;
             payload = &payload[written..];
+        }
+        Ok(())
+    }
+
+    async fn copy_from(
+        mut self,
+        mut reader: impl AsyncRead + Unpin,
+        buffer: &mut [u8],
+        source_reset_is_eof: bool,
+    ) -> io::Result<()> {
+        loop {
+            let read = match reader.read(buffer).await {
+                Ok(read) => read,
+                Err(error) if source_reset_is_eof && is_peer_reset(&error) => 0,
+                Err(error) => return Err(error),
+            };
+            if read == 0 {
+                break;
+            }
+            self.ledger.progress(read);
+            let payload = buffer
+                .get(..read)
+                .ok_or_else(|| io::Error::other("TCP relay read exceeded its buffer"))?;
+            self.write_payload(payload).await?;
+        }
+        let shutdown = if let Some(window) = self.write_stall {
+            self.idle.reset(window).map_err(idle_io_error)?;
+            self.idle
+                .shutdown(&mut self.writer)
+                .await
+                .map_err(idle_io_error)
+        } else {
+            self.writer.shutdown().await
+        };
+        match shutdown {
+            Err(error) if source_reset_is_eof && is_peer_gone(&error) => Ok(()),
+            result => result,
         }
     }
 }
@@ -960,6 +983,12 @@ fn is_peer_gone(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
     )
+}
+
+// Source bytes have been consumed even if the first write never advanced
+// the ledger. An expired pending write must not become a clean teardown.
+fn pending_write_error(error: IdleError) -> io::Error {
+    classify_abort(idle_io_error(error))
 }
 
 /// Maps an idle-guard failure back to the relay's `io::Error` surface.
@@ -1699,7 +1728,7 @@ async fn splice_pump(
         let mut pending = read;
         while pending != 0 {
             if let (Some(idle), Some(window)) = (&mut idle, write_stall) {
-                idle.reset(window).map_err(idle_io_error)?;
+                idle.reset(window).map_err(pending_write_error)?;
             }
             let write = destination.async_io(Interest::WRITABLE, || {
                 let attempt =
@@ -1716,7 +1745,7 @@ async fn splice_pump(
                 result.map_err(io::Error::from)
             });
             let written = match &mut idle {
-                Some(idle) => idle.guard(write).await.map_err(idle_io_error)?,
+                Some(idle) => idle.guard(write).await.map_err(pending_write_error)?,
                 None => write.await?,
             };
             if written == 0 {

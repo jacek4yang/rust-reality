@@ -2620,6 +2620,62 @@ async fn a_quiet_raw_direction_waits_for_fin_with_its_stats() {
     assert_eq!(stats.bytes, 3);
 }
 
+#[tokio::test]
+async fn reset_after_directional_progress_cancels_the_reverse_reader() {
+    for splice in [false, true] {
+        let relay = TcpRelay::new(
+            TcpRelayConfig {
+                splice,
+                ..TcpRelayConfig::for_test()
+            },
+            FdBudget::new(64),
+        )
+        .unwrap();
+        let (mut sender, source) = tcp_pair().await;
+        let (sink, mut receiver) = tcp_pair().await;
+        let (reader, _writer) = source.into_split();
+        let (mut reverse, writer) = sink.into_split();
+        let context = SessionContext {
+            activity: &Arc::new(super::SessionActivity::default()),
+            timeout: TEST_TIMEOUT,
+            handoff: &DirectHandoff::new(),
+            relay: &relay,
+        };
+        let forward = run_directional(
+            &context,
+            Direction::Uplink,
+            reader,
+            writer,
+            BoundaryBytes {
+                total: 3,
+                direct_at: 3,
+            },
+            Instant::now(),
+        );
+        // The destination will only respond after the request has ended.
+        let session = async {
+            tokio::try_join!(forward, async move {
+                reverse.read_u8().await.map_err(VisionSessionError::Relay)
+            })
+        };
+        let peers = async move {
+            sender.write_all(b"x").await.unwrap();
+            assert_eq!(receiver.read_u8().await.unwrap(), b'x');
+            rr_linux::socket::abort_linger(&sender).unwrap();
+            drop(sender);
+            receiver.read_u8().await.unwrap_err().kind()
+        };
+        let (result, end) = timeout(TEST_TIMEOUT, async { tokio::join!(session, peers) })
+            .await
+            .expect("a reset must wake the reverse reader");
+        let Some(VisionSessionError::Relay(error)) = result.err() else {
+            panic!("a reset after progress must abort the session");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(end, io::ErrorKind::ConnectionReset);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_write_stall_after_moved_bytes_fails_the_session() {
     let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096))

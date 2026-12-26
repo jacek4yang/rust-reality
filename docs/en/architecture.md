@@ -84,8 +84,10 @@ for the observation and resource tradeoffs.
      sampled by one connection coordinator every five minutes; completely idle
      framed sessions expire within two sampling windows, never because just
      one direction is quiet;
-   - a separate 120-second pending-write stall deadline, reset after actual
-     partial-write progress; authenticated reads never reset or poll a timer;
+   - a 120-second bound on waiting for raw relay buffers and a separate
+     120-second write deadline renewed by partial writes. A timeout before
+     the first payload write also aborts the session. Quiet authenticated
+     reads never reset or poll a timer.
    - the outer downlink reads destination bytes directly into the AEAD
      plaintext region and seals in place (one copy: the socket read);
    - raw-mode Vision records pass through as borrowed slices (no per-record

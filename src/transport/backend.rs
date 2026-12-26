@@ -328,7 +328,7 @@ pub struct RelayContext {
     pub request: BackendRequest,
     /// Idle write_stall bound for the raw relay.
     ///
-    /// Applies only while a write is pending, never to a quiet read.
+    /// Bounds buffer admission and pending writes. Quiet reads have no deadline.
     /// `None` is for callers with their own lifetime bound, such as
     /// unauthenticated cover fallback. Production authenticated callers
     /// supply a write-stall bound independent of fallback policy.
@@ -413,7 +413,7 @@ pub struct DirectionalRelayContext {
     pub activity: Option<std::sync::Arc<crate::io_activity::SessionActivity>>,
     /// The backend the caller requested.
     pub request: BackendRequest,
-    /// Maximum stalled write interval; a quiet source read is unbounded.
+    /// Maximum buffer admission or stalled write interval. Quiet reads are unbounded.
     pub write_stall: Option<Duration>,
 }
 
@@ -481,10 +481,13 @@ impl TransferLedger {
     pub(super) fn with_activity(
         activity: Option<std::sync::Arc<crate::io_activity::SessionActivity>>,
     ) -> Self {
-        let activity = activity.unwrap_or_default();
-        activity.enter_raw();
+        // Only a session with an observer needs a progress flag. In
+        // particular, LINE does not own the LANDING capacity reservation.
+        if let Some(activity) = &activity {
+            activity.enter_raw();
+        }
         Self {
-            activity: Some(activity),
+            activity,
             ..Self::new()
         }
     }

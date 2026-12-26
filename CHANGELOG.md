@@ -4,6 +4,14 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Bound stalled relay buffer admission and abort a timed-out first write.
+  Quiet authenticated reads still have no read deadline. Cancelling a
+  pending relay resets the connection. Dial and handshake failures now
+  close the socket before returning its descriptor reservation.
+- End the reverse read after a reset interrupts a committed Vision Direct
+  transfer. Renew the Handoff QUIC first chunk's write deadline on progress.
+- Reject replies to an expired Handoff UDP OPEN even when data and the
+  deadline become ready together.
 - Keep a session slot available when admitting a Handoff QUIC connection.
   Reset only the refused stream. An idle connection has at most one
   second to accept a new session after a refusal.

@@ -288,18 +288,18 @@ impl HandoffLine {
         client_random: [u8; 32],
     ) -> Result<(TcpStream, HandoffTransportPermit), HandoffLineError> {
         if let Some(pool) = &self.pool {
-            if let Some(checkout) = pool.checkout() {
+            if let Some(mut checkout) = pool.checkout() {
                 let deadline = Instant::now()
                     .checked_add(self.connect_timeout)
                     .ok_or(HandoffLineError::Timeout)?;
-                let (connection, warm) = checkout.into_parts();
-                let (mut stream, fd_permit) = connection.into_parts();
                 let message = self.seal_fresh(state, client_random)?;
-                match write_all_counted_before(&mut stream, &message, deadline).await {
+                match write_all_counted_before(checkout.stream_mut(), &message, deadline).await {
                     Ok(committed) => {
                         // The warm socket carried its own fresh authentication
                         // to completion, so it now owns this session.
                         committed.commit_transport_ownership();
+                        let (connection, warm) = checkout.into_parts();
+                        let (stream, fd_permit) = connection.into_parts();
                         return Ok((
                             stream,
                             HandoffTransportPermit {
@@ -340,7 +340,7 @@ impl HandoffLine {
         let deadline = Instant::now()
             .checked_add(self.connect_timeout)
             .ok_or(HandoffLineError::Timeout)?;
-        let connected = time::timeout_at(
+        let mut connected = time::timeout_at(
             deadline,
             self.connector
                 .connect_host_accounted(self.address.as_ref(), self.port, fd_budget),
@@ -352,9 +352,8 @@ impl HandoffLine {
             DestinationConnectError::TimedOut { .. } => HandoffLineError::Timeout,
             error => HandoffLineError::Connect(error.into_io()),
         })?;
-        let (mut stream, fd_permit) = connected.into_parts();
         let message = self.seal_fresh(state, client_random)?;
-        write_all_counted_before(&mut stream, &message, deadline)
+        write_all_counted_before(connected.stream_mut(), &message, deadline)
             .await
             .map_err(|error| {
                 let source = error.into_source();
@@ -364,6 +363,7 @@ impl HandoffLine {
                     HandoffLineError::Connect(source)
                 }
             })?;
+        let (stream, fd_permit) = connected.into_parts();
         Ok((
             stream,
             HandoffTransportPermit {

@@ -137,3 +137,4 @@ of the law is what it is.
 | [0094](0094-refresh-a-recent-handoff-burst-once.md) | Refresh a recent Handoff burst once | Accepted |
 | [0095](0095-batch-small-handoff-download-reads.md) | Batch small Handoff download reads on limited links | Accepted |
 | [0096](0096-adjust-handoff-download-queues.md) | Adjust Handoff download queues under TCP send pressure | Accepted |
+| [0097](0097-bound-raw-buffer-admission.md) | Bound raw buffer admission and preserve transport ownership | Accepted |

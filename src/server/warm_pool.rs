@@ -445,6 +445,10 @@ pub(crate) struct WarmCheckout {
 }
 
 impl WarmCheckout {
+    pub(crate) fn stream_mut(&mut self) -> &mut tokio::net::TcpStream {
+        self.connection.stream_mut()
+    }
+
     pub(crate) fn into_parts(self) -> (AccountedTcpStream, WarmUsePermit) {
         (self.connection, self.use_permit)
     }
