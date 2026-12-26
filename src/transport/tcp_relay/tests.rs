@@ -1299,7 +1299,9 @@ async fn download_probe_skips_short_transfers_and_rechecks_a_growing_buffer_only
     };
     let ledger = TransferLedger::with_activity(None);
     let mut probe = DownloadProbe::new(&budget);
-    probe.started -= Duration::from_secs(1);
+    probe.window = super::DownloadWindow::Automatic {
+        started: std::time::Instant::now() - Duration::from_secs(1),
+    };
     ledger.add_inbound_to_outbound(u64::MAX).unwrap();
     ledger
         .add_outbound_to_inbound(DownloadProbe::FIRST - 1)
@@ -1342,7 +1344,9 @@ async fn pressure_or_exhausted_download_budget_stops_speculation_without_waiting
             available: Arc::new(move || normal),
         };
         let mut probe = DownloadProbe::new(&budget);
-        probe.started -= Duration::from_secs(1);
+        probe.window = super::DownloadWindow::Automatic {
+            started: std::time::Instant::now() - Duration::from_secs(1),
+        };
         assert!(!probe.blocked(&ledger, &stream));
         assert_eq!(probe.next, 0);
         assert_eq!(budget.slots.available_permits(), slots);

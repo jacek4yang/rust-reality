@@ -38,8 +38,11 @@ async fn across_carriers(quic_first: bool) {
     let (read, write) = tcp_line.into_split();
     let handler = test_landing_handler();
     let fd = handler.relay.fd_budget().clone();
-    let tcp = handler.handle(tcp_socket);
-    let quic = handler.handle_quic(QuicStream::new(response, request));
+    // Unlike a normal connection task, this test holds both complete
+    // handlers in one future. Pin them separately to keep debug builds
+    // within the standard test stack without changing poll order.
+    let tcp = Box::pin(handler.handle(tcp_socket));
+    let quic = Box::pin(handler.handle_quic(QuicStream::new(response, request)));
     if quic_first {
         verify(&handler, origin, quic, (recv, send), tcp, read, upload).await;
     } else {

@@ -1131,7 +1131,7 @@ struct DownloadBudget {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadWindow {
-    Automatic,
+    Automatic { started: Instant },
     Expanded,
     Reduced { baseline_bytes: u64 },
 }
@@ -1139,7 +1139,6 @@ enum DownloadWindow {
 #[cfg(target_os = "linux")]
 struct DownloadProbe<'a> {
     budget: &'a DownloadBudget,
-    started: Instant,
     next: u64,
     window: DownloadWindow,
 }
@@ -1153,9 +1152,10 @@ impl<'a> DownloadProbe<'a> {
     fn new(budget: &'a DownloadBudget) -> Self {
         Self {
             budget,
-            started: Instant::now(),
             next: Self::FIRST,
-            window: DownloadWindow::Automatic,
+            window: DownloadWindow::Automatic {
+                started: Instant::now(),
+            },
         }
     }
 
@@ -1171,7 +1171,7 @@ impl<'a> DownloadProbe<'a> {
         }
         let first = self.next == Self::FIRST;
         self.next = 0;
-        if self.window != DownloadWindow::Automatic {
+        let DownloadWindow::Automatic { started } = self.window else {
             if self.window == DownloadWindow::Expanded && written > Self::STARTUP_END {
                 return false;
             }
@@ -1181,8 +1181,8 @@ impl<'a> DownloadProbe<'a> {
             return self.review(written, sample, |request| {
                 rr_linux::socket::request_send_buffer(stream, request).is_ok()
             });
-        }
-        if self.started.elapsed() < Duration::from_millis(100) || !(self.budget.available)() {
+        };
+        if started.elapsed() < Duration::from_millis(100) || !(self.budget.available)() {
             return false;
         }
         let Some(activity) = ledger.activity() else {
@@ -1237,7 +1237,7 @@ impl<'a> DownloadProbe<'a> {
         }
 
         match self.window {
-            DownloadWindow::Automatic => return false,
+            DownloadWindow::Automatic { .. } => return false,
             DownloadWindow::Expanded => {
                 // Only intervene during fast startup with visible queueing
                 // and a measured pipe that fits within the original budget.
