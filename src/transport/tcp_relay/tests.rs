@@ -1505,3 +1505,144 @@ async fn handoff_line_splice_keeps_the_tail_and_reverse_direction_after_a_bulk_b
         assert_eq!(budget.underflows(), 0);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_review_reduces_once_then_reopens_only_after_delivery_recovers() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| true),
+    };
+    let mut probe = DownloadProbe::new(&budget);
+    probe.window = DownloadWindow::Expanded;
+    let sample = TcpDelivery {
+        min_rtt_us: 100_000,
+        rtt_us: 120_000,
+        bytes_per_second: 24_000_000,
+        pacing_bytes_per_second: 67_000_000,
+    };
+    let mib = DownloadProbe::SAMPLE_STEP;
+    let mut review = |n, sample, expected| {
+        probe.next = 0;
+        let mut request = None;
+        let retry = probe.review(n * mib, sample, |bytes| {
+            request = Some(bytes);
+            true
+        });
+        assert_eq!(request, expected);
+        (retry, probe.next, probe.window)
+    };
+    let reduced = DownloadWindow::Reduced {
+        baseline_bytes: 2_400_000,
+    };
+    assert_eq!(
+        review(12, sample, Some(2 * 1024 * 1024)),
+        (false, 13 * mib, reduced)
+    );
+    assert_eq!(review(13, sample, None), (false, 14 * mib, reduced));
+    let drained = TcpDelivery {
+        rtt_us: 102_000,
+        ..sample
+    };
+    assert_eq!(review(25, drained, None), (false, 26 * mib, reduced));
+    let faster = TcpDelivery {
+        bytes_per_second: 36_000_000,
+        ..sample
+    };
+    assert_eq!(review(30, faster, None), (false, 31 * mib, reduced));
+    let recovered = TcpDelivery {
+        rtt_us: 103_000,
+        ..faster
+    };
+    assert_eq!(
+        review(31, recovered, Some(4 * 1024 * 1024)),
+        (true, 0, reduced)
+    );
+    assert_eq!(budget.slots.available_permits(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_review_preserves_headroom_and_stops_after_a_failed_resize() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| false),
+    };
+    let mut probe = DownloadProbe::new(&budget);
+    probe.window = DownloadWindow::Expanded;
+    let sample = TcpDelivery {
+        min_rtt_us: 100_000,
+        rtt_us: 135_000,
+        bytes_per_second: 36_000_000,
+        pacing_bytes_per_second: 100_000_000,
+    };
+    for observation in [
+        TcpDelivery {
+            min_rtt_us: 0,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: u64::MAX,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: 12_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: 44_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            pacing_bytes_per_second: u64::MAX,
+            ..sample
+        },
+        TcpDelivery {
+            pacing_bytes_per_second: 60_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            rtt_us: 105_000,
+            ..sample
+        },
+    ] {
+        probe.next = 0;
+        assert!(
+            !probe.review(DownloadProbe::STARTUP_END, observation, |_| panic!(
+                "unexpected resize"
+            ))
+        );
+        assert_eq!(probe.next, 0);
+    }
+    let mut request = None;
+    assert!(!probe.review(DownloadProbe::STARTUP_END, sample, |n| {
+        request = Some(n);
+        false
+    }));
+    assert_eq!(request, Some(3_000_000));
+    assert_eq!(probe.next, 0);
+    assert_eq!(probe.window, DownloadWindow::Expanded);
+    probe.window = DownloadWindow::Reduced {
+        baseline_bytes: 2_400_000,
+    };
+    let recovered = TcpDelivery {
+        rtt_us: 100_000,
+        ..sample
+    };
+    assert!(
+        !probe.review(DownloadProbe::STARTUP_END, recovered, |_| panic!(
+            "resource pressure"
+        ))
+    );
+    assert_eq!(probe.next, 0);
+}

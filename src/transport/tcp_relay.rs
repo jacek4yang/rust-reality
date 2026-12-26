@@ -1129,32 +1129,59 @@ struct DownloadBudget {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadWindow {
+    Automatic,
+    Expanded,
+    Reduced { baseline_bytes: u64 },
+}
+
+#[cfg(target_os = "linux")]
 struct DownloadProbe<'a> {
     budget: &'a DownloadBudget,
     started: Instant,
     next: u64,
+    window: DownloadWindow,
 }
 
 #[cfg(target_os = "linux")]
 impl<'a> DownloadProbe<'a> {
     const FIRST: u64 = LANDING_SEND_REQUEST as u64;
+    const SAMPLE_STEP: u64 = 1024 * 1024;
+    const STARTUP_END: u64 = 24 * Self::SAMPLE_STEP;
 
     fn new(budget: &'a DownloadBudget) -> Self {
         Self {
             budget,
             started: Instant::now(),
             next: Self::FIRST,
+            window: DownloadWindow::Automatic,
         }
     }
 
     // Only called after an actual pipe-to-socket EAGAIN. Fast paths and
     // short transfers need no socket option or per-chunk clock reads.
     fn blocked(&mut self, ledger: &TransferLedger, stream: &TcpStream) -> bool {
-        if self.next == 0 || ledger.outbound_to_inbound() < self.next {
+        if self.next == 0 {
+            return false;
+        }
+        let written = ledger.outbound_to_inbound();
+        if written < self.next {
             return false;
         }
         let first = self.next == Self::FIRST;
         self.next = 0;
+        if self.window != DownloadWindow::Automatic {
+            if self.window == DownloadWindow::Expanded && written > Self::STARTUP_END {
+                return false;
+            }
+            let Ok(sample) = rr_linux::socket::tcp_delivery(stream) else {
+                return false;
+            };
+            return self.review(written, sample, |request| {
+                rr_linux::socket::request_send_buffer(stream, request).is_ok()
+            });
+        }
         if self.started.elapsed() < Duration::from_millis(100) || !(self.budget.available)() {
             return false;
         }
@@ -1170,9 +1197,9 @@ impl<'a> DownloadProbe<'a> {
         let request = LANDING_SEND_REQUEST as usize;
         if current != request {
             // The automatic limit can still be growing at the first stall.
-            // Allow one later observation, never a second setsockopt.
+            // Allow one later observation before abandoning growth.
             if first && current < request {
-                self.next = ledger.outbound_to_inbound().saturating_add(Self::FIRST);
+                self.next = written.checked_add(Self::FIRST).unwrap_or(0);
             }
             return false;
         }
@@ -1181,11 +1208,66 @@ impl<'a> DownloadProbe<'a> {
         }
         // Allow space for unacknowledged data without filling the rest
         // of the enlarged queue with bytes waiting for their first send.
-        if self.budget.limit_unsent {
-            let _ = rr_linux::socket::limit_unsent(stream, LANDING_SEND_REQUEST / 2);
+        if self.budget.limit_unsent
+            && rr_linux::socket::limit_unsent(stream, LANDING_SEND_REQUEST / 2).is_ok()
+        {
+            self.window = DownloadWindow::Expanded;
+            self.next = written.checked_add(Self::FIRST).unwrap_or(0);
         }
         activity.retain_send_capacity(permit);
         true
+    }
+
+    // A successful expansion keeps its entire permit even when we later
+    // reduce the queue. A decrease cannot make this splice writable.
+    fn review(
+        &mut self,
+        written: u64,
+        sample: rr_linux::socket::TcpDelivery,
+        resize: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        let floor = u64::from(sample.min_rtt_us);
+        let delay = u64::from(sample.rtt_us);
+        let Some(product) = sample.bytes_per_second.checked_mul(floor) else {
+            return false;
+        };
+        let bdp = product / 1_000_000;
+        if floor == 0 || delay == 0 || bdp == 0 {
+            return false;
+        }
+
+        match self.window {
+            DownloadWindow::Automatic => return false,
+            DownloadWindow::Expanded => {
+                // Only intervene during fast startup with visible queueing
+                // and a measured pipe that fits within the original budget.
+                if delay * 12 >= floor * 13
+                    && sample.pacing_bytes_per_second != u64::MAX
+                    && sample.pacing_bytes_per_second > sample.bytes_per_second.saturating_mul(2)
+                    && (Self::FIRST * 3 / 8..Self::FIRST).contains(&bdp)
+                {
+                    // Linux doubles this request. Leave room for accounting
+                    // and acknowledgements, never below the original 4 MiB.
+                    let request = (bdp * 5 / 6).max(Self::FIRST / 2);
+                    if !resize(request as usize) {
+                        return false;
+                    }
+                    self.window = DownloadWindow::Reduced {
+                        baseline_bytes: bdp,
+                    };
+                } else if written >= Self::STARTUP_END {
+                    return false;
+                }
+            }
+            DownloadWindow::Reduced { baseline_bytes } => {
+                // Reopen once when delivery rises and the delay drains.
+                if delay * 12 < floor * 13 && bdp > baseline_bytes + baseline_bytes / 16 {
+                    return (self.budget.available)() && resize(LANDING_SEND_REQUEST as usize);
+                }
+            }
+        }
+        self.next = written.checked_add(Self::SAMPLE_STEP).unwrap_or(0);
+        false
     }
 }
 

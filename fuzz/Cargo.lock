@@ -1529,6 +1529,7 @@ name = "rr-linux"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "linux-raw-sys",
  "rustix",
 ]
 

@@ -18,8 +18,8 @@
 //!   observation takes `impl `[`AsFd`]. Nothing in the public API accepts or
 //!   hands out a bare descriptor number. The exceptions requiring unsafe
 //!   operations here are the stale-descriptor abort mark (ADR 0015), glibc
-//!   heap release (ADR 0072), UDP packet information (ADR 0074), and the TCP
-//!   unsent threshold (ADR 0091).
+//!   heap release (ADR 0072), UDP packet information (ADR 0074), the TCP
+//!   unsent threshold (ADR 0091), and TCP delivery samples (ADR 0096).
 //!
 //! # The `std` feature
 //!

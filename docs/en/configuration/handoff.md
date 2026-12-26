@@ -217,6 +217,16 @@ unreadable value leaves the namespace policy in force. If the request
 fails, the transfer continues with the larger send buffer. Restart
 LANDING after changing this setting.
 
+When both requests succeed, LANDING can check local TCP delivery and
+delay on later blocked writes. If a growing queue threatens other
+connections during startup, LANDING can reduce this socket's buffer once.
+The target stays at or above the original 4 MiB. If delivery improves
+and the queue drains, LANDING can restore the larger buffer once,
+subject to resource pressure. The session keeps its full budget charge.
+Missing kernel measurements stop the adjustment. No probes cross the
+network. Some startup delay can still affect concurrent requests.
+See [ADR 0096](../../adr/0096-adjust-handoff-download-queues.md).
+
 Short requests, framed downloads, buffered copy, uploads and QUIC keep
 the system defaults. Disabling splice also disables this increase.
 

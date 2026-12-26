@@ -12,6 +12,7 @@
 
 use core::{net::SocketAddrV6, time::Duration};
 
+use linux_raw_sys::net::tcp_info;
 use rustix::{
     fd::{AsFd, OwnedFd},
     io::Errno,
@@ -29,6 +30,65 @@ use rustix::{
 /// here would silently change the backlog on one of the two release targets.
 /// This constant is resolved at compile time.
 const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
+
+/// A snapshot of the kernel's RTT and rate estimates for a TCP socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpDelivery {
+    /// Minimum round-trip time in microseconds.
+    pub min_rtt_us: u32,
+    /// Smoothed round-trip time in microseconds.
+    pub rtt_us: u32,
+    /// Estimated delivery rate in bytes per second.
+    pub bytes_per_second: u64,
+    /// Current pacing rate in bytes per second.
+    pub pacing_bytes_per_second: u64,
+}
+
+impl TcpDelivery {
+    fn from_info(info: &tcp_info, len: usize) -> Result<Self, Errno> {
+        // The delivery rate is the last field we need. Older kernels can
+        // supply it without returning the entire current UAPI structure.
+        if len < core::mem::offset_of!(tcp_info, tcpi_delivery_rate) + size_of::<u64>() {
+            return Err(Errno::OPNOTSUPP);
+        }
+        Ok(Self {
+            min_rtt_us: info.tcpi_min_rtt,
+            rtt_us: info.tcpi_rtt,
+            bytes_per_second: info.tcpi_delivery_rate,
+            pacing_bytes_per_second: info.tcpi_pacing_rate,
+        })
+    }
+}
+
+/// Reads `TCP_INFO` without changing the socket. Values are returned as
+/// reported by Linux, including zero when a sample is unavailable.
+///
+/// # Errors
+///
+/// Returns the socket error or `OPNOTSUPP` if the kernel response ends
+/// before the complete `tcpi_delivery_rate` field.
+pub fn tcp_delivery(fd: impl AsFd) -> Result<TcpDelivery, Errno> {
+    use rustix::fd::AsRawFd;
+
+    // SAFETY: tcp_info contains only integers and byte arrays. Initialize
+    // even the suffix that an older kernel can leave untouched.
+    let mut info = unsafe { core::mem::zeroed::<tcp_info>() };
+    let mut len = libc::socklen_t::try_from(size_of::<tcp_info>()).map_err(|_| Errno::OVERFLOW)?;
+    // SAFETY: fd is held open and the writable buffer matches the supplied length.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            core::ptr::from_mut(&mut info).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(crate::errno::last_error());
+    }
+    TcpDelivery::from_info(&info, len as usize)
+}
 
 /// Returns the current kernel send buffer size in bytes.
 ///
@@ -234,6 +294,43 @@ pub(crate) mod tests {
         LISTEN_BACKLOG, abort_linger, bind_tcp_listener_v6only, ipv6_only, keepalive_enabled,
         pending_input, set_keepalive, shutdown_write, whole_seconds,
     };
+
+    #[test]
+    fn tcp_delivery_reads_a_connected_socket_and_preserves_kernel_errors() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_stream, _) = listener.accept().unwrap();
+        super::tcp_delivery(&peer).unwrap();
+
+        let (read, _write) = rustix::pipe::pipe().unwrap();
+        assert_eq!(super::tcp_delivery(&read), Err(rustix::io::Errno::NOTSOCK));
+    }
+
+    #[test]
+    fn tcp_delivery_requires_only_the_prefix_through_the_delivery_rate() {
+        use super::{TcpDelivery, tcp_info};
+
+        // SAFETY: all integer and byte-array fields of tcp_info admit zero.
+        let mut info = unsafe { core::mem::zeroed::<tcp_info>() };
+        info.tcpi_min_rtt = 100;
+        info.tcpi_rtt = 125;
+        info.tcpi_delivery_rate = 1 << 33;
+        info.tcpi_pacing_rate = 1 << 34;
+        let end = core::mem::offset_of!(tcp_info, tcpi_delivery_rate) + size_of::<u64>();
+        assert_eq!(
+            TcpDelivery::from_info(&info, end - 1),
+            Err(rustix::io::Errno::OPNOTSUPP)
+        );
+        assert_eq!(
+            TcpDelivery::from_info(&info, end),
+            Ok(TcpDelivery {
+                min_rtt_us: 100,
+                rtt_us: 125,
+                bytes_per_second: 1 << 33,
+                pacing_bytes_per_second: 1 << 34,
+            })
+        );
+    }
 
     #[test]
     fn the_unsent_threshold_is_socket_local_and_reports_kernel_errors() {
