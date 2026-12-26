@@ -222,7 +222,10 @@ direction can warm QUIC. With a healthy TCP reserve, two consecutive
 large completions within 30 seconds for the same inbound, user and
 destination let LINE try QUIC for up to two more sessions while the
 previous stream drains. Each further large completion renews that preference.
-A smaller completion for that destination clears it. The bounded history
+A smaller completion clears the preference and breaks the streak. If a
+five-second TCP preference is already in effect, a small response neither
+ends nor extends it. Two more consecutive large completions are needed
+to prefer QUIC again. The bounded history
 can evict a preference early. Other users keep their own routing history.
 
 For repeated transfers, LINE compares completion times in the same

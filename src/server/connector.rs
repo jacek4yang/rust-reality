@@ -15,9 +15,9 @@ use std::{
     time::Duration,
 };
 
+use futures_util::future::OptionFuture;
 use tokio::{
     net::TcpStream,
-    task::JoinSet,
     time::{self, Instant},
 };
 
@@ -499,23 +499,7 @@ where
         )
         .await;
     }
-    let first_family = AddressFamily::of(addresses[0].ip());
-    if addresses
-        .iter()
-        .all(|address| AddressFamily::of(address.ip()) == first_family)
-    {
-        return connect_single_family(
-            planner,
-            addresses,
-            first_family,
-            deadline,
-            timeout,
-            fd_budget,
-            connector,
-        )
-        .await;
-    }
-    race_happy_eyeballs(planner, addresses, deadline, timeout, fd_budget, connector).await
+    race_candidates(planner, addresses, deadline, timeout, fd_budget, connector).await
 }
 
 /// Connects to a single planned address under the shared deadline.
@@ -559,11 +543,11 @@ where
     }
 }
 
-/// Tries each address in a same-family plan sequentially, recycling permits.
-async fn connect_single_family<T, C, F>(
+/// Stagger attempts in planner order. A slow first address need not exhaust
+/// its entire timeout share before another address can connect.
+async fn race_candidates<T, C, F>(
     planner: ConnectionPlanner,
     addresses: Vec<SocketAddr>,
-    family: AddressFamily,
     deadline: Instant,
     timeout: Duration,
     fd_budget: Option<FdBudget>,
@@ -574,182 +558,128 @@ where
     C: Fn(SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: std::future::Future<Output = io::Result<T>> + Send + 'static,
 {
+    let mixed = addresses
+        .iter()
+        .any(|a| a.is_ipv4() != addresses[0].is_ipv4());
+    // Preserve the dual-stack race. Same-family overlap requires per-socket
+    // accounting and capacity for a second permit.
+    let overlap = mixed || fd_budget.as_ref().is_some_and(|b| b.capacity() >= 2);
+    // A healthy first choice stays inline. Box only an actual overlapping
+    // dial so every caller need not reserve two socket futures. Both belong
+    // to this future and are dropped synchronously on cancellation.
+    let mut first = std::pin::pin!(None);
+    let mut second = None;
+    let mut active = [None; 2];
     let mut recycled = None;
-    let mut last_error = None;
-    let total = addresses.len();
-    for (index, address) in addresses.into_iter().enumerate() {
-        let permit = match fd_budget.as_ref() {
-            Some(budget) => Some(
-                recycled
-                    .take()
-                    .or_else(|| budget.try_acquire(UNITS_OUTBOUND_SOCKET))
-                    .ok_or(DestinationConnectError::DescriptorBudget)?,
-            ),
-            None => None,
-        };
-        let started = Instant::now();
-        let attempt_deadline = partial_deadline(started, deadline, total - index);
-        match time::timeout_at(attempt_deadline, connector.clone()(address)).await {
-            Ok(Ok(value)) => {
-                planner.record_success(family, started.elapsed());
-                return Ok((value, permit));
-            }
-            Ok(Err(error)) => {
-                planner.environment().record_connect_error(
-                    family,
-                    &error,
-                    planner.hard_failure_penalty(),
-                );
-                last_error = Some(error);
-                recycled = permit;
-            }
-            Err(_) if attempt_deadline >= deadline => {
-                return Err(DestinationConnectError::TimedOut { timeout });
-            }
-            // Only this candidate's share of the budget expired: an
-            // unresponsive address must not starve the remaining ones.
-            Err(_) => {
-                last_error = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "candidate connect attempt timed out",
-                ));
-                recycled = permit;
-            }
-        }
-    }
-    Err(DestinationConnectError::Io(last_error.expect(
-        "a non-empty single-family plan must attempt an address",
-    )))
-}
-
-/// Races mixed-family addresses with Happy Eyeballs staggered launches.
-async fn race_happy_eyeballs<T, C, F>(
-    planner: ConnectionPlanner,
-    addresses: Vec<SocketAddr>,
-    deadline: Instant,
-    timeout: Duration,
-    fd_budget: Option<FdBudget>,
-    connector: C,
-) -> Result<(T, Option<FdPermit>), DestinationConnectError>
-where
-    T: Send + 'static,
-    C: Fn(SocketAddr) -> F + Clone + Send + Sync + 'static,
-    F: std::future::Future<Output = io::Result<T>> + Send + 'static,
-{
-    let mut tasks = JoinSet::new();
-    let mut active = Vec::with_capacity(2);
-    let mut recycled = Vec::with_capacity(2);
     let mut next = 0;
     let mut launch_at = Instant::now();
     let mut fd_blocked = false;
     let mut last_error = None;
 
     loop {
-        while next < addresses.len()
-            && tasks.len() < 2
-            && Instant::now() >= launch_at
-            && !fd_blocked
-        {
-            let permit = match attempt_permit(fd_budget.as_ref(), &mut recycled) {
-                Some(permit) => permit,
-                None if tasks.is_empty() => {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(DestinationConnectError::TimedOut { timeout });
+        }
+        if next < addresses.len() && now >= launch_at && !fd_blocked {
+            let permit = match &fd_budget {
+                None => None,
+                Some(budget) => recycled
+                    .take()
+                    .or_else(|| budget.try_acquire(UNITS_OUTBOUND_SOCKET)),
+            };
+            if fd_budget.is_some() && permit.is_none() {
+                if first.is_none() && second.is_none() {
                     return Err(DestinationConnectError::DescriptorBudget);
                 }
-                None => {
-                    fd_blocked = true;
-                    break;
+                // Wait for the other dial to succeed or recycle its permit.
+                fd_blocked = true;
+            } else {
+                let address = addresses[next];
+                let attempt_deadline = partial_deadline(now, deadline, addresses.len() - next);
+                next += 1;
+                let connect = connector.clone();
+                let attempt = async move {
+                    let started = Instant::now();
+                    let outcome = time::timeout_at(attempt_deadline, connect(address))
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    AttemptResult {
+                        address,
+                        started,
+                        outcome,
+                        permit,
+                    }
+                };
+                let family = AddressFamily::of(address.ip());
+                if first.is_none() {
+                    first.set(Some(attempt));
+                    active[0] = Some(family);
+                } else {
+                    debug_assert!(second.is_none() && overlap);
+                    second = Some(Box::pin(attempt));
+                    active[1] = Some(family);
                 }
-            };
-            let address = addresses[next];
-            let attempt_deadline =
-                partial_deadline(Instant::now(), deadline, addresses.len() - next);
-            next += 1;
-            active.push(address);
-            let connect = connector.clone();
-            tasks.spawn(async move {
-                let started = Instant::now();
-                let outcome = time::timeout_at(attempt_deadline, connect(address))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "candidate connect attempt timed out",
-                        ))
-                    });
-                AttemptResult {
-                    address,
-                    started,
-                    outcome,
-                    permit,
-                }
-            });
-            launch_at = Instant::now() + planner.fallback_delay();
+                launch_at = now + planner.fallback_delay();
+            }
         }
 
-        if tasks.is_empty() {
-            if Instant::now() >= deadline {
-                return Err(DestinationConnectError::TimedOut { timeout });
-            }
+        if first.is_none() && second.is_none() {
             return Err(last_error.map_or(
                 DestinationConnectError::NoAddressesForPolicy,
                 DestinationConnectError::Io,
             ));
         }
-
-        tokio::select! {
-            () = time::sleep_until(deadline) => {
-                abort_and_drain(&mut tasks).await;
-                return Err(DestinationConnectError::TimedOut { timeout });
+        let wake = if overlap
+            && !fd_blocked
+            && next < addresses.len()
+            && (first.is_none() || second.is_none())
+        {
+            launch_at.min(deadline)
+        } else {
+            deadline
+        };
+        // Prefer a completed attempt over opening another socket on the
+        // same tick. Empty slots cannot win either pattern.
+        let result = tokio::select! {
+            biased;
+            Some(result) = OptionFuture::from(first.as_mut().as_pin_mut()) => {
+                first.set(None);
+                active[0] = None;
+                result
             }
-            completed = tasks.join_next() => {
-                let Some(completed) = completed else {
-                    continue;
-                };
-                let result = match completed {
-                    Ok(result) => result,
-                    Err(error) => {
-                        abort_and_drain(&mut tasks).await;
-                        return Err(DestinationConnectError::Io(io::Error::other(
-                            format!("connection attempt task failed: {error}"),
-                        )));
-                    }
-                };
-                if let Some(index) = active.iter().position(|address| *address == result.address) {
-                    active.swap_remove(index);
-                }
-                match result.outcome {
-                    Ok(value) => {
-                        let winning_family = AddressFamily::of(result.address.ip());
-                        planner.record_success(winning_family, result.started.elapsed());
-                        for address in &active {
-                            let family = AddressFamily::of(address.ip());
-                            if family != winning_family {
-                                planner.environment().record_alternate_success(
-                                    winning_family,
-                                    family,
-                                );
-                            }
-                        }
-                        abort_and_drain(&mut tasks).await;
-                        return Ok((value, result.permit));
-                    }
-                    Err(error) => {
-                        planner.environment().record_connect_error(
-                            AddressFamily::of(result.address.ip()),
-                            &error,
-                            planner.hard_failure_penalty(),
-                        );
-                        last_error = Some(error);
-                        if let Some(permit) = result.permit {
-                            recycled.push(permit);
-                        }
-                        fd_blocked = false;
-                        launch_at = Instant::now();
-                    }
-                }
+            Some(result) = OptionFuture::from(second.as_mut()) => {
+                second = None;
+                active[1] = None;
+                result
             }
-            () = time::sleep_until(launch_at),
-                if next < addresses.len() && tasks.len() < 2 && !fd_blocked => {}
+            () = time::sleep_until(wake) => continue,
+        };
+        if Instant::now() >= deadline {
+            return Err(DestinationConnectError::TimedOut { timeout });
+        }
+        let family = AddressFamily::of(result.address.ip());
+        match result.outcome {
+            Ok(value) => {
+                planner.record_success(family, result.started.elapsed());
+                if active.contains(&Some(family.alternate())) {
+                    planner
+                        .environment()
+                        .record_alternate_success(family, family.alternate());
+                }
+                return Ok((value, result.permit));
+            }
+            Err(error) => {
+                planner.environment().record_connect_error(
+                    family,
+                    &error,
+                    planner.hard_failure_penalty(),
+                );
+                last_error = Some(error);
+                recycled = result.permit;
+                fd_blocked = false;
+                launch_at = Instant::now();
+            }
         }
     }
 }
@@ -768,24 +698,6 @@ fn partial_deadline(now: Instant, deadline: Instant, remaining_candidates: usize
     let share = (remaining / candidates).max(MIN_ATTEMPT_BUDGET.min(remaining));
     now.checked_add(share)
         .map_or(deadline, |end| end.min(deadline))
-}
-
-fn attempt_permit(
-    fd_budget: Option<&FdBudget>,
-    recycled: &mut Vec<FdPermit>,
-) -> Option<Option<FdPermit>> {
-    let Some(fd_budget) = fd_budget else {
-        return Some(None);
-    };
-    recycled
-        .pop()
-        .or_else(|| fd_budget.try_acquire(UNITS_OUTBOUND_SOCKET))
-        .map(Some)
-}
-
-async fn abort_and_drain<T: 'static>(tasks: &mut JoinSet<T>) {
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 /// An error produced while connecting to a VLESS destination.

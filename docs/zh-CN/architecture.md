@@ -139,6 +139,11 @@ Direct 复用已有的路由 DNS 快照。对于 NXR 和 Handoff，即使 LINE �
 选择路由，也会把已授权的原始域名传给 LANDING，由后者直接出站时使用自己的解析器。
 IP 字面量直接进入 planner。
 
+[纳入文件描述符预算的 TCP 拨号](../adr/0092-stagger-accounted-tcp-candidates.md)
+即使只有一个地址族，也可以错开启动第二个候选。候选遵循规划顺序，共用一个截止时间。
+前一个地址连接失败或等到回退延迟（默认 250 毫秒）后，只要还有套接字预算，就能尝试
+下一个地址。只有胜出的连接会接收应用数据。
+
 启动路由/源地址选择只计算并缓存一次。运行期工作只发生在连接建立阶段：普通计划执行
 固定原子读取，周期执行仅限内核的刷新，并在 connect 完成后按错误类别被动更新。强地址
 族失败需通过滞后门槛；拒绝、重置、单目标超时和被取消的竞速落败者不会产生硬惩罚。
@@ -196,7 +201,7 @@ Aho-Corasick 扫描覆盖目标域名的全部 keyword 匹配器。域名组无�
 | fallback | 连接任务 | 前缀 vec（有界） | fallback CAS、FD CAS ×2、connect | connect、前缀写，然后 relay | 仅前缀写 |
 | VLESS 请求 | 连接任务 | 初始 533 B；仅为同记录载荷增长；接受后域名拥有一次 | 0 | TLS 记录 | Addons/域名/预取均借用解析 |
 | 路由 | 连接任务 | 无 DNS 命中路径 0 | 一次 UUID 查找；组策略由 Arc 共享 | 必要时通过共享解析器做有界查询 | 0 |
-| 出站连接 | 连接任务 | 一个有界地址计划；数字/单地址族跳过 DNS 与任务生成 | 一次 tag 查找；warm checkout 或每候选一次 FD CAS；无锁速率 + 并发 CAS | checkout 或 connect | 0 |
+| 出站连接 | 连接任务 | 地址计划有界，IP 字面量跳过 DNS，拨号不创建子任务 | 一次 tag 查找；warm checkout 或每候选一次 FD CAS；无锁速率 + 并发 CAS | checkout 或 connect | 0 |
 | Vision framed 上行 | 方向任务 | socket 缓冲区一次（只增） | 循环内 0 | 每次补充 1 读（≤64 KiB）、每记录 1 写 | AEAD 原地 open；Vision 借用解码（0） |
 | Vision framed 下行 | 方向任务 | socket 缓冲区一次 | 循环内 0 | 每次补充 1 读、每组打包记录 1 写 | AEAD 原地 seal；Vision 帧打包 |
 | Direct 转换 | 两个任务 | 0 | 2 个原子量 + 1 个互斥锁（一次） | 0 | 待排空数据写入 |

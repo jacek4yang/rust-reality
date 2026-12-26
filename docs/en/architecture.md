@@ -175,6 +175,12 @@ snapshot when available. For NXR and Handoff, LINE forwards the authorized
 name even if it needed an address to select the route. LANDING uses its own
 resolver for direct egress. Numeric literals enter the planner directly.
 
+[Accounted TCP dials](../adr/0092-stagger-accounted-tcp-candidates.md)
+can stagger a second candidate even within one address family. They follow
+planner order and share a deadline. The next attempt starts after the
+fallback delay (250 ms by default) or an earlier failure, subject to socket
+budget. Only the winning connection receives application data.
+
 Startup route/source selection is cached once. Runtime work is
 connection-setup-only: fixed atomic loads in ordinary plans, periodic
 kernel-only refresh, and classified passive updates after connect completion.
@@ -245,7 +251,7 @@ registration per progress step, no hot-path logging.
 | fallback | conn task | prefix vecs (bounded) | fallback CAS, FD CAS ×2, connect | connect, prefix write, then relay | prefix writes only |
 | VLESS request | conn task | 533 B initial buffer; grows only for coalesced payload; accepted domain owned once | 0 | TLS records | Addons/domain/prefetch parsed borrowed |
 | routing | conn task | 0 no-DNS hit path | one UUID lookup; group policy shared by Arc | optional bounded lookup through the shared resolver | 0 |
-| outbound connect | conn task | one bounded address plan; numeric/single family skips DNS and task spawning | one tag lookup; warm checkout or 1 FD CAS/candidate; lock-free rate + concurrency CAS | checkout or connect | 0 |
+| outbound connect | conn task | one bounded plan, no child dial tasks, IP literals skip DNS | one tag lookup; warm checkout or 1 FD CAS/candidate; lock-free rate + concurrency CAS | checkout or connect | 0 |
 | Vision framed uplink | direction task | socket buffer once (grow-only) | 0 in loop | 1 read/refill (≤64 KiB), 1 write/record | AEAD open in place; borrowed Vision decode (0) |
 | Vision framed downlink | direction task | socket buffer once | 0 in loop | 1 read/refill, 1 write per packed record set | AEAD seal in place; Vision frames packed |
 | Direct transition | both tasks | 0 | 2 atomics + 1 mutex (once) | 0 | pending-drain write |

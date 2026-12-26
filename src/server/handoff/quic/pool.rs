@@ -73,7 +73,8 @@ struct Bulk {
     key: u64,
     completed: Instant,
     remaining: u8,
-    latest: Transfer,
+    // A small response breaks the bulk streak without proving that QUIC recovered.
+    latest: Option<Transfer>,
     tcp: Option<(Instant, Transfer)>,
     prefer_tcp_until: Option<Instant>,
 }
@@ -101,11 +102,12 @@ impl Demand {
             let tcp = history
                 .and_then(|last| last.tcp)
                 .filter(|(at, _)| now.duration_since(*at) < BULK_QUIET);
-            let reference = tcp.or_else(|| history.map(|last| (last.completed, last.latest)));
+            let latest = history.and_then(|last| Some((last.completed, last.latest?)));
+            let reference = tcp.or(latest);
             // Fast ACKs say little about downstream capacity. A fresh TCP
             // transfer is a better control than a previous QUIC transfer.
             let mut prefer_tcp_until = history.and_then(|last| last.prefer_tcp_until);
-            let mut remaining = if history.is_some() { 2 } else { 0 };
+            let mut remaining = if latest.is_some() { 2 } else { 0 };
             if sample.quic
                 && let Some((at, prior)) = reference
                 // Exclude completions in the latter half of this transfer.
@@ -130,7 +132,7 @@ impl Demand {
                 key,
                 completed: now,
                 remaining,
-                latest: sample,
+                latest: Some(sample),
                 tcp: if sample.quic {
                     tcp
                 } else {
@@ -138,8 +140,16 @@ impl Demand {
                 },
                 prefer_tcp_until,
             });
-        } else if slot.is_some_and(|last| last.key == key) {
-            *slot = None;
+        } else if let Some(last) = slot
+            && last.key == key
+        {
+            // Do not extend the hold or the lifetime of either measurement.
+            if last.prefer_tcp_until.is_some_and(|until| now < until) {
+                last.remaining = 0;
+                last.latest = None;
+            } else {
+                *slot = None;
+            }
         }
     }
 

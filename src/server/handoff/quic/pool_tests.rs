@@ -659,7 +659,7 @@ fn compare_only_the_same_direction_and_similar_size_with_a_fresh_tcp_result() {
 }
 
 #[test]
-fn a_collision_or_small_response_cannot_transfer_a_rate_penalty() {
+fn a_collision_cannot_transfer_a_rate_penalty() {
     let now = Instant::now();
     let mut demand = Demand::default();
     let slow = Transfer {
@@ -667,17 +667,60 @@ fn a_collision_or_small_response_cannot_transfer_a_rate_penalty() {
         elapsed: Duration::from_secs(2),
         ..DOWNLOAD
     };
-    for next in [1, 1 + u64::from(STREAMS)] {
+    let other = 1 + u64::from(STREAMS);
+    demand.completed(1, DOWNLOAD, now - slow.elapsed);
+    demand.completed(1, slow, now);
+    demand.completed(other, SMALL, now);
+    assert!(!demand.take_preference(1, now));
+    demand.completed(other, DOWNLOAD, now);
+    assert!(!demand.take_preference(other, now));
+    demand.completed(other, DOWNLOAD, now);
+    assert!(demand.take_preference(other, now));
+    assert!(!demand.take_preference(1, now));
+}
+
+#[test]
+fn small_responses_break_the_bulk_streak_without_resetting_or_renewing_a_hold() {
+    let now = Instant::now();
+    let end = now + BACKOFF;
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    for quic in [false, true] {
+        let mut demand = Demand::default();
         demand.completed(1, DOWNLOAD, now - slow.elapsed);
         demand.completed(1, slow, now);
-        assert!(!demand.take_preference(1, now));
-        if next == 1 {
-            demand.completed(1, SMALL, now);
-        }
-        demand.completed(next, DOWNLOAD, now);
-        demand.completed(next, DOWNLOAD, now);
-        assert!(demand.take_preference(next, now));
+        demand.completed(1, Transfer { quic, ..SMALL }, now + SAMPLE);
+        demand.completed(1, SMALL, now + 2 * SAMPLE);
+        demand.completed(1, DOWNLOAD, now + 3 * SAMPLE);
+        demand.completed(1, DOWNLOAD, now + 4 * SAMPLE);
+        assert!(!demand.take_preference(1, end - SAMPLE));
+        assert!(demand.take_preference(1, end));
+        assert!(demand.take_preference(1, end));
+        assert!(!demand.take_preference(1, end));
     }
+}
+
+#[test]
+fn a_small_response_during_a_hold_still_requires_two_new_large_completions() {
+    let now = Instant::now();
+    let end = now + BACKOFF;
+    let mut demand = Demand::default();
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    demand.completed(1, DOWNLOAD, now - slow.elapsed);
+    demand.completed(1, slow, now);
+    demand.completed(1, SMALL, now + SAMPLE);
+    assert!(!demand.take_preference(1, end));
+    demand.completed(1, DOWNLOAD, end);
+    assert!(!demand.take_preference(1, end));
+    demand.completed(1, DOWNLOAD, end);
+    assert!(demand.take_preference(1, end));
 }
 
 #[test]
