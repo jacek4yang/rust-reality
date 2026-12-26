@@ -108,7 +108,11 @@ impl StartupPlan {
         // values the previous fixed defaults used, so an ordinary host keeps
         // the behaviour it had while a small or large one now scales.
         let warm_max_ready = cpus.saturating_mul(32).clamp(1, 4_096).min(max_connections);
-        let warm_max_connecting = cpus.saturating_mul(8).clamp(1, 1_024).min(warm_max_ready);
+        // A slow peer can occupy every dial slot for a full round trip.
+        // Let single-core hosts overlap two refills, without making any
+        // one batch or the idle reserve larger.
+        let dial_slots = cpus.saturating_mul(8);
+        let warm_max_connecting = dial_slots.clamp(16, 1_024).min(warm_max_ready);
         let warm_defaults = WarmConnectionPolicy::default();
 
         let policy = EffectivePolicy {
@@ -155,7 +159,9 @@ impl StartupPlan {
                 min_ready: warm_defaults.min_ready.min(to_u32(warm_max_ready)),
                 max_ready: to_u32(warm_max_ready),
                 max_connecting: to_u32(warm_max_connecting),
-                refill_batch: warm_defaults.refill_batch.min(to_u32(warm_max_connecting)),
+                refill_batch: warm_defaults
+                    .refill_batch
+                    .min(to_u32(dial_slots.min(warm_max_connecting))),
                 ..warm_defaults
             },
         };

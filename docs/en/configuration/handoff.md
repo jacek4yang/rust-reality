@@ -148,9 +148,16 @@ With the default `warmTcp` setting, LINE can prepare one extra batch of
 TCP sockets after filling the minimum reserve. This applies only at startup
 of a Handoff pool with no requests yet, measured connect time at least
 50 ms, healthy refills and sufficient descriptor headroom. The usual
-limits still apply. The first burst determines how many sockets to keep.
-Unused extras drain within the shorter of the shrink delay and half the
-socket lifetime. A reload creates a new pool and can incur this cost again.
+limits still apply. A small first request can leave spare sockets available
+for a follow-up burst for up to one second. Later requests cannot extend
+that window. The original deadline, the shorter of the shrink delay and
+half the socket lifetime, still applies. Only observed demand drives
+replenishment. A reload creates a new pool and can incur this cost again.
+
+With one effective CPU the shared TCP pool policy allows up to 16 dials
+in flight per pool, in batches of at most eight. This lets two batches
+overlap on a slow path. The minimum reserve stays at four. Resource
+pressure can still suspend refills and clear idle sockets.
 
 ## Optional QUIC streams for TCP
 

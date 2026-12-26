@@ -663,3 +663,20 @@ fn the_bootstrap_topology_matches_the_documented_sizing() {
         RuntimeTopology::TOKIO_DEFAULT_MAX_BLOCKING_THREADS
     );
 }
+
+#[test]
+fn single_cpu_can_overlap_refills_without_growing_the_batch_or_idle_capacity() {
+    for (cpus, ready, connecting, batch) in [
+        (1, 32, 16, 8),
+        (2, 64, 16, 16),
+        (4, 128, 32, 16),
+        (8, 256, 64, 16),
+    ] {
+        let machine = capabilities(cpus, 65_536, 1_048_576, 4 * 1024 * 1024 * 1024);
+        let policy = derive(&machine, ResourceMode::Standard, 1).warm_connections;
+        assert_eq!(policy.min_ready, 4);
+        assert_eq!(policy.max_ready, ready);
+        assert_eq!(policy.max_connecting, connecting);
+        assert_eq!(policy.refill_batch, batch);
+    }
+}

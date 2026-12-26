@@ -4,6 +4,13 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Reduce cold TCP connects on high-latency paths. Handoff keeps unused
+  startup sockets briefly for follow-up requests. On one effective CPU,
+  warm TCP pools can refill two batches concurrently without increasing
+  their idle capacity.
+- Recover warm TCP connections sooner after a brief outage. Concurrent
+  failures in one backoff window now count as one retry round in
+  `pool_failure_streak`. Per-socket failure counters still count every dial.
 - Optionally carry Handoff TCP sessions on independent QUIC streams by
   setting `quicPort` on both peers. LINE prefers ready TCP sockets for
   small workloads, checks QUIC delivery before submitting a new session

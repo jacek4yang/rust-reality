@@ -223,10 +223,14 @@ contain no endpoint, user label or error-message text. DNS failures that arrive
 as an unclassified I/O error remain in `pool_connect_io`; do not infer a more
 specific cause from that counter alone.
 
-`pool_failure_streak` and `pool_backoff_remaining_ms` describe the pool's current
-speculative retry state; the latter is rounded down to whole milliseconds.
-They return to zero when a successful connection is admitted to the ready
-pool. Cumulative reason counters remain until that pool generation is dropped.
+`pool_failure_streak` counts consecutive failed retry rounds. The first
+failure opens a backoff window. Other failures within it still count toward
+the per-dial totals without extending that window. While recovering, the
+pool limits concurrent retries to its minimum reserve (one if the reserve
+is zero), subject to its usual bounds. `pool_backoff_remaining_ms` is the
+remaining wait rounded down to whole milliseconds. Both fields return to
+zero when a successful connection is admitted to the ready pool.
+Cumulative reason counters remain until that pool generation is dropped.
 The backoff does not delay the ordinary cold connection path. Cancelled dials
 and successfully connected sockets discarded before admission are not dial
 failures. These observations do not prove peer health or change retry policy.

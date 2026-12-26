@@ -1340,3 +1340,217 @@ async fn extra_dial_failures_keep_the_trim_deadline_and_do_not_block_normal_refi
         time::resume();
     }
 }
+
+#[tokio::test]
+async fn handoff_retains_unused_startup_sockets_for_a_follow_up_without_refilling_them() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    let inner = &pool.inner;
+    time::advance(Duration::from_secs(1)).await;
+    let first = time::Instant::now();
+    drop(pool.checkout().unwrap());
+    time::advance(super::ADAPT_INTERVAL).await;
+    let now = time::Instant::now();
+    super::prune_and_adjust(inner, now);
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    let limit = policy.min_ready + policy.refill_batch;
+    assert_eq!(pool.snapshot().ready, limit - 1);
+    assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+    assert!(dials.is_empty());
+    assert_eq!(
+        super::next_maintenance_deadline(inner, now),
+        first + super::STARTUP_FOLLOW_UP
+    );
+
+    time::advance(Duration::from_millis(150)).await;
+    let burst = time::Instant::now();
+    for _ in 1..limit {
+        drop(pool.checkout().expect("already connected follow-up socket"));
+    }
+    // The controller can run between the last warm hit and the first miss.
+    super::adjust_if_due(inner, burst);
+    super::reconcile(inner, &mut dials);
+    assert_eq!(pool.snapshot().connecting, policy.refill_batch);
+    assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+    assert!(pool.checkout().is_none());
+    super::adjust_if_due(inner, burst);
+    assert_eq!(pool.snapshot().checkout_miss, 1);
+    assert_eq!(pool.snapshot().target_ready, limit);
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn separate_small_requests_cannot_extend_startup_or_accumulate_a_refill_target() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    let inner = &pool.inner;
+    time::advance(Duration::from_secs(1)).await;
+    let deadline = time::Instant::now() + super::STARTUP_FOLLOW_UP;
+    for _ in 0..5 {
+        drop(pool.checkout().unwrap());
+        time::advance(super::ADAPT_INTERVAL).await;
+        let now = time::Instant::now();
+        super::prune_and_adjust(inner, now);
+        assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+        assert_eq!(super::next_maintenance_deadline(inner, now), deadline);
+        time::advance(super::ADAPT_INTERVAL).await;
+    }
+    assert_eq!(time::Instant::now(), deadline);
+    super::prune_and_adjust(inner, deadline);
+    assert_eq!(pool.snapshot().ready, policy.min_ready);
+    assert_eq!(inner.fd_budget.in_use(), u64::from(policy.min_ready));
+    assert_eq!(
+        pool.snapshot().refill,
+        u64::from(policy.min_ready + policy.refill_batch)
+    );
+    pool.deactivate();
+}
+
+#[tokio::test]
+async fn follow_up_never_outlives_the_original_deadline_or_resource_pressure() {
+    for pressure in [false, true] {
+        let policy = WarmConnectionPolicy::default();
+        let (_fixture, pool) = handoff_startup_pool(&policy).await;
+        let inner = &pool.inner;
+        let now = time::Instant::now();
+        let limit = super::next_maintenance_deadline(inner, now);
+        time::advance(limit - now - Duration::from_millis(200)).await;
+        drop(pool.checkout().unwrap());
+        time::advance(super::ADAPT_INTERVAL).await;
+        super::prune_and_adjust(inner, time::Instant::now());
+        assert_eq!(
+            super::next_maintenance_deadline(inner, time::Instant::now()),
+            limit
+        );
+        if pressure {
+            inner.authority.pressure.set(ResourcePressure::Pressure);
+            super::prune_and_adjust(inner, time::Instant::now());
+            assert_eq!(pool.snapshot().ready, 0);
+            assert_eq!(inner.authority.counts(), (0, 0));
+        } else {
+            time::advance(limit - time::Instant::now()).await;
+            super::prune_and_adjust(inner, limit);
+            assert_eq!(pool.snapshot().ready, policy.min_ready);
+        }
+        pool.deactivate();
+        assert_eq!(inner.fd_budget.in_use(), 0);
+        time::resume();
+    }
+}
+
+#[tokio::test]
+async fn follow_up_refills_an_observed_shortfall_before_the_last_hit() {
+    use futures_util::FutureExt;
+
+    let policy = WarmConnectionPolicy {
+        refill_batch: 8,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    let inner = &pool.inner;
+    drop(pool.checkout().unwrap());
+    time::advance(super::ADAPT_INTERVAL).await;
+    super::prune_and_adjust(inner, time::Instant::now());
+    for _ in 0..5 {
+        drop(pool.checkout().unwrap());
+    }
+    assert!(inner.notify.notified().now_or_never().is_some());
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    assert!(dials.is_empty());
+    // Six requests leave five sockets. The ordinary watermark of three
+    // would sleep through a second burst of the same size.
+    for (ready, deficit) in [(5, 1), (4, 3), (3, 5)] {
+        drop(pool.checkout().unwrap());
+        assert_eq!(pool.snapshot().ready, ready);
+        assert!(inner.notify.notified().now_or_never().is_some());
+        super::reconcile(inner, &mut dials);
+        assert_eq!(dials.len(), deficit);
+        assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+    }
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn truncated_startup_sample_cannot_turn_a_single_arrival_into_sustained_load() {
+    let policy = WarmConnectionPolicy::default();
+    let (_fixture, pool) = handoff_startup_pool(&policy).await;
+    time::advance(Duration::from_secs(1)).await;
+    let start = time::Instant::now();
+    // The last observation spans just 2 ms because the startup deadline
+    // lands immediately after a regular sample.
+    for (arrival, sample) in [(0, 100), (898, 998), (999, 1000)] {
+        time::advance(Duration::from_millis(arrival) - start.elapsed()).await;
+        drop(pool.checkout().unwrap());
+        time::advance(Duration::from_millis(sample) - start.elapsed()).await;
+        super::prune_and_adjust(&pool.inner, time::Instant::now());
+        assert_eq!(pool.snapshot().target_ready, policy.min_ready);
+    }
+    assert_eq!(pool.snapshot().ready, policy.min_ready);
+    pool.deactivate();
+}
+
+#[tokio::test]
+async fn concurrent_failures_back_off_once_and_limit_recovery_to_the_reserve() {
+    use futures_util::StreamExt;
+
+    let policy = WarmConnectionPolicy {
+        max_connecting: 16,
+        refill_batch: 8,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let inner = &pool.inner;
+    for _ in 0..policy.min_ready {
+        drop(pool.checkout().unwrap());
+    }
+    super::lock(&inner.state).target_ready = policy.max_connecting;
+    let mut dials = super::FuturesUnordered::new();
+    super::reconcile(inner, &mut dials);
+    super::reconcile(inner, &mut dials);
+    assert_eq!(dials.len(), 16);
+    for (expected, failures, delay) in [(1, 16, 100), (2, 20, 200)] {
+        time::resume();
+        let mut completed = Vec::new();
+        while let Some(mut outcome) = dials.next().await {
+            assert!(outcome.result.is_ok());
+            outcome.result = Err(super::DestinationConnectError::DescriptorBudget);
+            completed.push(outcome);
+        }
+        time::pause();
+        for outcome in completed {
+            super::handle_dial_completion(inner, outcome);
+            super::reconcile(inner, &mut dials);
+            assert!(dials.is_empty());
+        }
+        let failure = pool.snapshot();
+        assert_eq!(failure.connect_failure, failures);
+        assert_eq!(failure.connect_resource, failures);
+        assert_eq!(failure.failure_streak, expected);
+        assert!((delay..=delay + delay / 4).contains(&failure.backoff_remaining_ms));
+        assert!(pool.checkout().is_none());
+        time::advance(Duration::from_millis(failure.backoff_remaining_ms)).await;
+        for _ in 0..4 {
+            super::reconcile(inner, &mut dials);
+        }
+        assert_eq!(dials.len(), policy.min_ready as usize);
+    }
+    time::resume();
+    let first = dials.next().await.unwrap();
+    assert!(first.result.is_ok());
+    super::handle_dial_completion(inner, first);
+    assert_eq!(pool.snapshot().failure_streak, 0);
+    super::reconcile(inner, &mut dials);
+    assert_eq!(dials.len(), 3 + policy.refill_batch as usize);
+    super::cancel_speculative_dials(inner, &mut dials);
+    pool.deactivate();
+    assert_eq!(inner.authority.counts(), (0, 0));
+    assert_eq!(inner.fd_budget.in_use(), 0);
+}
