@@ -89,6 +89,26 @@ fn start_landing(policy: LandingUdpPolicy) -> Landing {
     start_landing_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), policy)
 }
 
+#[tokio::test]
+async fn closing_the_shutdown_channel_releases_the_landing_socket() {
+    let socket = bind_landing_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = socket.local_addr().unwrap();
+    let (shutdown, receiver) = watch::channel(false);
+    drop(shutdown);
+    let listener = run_landing_udp(
+        socket,
+        || None,
+        FdBudget::new(8),
+        Arc::default(),
+        crate::logging::Logger::new(&Default::default()).unwrap(),
+        receiver,
+    );
+    timeout(Duration::from_secs(1), listener)
+        .await
+        .expect("a closed channel must stop the listener");
+    bind_landing_udp(address).expect("shutdown releases the listener socket");
+}
+
 fn line(landing: SocketAddr, udp_mtu: Option<u16>, connect_timeout_ms: u64) -> HandoffLine {
     let landing_public = StaticX25519Key::new(&SECRET).public_key();
     HandoffLine::from_settings(&HandoffOutboundConfig {

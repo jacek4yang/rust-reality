@@ -199,6 +199,11 @@ QUIC **默认关闭**。要在上面的示例中启用它，分别在 LANDING �
 和 LINE 的 `outbounds.landing-1` 对象中添加 `"quicPort": 7444`。保留 TCP 7443
 的连通性。客户端配置和使用 UDP 7443 的原生 XUDP 通道保持不变。
 
+LANDING 上每条 QUIC 连接占一个连接名额，每条业务流还需一个。只有接入后
+仍能为业务留出至少一个名额，监听器才会接受新的 QUIC 连接。连接上限为 1
+时，新会话只能使用 TCP。如果其他业务在第一条流到达前用完名额，空闲的
+QUIC 连接会在业务流准入失败时关闭。已在传输的流保留原有名额。
+
 1. 选择 1 到 65535 之间的独立 UDP 端口。两端都要避开 XUDP 实际端口。
    省略 `udpPort` 时，LINE 使用出站的 `port`，LANDING 使用各监听器的端口。
 2. 两端分别运行 `rust-reality check --config config.json`。LANDING 的 UDP 7444

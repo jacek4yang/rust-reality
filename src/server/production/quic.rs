@@ -136,7 +136,7 @@ impl QuicListener {
         let governor = &runtime.authorities.governor;
         Some(CarrierAdmission {
             _slot: Arc::clone(&self.carriers).try_acquire_owned().ok()?,
-            _connection: governor.try_acquire(AdmissionKind::Connection).ok()?,
+            _connection: governor.try_acquire_carrier().ok()?,
             handshake: governor.try_acquire(AdmissionKind::Handshake).ok()?,
             crypto: governor.try_acquire(AdmissionKind::CryptoOperation).ok()?,
         })
@@ -271,6 +271,11 @@ async fn serve_connection(
             Ok(permit) => permit,
             Err(denied) => {
                 emit_admission(&snapshot.logger, denied);
+                // A session elsewhere can claim the remaining slot after
+                // admission. Refusals must not renew an idle carrier's lease.
+                if idle {
+                    return;
+                }
                 continue;
             }
         };
@@ -344,19 +349,95 @@ mod tests {
         assert_eq!(budget.in_use(), 0);
     }
 
-    #[tokio::test]
-    async fn carrier_admission_is_bounded_and_pressure_reclaims_idle_connections() {
+    fn fixture_listener(slots: usize) -> (Arc<RuntimeStore>, QuicListener) {
         let server =
             ProductionServer::from_config(fixture::validated(&fixture::landing_json())).unwrap();
         let runtime = server.runtime;
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
         let endpoint = bind_endpoint(local, &[2; 32], &runtime.fd_budget).unwrap();
-        let peer = endpoint.local_addr().unwrap();
         let listener = QuicListener {
             endpoint,
             address: super::super::snapshot::canonical_listener_address(&runtime.load().node),
-            carriers: Arc::new(Semaphore::new(1)),
+            carriers: Arc::new(Semaphore::new(slots)),
         };
+        (runtime, listener)
+    }
+
+    #[tokio::test]
+    async fn carriers_leave_room_for_a_session_even_when_racing() {
+        let (runtime, listener) = fixture_listener(2);
+        let governor = &runtime.authorities.governor;
+        governor.set_ceiling(AdmissionKind::Connection, 1);
+        assert!(listener.admit(&runtime).is_none());
+        assert_eq!(listener.carriers.available_permits(), 2);
+        assert!(governor.try_acquire(AdmissionKind::Connection).is_ok());
+
+        governor.set_ceiling(AdmissionKind::Connection, 2);
+        let start = std::sync::Barrier::new(2);
+        let carriers = std::thread::scope(|scope| {
+            let admit = || {
+                start.wait();
+                listener.admit(&runtime)
+            };
+            let other = scope.spawn(admit);
+            [admit(), other.join().unwrap()]
+        });
+        assert_eq!(carriers.iter().flatten().count(), 1);
+        let session = governor.try_acquire(AdmissionKind::Connection).unwrap();
+        assert!(governor.try_acquire(AdmissionKind::Connection).is_err());
+        drop((session, carriers));
+        assert_eq!(governor.in_flight(AdmissionKind::Connection), 0);
+        assert_eq!(listener.carriers.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_denied_stream_retires_only_an_idle_carrier() {
+        let (runtime, listener) = fixture_listener(1);
+        let peer = listener.endpoint.local_addr().unwrap();
+        let governor = &runtime.authorities.governor;
+        governor.set_ceiling(AdmissionKind::Connection, 2);
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(listener.run(Arc::clone(&runtime), shutdown));
+        time::timeout(Duration::from_secs(5), async {
+            let client = test_dial(peer, &[2; 32]).await;
+            // Keep a real stream in HND1 authentication while a second is refused.
+            let (mut active, _reply) = client.open_bi().await.unwrap();
+            active.write_all(b"H").await.unwrap();
+            while governor.in_flight(AdmissionKind::Connection) != 2 {
+                tokio::task::yield_now().await;
+            }
+            let (mut excess, mut rejected) = client.open_bi().await.unwrap();
+            excess.write_all(b"H").await.unwrap();
+            assert!(matches!(
+                rejected.read(&mut [0]).await,
+                Err(quinn::ReadError::Reset(_))
+            ));
+            assert_eq!(governor.in_flight(AdmissionKind::Connection), 2);
+            active.reset(1u32.into()).unwrap();
+            while governor.in_flight(AdmissionKind::PreAuthIdle) == 0 {
+                tokio::task::yield_now().await;
+            }
+
+            // A TCP session wins the free slot. A refusal must not start a
+            // fresh idle interval on a carrier that cannot serve the request.
+            let tcp = governor.try_acquire(AdmissionKind::Connection).unwrap();
+            let (mut incoming, _reply) = client.open_bi().await.unwrap();
+            incoming.write_all(b"H").await.unwrap();
+            client.closed().await;
+            assert_eq!(governor.in_flight(AdmissionKind::Connection), 1);
+            assert_eq!(governor.in_flight(AdmissionKind::PreAuthIdle), 0);
+            drop(tcp);
+            stop.send(true).unwrap();
+            worker.await.unwrap().unwrap();
+        })
+        .await
+        .expect("a denied idle carrier must yield before the idle timeout");
+    }
+
+    #[tokio::test]
+    async fn carrier_admission_is_bounded_and_pressure_reclaims_idle_connections() {
+        let (runtime, listener) = fixture_listener(1);
+        let peer = listener.endpoint.local_addr().unwrap();
         let governor = &runtime.authorities.governor;
         let admitted = listener.admit(&runtime).unwrap();
         assert!(listener.admit(&runtime).is_none());

@@ -149,7 +149,18 @@ pub(super) fn derive_fd_budget(
                 .ok_or(())
         })
         .unwrap_or(u64::MAX);
-    let reserve = FixedFdReserve::new(listeners);
+    let mut reserve = FixedFdReserve::new(listeners);
+    if let Some(landing) = node.as_landing()
+        && let LandingProtocol::Handoff(settings) = &landing.landing
+    {
+        // Native XUDP holds one socket per distinct address, with no TCP
+        // emergency descriptor. QUIC pays from the dynamic budget at bind.
+        let xudp = super::snapshot::listener_addresses(node)
+            .into_iter()
+            .map(|address| (address.ip(), settings.udp_port.unwrap_or(address.port())))
+            .collect::<std::collections::HashSet<_>>();
+        reserve.listeners = listeners.saturating_add(u64::try_from(xudp.len()).unwrap_or(u64::MAX));
+    }
     let dedicated = resource_mode == ResourceMode::Dedicated;
     if !dedicated {
         let limit = read_descriptor_limit();
@@ -306,6 +317,28 @@ mod tests {
             let before = theoretical_fd_peak(fixture::validated(&config).node(), &policy);
             let after = theoretical_fd_peak(fixture::validated(&enabled).node(), &policy);
             assert_eq!(after, before + endpoints);
+        }
+    }
+
+    #[test]
+    fn handoff_reserves_each_distinct_xudp_listener_without_an_extra_accept_loop() {
+        use crate::config::node::fixture;
+        let landing = fixture::landing_json().replace(
+            r#"{ "port": 7443 }"#,
+            r#"{ "port": 7443 }, { "port": 7444 }"#,
+        );
+        let shared = landing.replace(r#""psk":"#, r#""udpPort":7445,"psk":"#);
+        for (config, xudp) in [(landing, 4), (shared, 2)] {
+            let startup = super::derive_fd_budget(
+                fixture::validated(&config).node(),
+                &crate::runtime::policy::EffectivePolicy::default(),
+                ResourceMode::Standard,
+                MachineReport::conservative(),
+            )
+            .unwrap();
+            let fixed = startup.plan.fixed_reserve();
+            assert_eq!(fixed.emergency, 4);
+            assert_eq!(fixed.listeners, 4 + xudp);
         }
     }
 

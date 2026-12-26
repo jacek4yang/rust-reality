@@ -4,6 +4,13 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Keep a session slot available when admitting a Handoff QUIC connection.
+  Idle connections release their slots if stream admission fails.
+- Count distinct native Handoff UDP listeners in the descriptor reserve.
+  Start warm connections only after all binds succeed and release them
+  when supervision is cancelled. Stop UDP listeners on shutdown channel loss.
+- Reduce LINE CPU work on sustained, rate-limited Handoff TCP downloads.
+  Linux splice can briefly defer a read after forwarding two short chunks.
 - Allow a busy LANDING-to-LINE TCP download to use up to 8 MiB of nominal
   send capacity on eligible Linux hosts. This applies only to blocked Vision
   Direct splice downloads and uses a shared session limit. With the default

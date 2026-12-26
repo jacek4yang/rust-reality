@@ -37,6 +37,16 @@ use super::{
     store::RuntimeStore,
 };
 
+/// Pool controllers own their own tasks. Retire the current generation
+/// even when the caller drops the supervision future after a reload.
+struct ActivePools<'a>(&'a RuntimeStore);
+
+impl Drop for ActivePools<'_> {
+    fn drop(&mut self) {
+        self.0.load().deactivate_warm_pools();
+    }
+}
+
 /// Binds every listener, spawns every task, and supervises them until the
 /// shutdown future completes.
 ///
@@ -60,19 +70,16 @@ where
         &server.runtime,
         bound.iter().map(|(_, address)| *address),
     )?;
-    // Listener binding is complete, so this immutable generation may begin
-    // speculative cover and fixed-peer dialing without delaying availability.
-    initial.activate_warm_pools();
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-    let mut listener_tasks = JoinSet::new();
     let mut xudp_addresses = HashSet::new();
-    for (acceptor, address) in bound {
+    let mut xudp = Vec::new();
+    for (acceptor, address) in &bound {
         let local_address = acceptor
             .local_addr()
             .map_err(ProductionServerError::ListenerAddress)?;
         let state = initial
             .connections
-            .get(&address)
+            .get(address)
             .ok_or(ProductionServerError::ListenerStopped)?;
         emit(
             &initial.logger,
@@ -81,12 +88,6 @@ where
                 address: local_address,
             },
         );
-        listener_tasks.spawn(run_listener(
-            acceptor,
-            address,
-            Arc::clone(&server.runtime),
-            shutdown_receiver.clone(),
-        ));
         if let ConnectionHandler::Handoff(handler) = &state.handler {
             // ADR 0069: the native UDP channel for XUDP binds beside every
             // Handoff landing address, on the same port number by default.
@@ -97,16 +98,30 @@ where
             if !xudp_addresses.insert(udp_address) {
                 continue;
             }
-            spawn_landing_udp(
-                &mut listener_tasks,
+            xudp.push(landing_udp_task(
                 &server.runtime,
                 &initial.logger,
                 format!("{}/udp", state.tag),
-                address,
+                *address,
                 udp_address,
                 &shutdown_receiver,
-            )?;
+            )?);
         }
+    }
+    // No accept loop or speculative dial may run until all binds succeed.
+    let pools = ActivePools(&server.runtime);
+    initial.activate_warm_pools();
+    let mut listener_tasks = JoinSet::new();
+    for (acceptor, address) in bound {
+        listener_tasks.spawn(run_listener(
+            acceptor,
+            address,
+            Arc::clone(&server.runtime),
+            shutdown_receiver.clone(),
+        ));
+    }
+    for listener in xudp {
+        listener_tasks.spawn(listener);
     }
     for listener in quic {
         listener_tasks.spawn(listener.run(Arc::clone(&server.runtime), shutdown_receiver.clone()));
@@ -193,7 +208,7 @@ where
         }
     };
 
-    server.runtime.load().deactivate_warm_pools();
+    drop(pools);
     update_tasks.abort_all();
     monitor_task.abort();
     if let Some(task) = adaptive_task {
@@ -269,17 +284,15 @@ async fn bind_listeners(
     Ok(bound)
 }
 
-/// Binds and spawns the ADR 0069 native UDP channel beside one Handoff
-/// landing address.
-fn spawn_landing_udp(
-    listener_tasks: &mut JoinSet<Result<(), io::Error>>,
+/// Bind the ADR 0069 channel now and defer its task until startup succeeds.
+fn landing_udp_task(
     runtime: &Arc<RuntimeStore>,
     logger: &Logger,
     udp_tag: String,
     address: SocketAddr,
     udp_address: SocketAddr,
     shutdown: &watch::Receiver<bool>,
-) -> Result<(), ProductionServerError> {
+) -> Result<impl Future<Output = io::Result<()>> + use<>, ProductionServerError> {
     let socket = bind_landing_udp(udp_address).map_err(|source| ProductionServerError::Bind {
         address: udp_address,
         source,
@@ -304,11 +317,10 @@ fn spawn_landing_udp(
     let stats = Arc::new(LandingUdpStats::default());
     let shutdown = shutdown.clone();
     let logger = logger.clone();
-    listener_tasks.spawn(async move {
+    Ok(async move {
         run_landing_udp(socket, policy, fd_budget, stats, logger, shutdown).await;
         Ok(())
-    });
-    Ok(())
+    })
 }
 
 /// Waits for every listener task after shutdown was signalled. A listener
@@ -405,6 +417,74 @@ mod tests {
             .run_until(async { Ok(()) })
             .await
             .expect("injected shutdown must stop every listener");
+    }
+
+    async fn landing_with_warm_egress(udp_port: u16) -> (ProductionServer, TcpListener) {
+        let reserved = unused_loopback_port();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = reserved.port();
+        let target = upstream.local_addr().unwrap().port();
+        let config = fixture::validated(&format!(
+            r#"{{
+              "role":"landing",
+              "listeners":[{{"ip":"ipv4Only","ipv4":"127.0.0.1","port":{port}}}],
+              "landing":{{"protocol":"handoff","psk":"{}","privateKey":"{}","udpPort":{udp_port}}},
+              "outbounds":{{"up":{{"type":"socks5","address":"127.0.0.1","port":{target}}}}},
+              "egress":"up"
+            }}"#,
+            fixture::key(2),
+            fixture::key(3)
+        ));
+        let server = ProductionServer::from_config(config).unwrap();
+        reserved.release();
+        (server, upstream)
+    }
+
+    #[tokio::test]
+    async fn xudp_bind_failure_starts_no_speculative_dials() {
+        let occupied = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = occupied.local_addr().unwrap();
+        let (server, upstream) = landing_with_warm_egress(address.port()).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            server.run_until(std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(super::ProductionServerError::Bind { address: failed, .. }) if failed == address)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_supervision_reclaims_ready_and_connecting_sockets() {
+        let udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (server, _upstream) = landing_with_warm_egress(udp.local_addr().unwrap().port()).await;
+        let budget = server.runtime.fd_budget.clone();
+        let pools = server.runtime.authorities.warm_pools.clone();
+        drop(udp);
+        let server = tokio::spawn(server.run_until(std::future::pending()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pools.counts().0 == 0 {
+                tokio::task::yield_now().await;
+            }
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            while budget.in_use() != 0 || pools.counts() != (0, 0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled supervision must retire its pools");
     }
 
     #[tokio::test(flavor = "current_thread")]

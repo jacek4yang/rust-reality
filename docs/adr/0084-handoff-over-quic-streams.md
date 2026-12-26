@@ -125,6 +125,13 @@ limits carriers from its relay memory policy, charges handshake, idle and
 connection admission, and caps application tasks separately from wire
 credit. LINE retains TCP as a separate option when stream slots fill.
 
+A carrier with no room for its first stream can starve both transports.
+Claim its connection slot against the effective ceiling minus one in the
+same atomic acquisition. The remaining slot is available to all sessions.
+If an idle carrier then cannot admit a session, retire it immediately.
+Repeated refusals must never renew its idle lifetime. An active carrier
+continues to serve its admitted streams.
+
 Use BBR with bounded reordering tolerance. Short loss detection thresholds
 can retransmit much of an already delivered window on reordered paths.
 Extra tolerance can delay repair of real loss. There is no continuous
