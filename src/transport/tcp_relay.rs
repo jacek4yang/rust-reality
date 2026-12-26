@@ -1241,7 +1241,7 @@ impl<'a> DownloadProbe<'a> {
             && rr_linux::socket::limit_unsent(stream, LANDING_SEND_REQUEST / 2).is_ok()
         {
             self.window = DownloadWindow::Expanded;
-            self.next = written.checked_add(Self::FIRST).unwrap_or(0);
+            self.next = written.checked_add(Self::SAMPLE_STEP).unwrap_or(0);
         }
         activity.retain_send_capacity(permit);
         true
@@ -1265,12 +1265,19 @@ impl<'a> DownloadProbe<'a> {
             return false;
         }
 
+        // If five thirds of BDP fits in the original 4 MiB, waiting
+        // for a large RTT increase can already cost a competing socket
+        // a retransmission. Keep more headroom for larger paths.
+        let queued = |bytes: u64| {
+            let scale = if bytes <= Self::FIRST * 3 / 5 { 48 } else { 12 };
+            delay * scale >= floor * (scale + 1)
+        };
         match self.window {
             DownloadWindow::Automatic { .. } => return false,
             DownloadWindow::Expanded => {
                 // Only intervene during fast startup with visible queueing
                 // and a measured pipe that fits within the original budget.
-                if delay * 12 >= floor * 13
+                if queued(bdp)
                     && sample.pacing_bytes_per_second != u64::MAX
                     && sample.pacing_bytes_per_second > sample.bytes_per_second.saturating_mul(2)
                     && (Self::FIRST * 3 / 8..Self::FIRST).contains(&bdp)
@@ -1291,7 +1298,7 @@ impl<'a> DownloadProbe<'a> {
             }
             DownloadWindow::Reduced { baseline_bytes } => {
                 // Reopen once when delivery rises and the delay drains.
-                if delay * 12 < floor * 13 && bdp > baseline_bytes + baseline_bytes / 16 {
+                if !queued(baseline_bytes) && bdp > baseline_bytes + baseline_bytes / 16 {
                     return (self.budget.available)() && resize(LANDING_SEND_REQUEST as usize);
                 }
             }

@@ -218,8 +218,10 @@ fails, the transfer continues with the larger send buffer. Restart
 LANDING after changing this setting.
 
 When both requests succeed, LANDING can check local TCP delivery and
-delay on later blocked writes. If a growing queue threatens other
-connections during startup, LANDING can reduce this socket's buffer once.
+delay on blocked writes after another 1 MiB of confirmed progress.
+When the estimated path needs at most the original capacity, LANDING
+responds to smaller increases in delay. It can reduce the buffer once
+during startup to limit queueing for other connections.
 The target stays at or above 4 MiB unless the measured bandwidth-delay
 product is below 2 MiB. In that range the target is twice the estimate,
 with a minimum of 3 MiB. If delivery improves

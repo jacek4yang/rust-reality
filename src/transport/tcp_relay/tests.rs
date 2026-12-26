@@ -1501,6 +1501,46 @@ async fn handoff_line_splice_keeps_the_tail_and_reverse_direction_after_a_bulk_b
 
 #[cfg(target_os = "linux")]
 #[test]
+fn earlier_download_feedback_is_limited_to_the_original_window() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| true),
+    };
+    // At exactly 2.4 MiB of estimated BDP, five thirds fits 4 MiB.
+    let last_small = DownloadProbe::FIRST * 3 / 5;
+    for (bdp, delay, reduce) in [
+        (last_small, 102_083, false),
+        (last_small, 102_084, true),
+        (last_small + 1, 102_084, false),
+        (last_small + 1, 108_333, false),
+        (last_small + 1, 108_334, true),
+    ] {
+        let mut probe = DownloadProbe::new(&budget);
+        probe.window = DownloadWindow::Expanded;
+        let sample = TcpDelivery {
+            min_rtt_us: 100_000,
+            rtt_us: delay,
+            bytes_per_second: bdp * 10,
+            pacing_bytes_per_second: bdp * 30,
+        };
+        let mut resized = false;
+        let written = DownloadProbe::FIRST + DownloadProbe::SAMPLE_STEP;
+        assert!(!probe.review(written, sample, |_| {
+            resized = true;
+            true
+        }));
+        assert_eq!(resized, reduce);
+        assert_eq!(probe.next, written + DownloadProbe::SAMPLE_STEP);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn download_review_reduces_once_then_reopens_only_after_delivery_recovers() {
     use super::{DownloadBudget, DownloadProbe, DownloadWindow};
     use rr_linux::socket::TcpDelivery;
@@ -1548,12 +1588,19 @@ fn download_review_reduces_once_then_reopens_only_after_delivery_recovers() {
         ..sample
     };
     assert_eq!(review(30, faster, None), (false, 31 * mib, reduced));
-    let recovered = TcpDelivery {
+    // Rising delivery crosses the size boundary, but does not loosen
+    // the delay threshold selected when this socket was reduced.
+    let still_queued = TcpDelivery {
         rtt_us: 103_000,
         ..faster
     };
+    assert_eq!(review(31, still_queued, None), (false, 32 * mib, reduced));
+    let recovered = TcpDelivery {
+        rtt_us: 102_000,
+        ..faster
+    };
     assert_eq!(
-        review(31, recovered, Some(4 * 1024 * 1024)),
+        review(32, recovered, Some(4 * 1024 * 1024)),
         (true, 0, reduced)
     );
     assert_eq!(budget.slots.available_permits(), 0);
