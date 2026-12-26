@@ -1433,5 +1433,787 @@
     "minRttUs",
     "deliveryBytesPerSecond",
     "pacingBytesPerSecond"
-  ]
+  ],
+  "refinement": {
+    "method": [
+      "Same rate, CPU placement by group, workload and integrity checks as above. Within each rate alternate the baseline and variant in AB BA BA AB order. The four variants were built from the same source with the stated policy change. Each SHA-256 patch digest identifies a source experiment, not a commit.",
+      "Only float changes the lower bound without changing the higher-range multiplier or the recovery threshold. Its 150 Mbit/s page median and busy echo p95 improved in all four comparisons. One slower bulk run reduced aggregate goodput. The 200 Mbit/s recovery step also had a long gap. Similar gaps affected the unchanged baseline in other runs. No general throughput or recovery improvement is claimed.",
+      "Tight reduced latency at 150 Mbit/s but caused long stalls at 200. Soft changed both the floor and recovery and had a worse tail at 200. Credit did not establish a benefit for reducing the multiplier on faster paths."
+    ],
+    "policy": {
+      "rerun": "Original nominal 4 MiB floor and 5/3 BDP, restore on greater than 1/16 improvement after drain.",
+      "tight": "Nominal 3 MiB floor and 3/2 BDP.",
+      "soft": "Nominal 3 MiB floor and 5/3 BDP, restore on greater than 1/8 improvement after drain.",
+      "credit": "Floor of min(4 MiB, twice BDP) and 8/5 BDP.",
+      "float": "Selected floor of min(4 MiB, twice BDP) and 5/3 BDP. Original restoration rule."
+    },
+    "binaries": {
+      "rerun": {
+        "sha256": "a03bf073b2d32f5cb2876cccec179c82d6c4682f52274e40c1d5da72c96d27a0",
+        "text": "90c9356d89bd5c7227a1f9bfa54a1d741bafbe2f7a96894fd27ce4f325cc9919",
+        "commit": "fa2051f24f296a6cd67894c1eabc759a72da66fa",
+        "blocked": {
+          "size": 1460,
+          "sha": "4c864a0b0c20ce8b14497359348fe7d7f12cfc7dec99cb3526488b2deeebd2d2",
+          "calls": 19
+        }
+      },
+      "tight": {
+        "sha256": "ea926d46e342b0c04c556be37929b8f2de54cdecf03eb9235b9734bac7efd5d2",
+        "text": "86d1e2f47d0e5afab205f08af8c551b5963166cffc746ceea709a004d79ee5c2",
+        "patch": "5f8db84da34f856ffd14762349f8028a1b64c7e0677edaa6f55bf130c0b21843",
+        "blocked": {
+          "size": 1453,
+          "sha": "b47b88570b5b75d1ca082b6806087801f89a318c651d0c6818a8e4f35f65030a",
+          "calls": 19
+        }
+      },
+      "soft": {
+        "sha256": "17de963658967c00263d133d5b68bdc85a6938419c1a3f9f0090f175047295dc",
+        "text": "eb3d7c1e8f5852df342b5e8f045ebcb3284c74f4d93e4a8a3f5431ccc39cf782",
+        "patch": "77701e65e22f2a0c065deeac34d4d980fb58503112d10319c371beb7c792cd43",
+        "blocked": {
+          "size": 1460,
+          "sha": "0fdcc36f64878c0d1d2693a73f7c124d530b48bdafc69b0fbd25ab8c40d03e8a",
+          "calls": 19
+        }
+      },
+      "credit": {
+        "sha256": "86d4c07a588e7d5476bc425078cf2b8b6c7e52c0fdf91a53850a68e3eee14226",
+        "text": "8e509bd5c4b29cdd4c887a76efc48ef9b16b97a9b4af580bd2f329f6ca260704",
+        "patch": "9e93aca67d1b07008fb2d336337743abe20014db419b6f2a77cc177e47c7eccb",
+        "blocked": {
+          "size": 1471,
+          "sha": "69d0615dac1ed0cb9ad7d1ff02d0e0c54bab5326ec9b14ea4f9cc405cdf3e3c4",
+          "calls": 19
+        }
+      },
+      "float": {
+        "sha256": "b9aaa4f243b6b177a6b9349f2da8b5245f7266061b326f90e1a9b9bca82a4470",
+        "text": "df75d45bad4282a31f401f0041e29d68d7e15a1b0c0dd957f2521e2934634cc2",
+        "patch": "dba088efa03404faeaebcb37ac5e29cb6f5241299d3e64bd23ac9758b5f74681",
+        "blocked": {
+          "size": 1469,
+          "sha": "84b98d7bd72b6040d50f0e749123d334245de7290f14b3ff35491adb78b25bd4",
+          "calls": 19
+        }
+      }
+    },
+    "fixed": [
+      {
+        "name": "tight150",
+        "rateMbit": 150,
+        "raw": "4f9e6ec73a67b3cda9ed37627bb5286a5fe18551e2b7f61eb4940669cc2f07d8",
+        "driver": "3a32f497346770229717a5419f98de96b496d632f6179024aa4cec77e856f53e",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 14.9763,
+            "pageTtfb": 441.26,
+            "wssP50": 178.57,
+            "wssP95": 205.1,
+            "over200": 13,
+            "total": 112,
+            "worstMs": 224.72,
+            "cpuMsPerMiB": 2.1199
+          },
+          "tight": {
+            "rounds": 4,
+            "MiBps": 14.974,
+            "pageTtfb": 329.86,
+            "wssP50": 134.92,
+            "wssP95": 154.9,
+            "over200": 4,
+            "total": 112,
+            "worstMs": 221.59,
+            "cpuMsPerMiB": 2.3364
+          }
+        }
+      },
+      {
+        "name": "tight200",
+        "rateMbit": 200,
+        "raw": "e67d9a28b95d59e74356a5fe5f5d08f72061d409c980e2e6df98d132e12a0e88",
+        "driver": "9ddbaf043243a8c83db90d46def14a36c79651f2130395f7a887bcd889910981",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 19.8377,
+            "pageTtfb": 341.42,
+            "wssP50": 133.27,
+            "wssP95": 154.67,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 180.48,
+            "cpuMsPerMiB": 2.3339
+          },
+          "tight": {
+            "rounds": 4,
+            "MiBps": 19.5179,
+            "pageTtfb": 576.79,
+            "wssP50": 242.53,
+            "wssP95": 286.43,
+            "over200": 69,
+            "total": 112,
+            "worstMs": 293.84,
+            "cpuMsPerMiB": 2.415
+          }
+        }
+      },
+      {
+        "name": "tight300",
+        "rateMbit": 300,
+        "raw": "5e9fb954af189e0b5b11c66505ec3c28045ee0a7c67fe20a2f26b8a46402e148",
+        "driver": "69b7601d9bee8f40a576a2031141422401a1a5ca99dd1e60c6a2d317f1fc1f9b",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 29.5096,
+            "pageTtfb": 320.48,
+            "wssP50": 126.18,
+            "wssP95": 141.23,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 144.24,
+            "cpuMsPerMiB": 1.7189
+          },
+          "tight": {
+            "rounds": 4,
+            "MiBps": 28.4819,
+            "pageTtfb": 278.21,
+            "wssP50": 116.51,
+            "wssP95": 133.1,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 156.6,
+            "cpuMsPerMiB": 1.9784
+          }
+        }
+      },
+      {
+        "name": "soft150",
+        "rateMbit": 150,
+        "raw": "bd52690fabe9d25397677ec26c6210806846f7ba124a157e770f7af6a9a25494",
+        "driver": "3a32f497346770229717a5419f98de96b496d632f6179024aa4cec77e856f53e",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 14.9752,
+            "pageTtfb": 424.61,
+            "wssP50": 178.19,
+            "wssP95": 206.46,
+            "over200": 15,
+            "total": 112,
+            "worstMs": 222.02,
+            "cpuMsPerMiB": 2.0582
+          },
+          "soft": {
+            "rounds": 4,
+            "MiBps": 14.745,
+            "pageTtfb": 335.46,
+            "wssP50": 134.96,
+            "wssP95": 155.67,
+            "over200": 4,
+            "total": 112,
+            "worstMs": 222.96,
+            "cpuMsPerMiB": 2.4027
+          }
+        }
+      },
+      {
+        "name": "soft200",
+        "rateMbit": 200,
+        "raw": "e34f5ae62c9d77664546abda4032a980d8bed47585eb14b77b09cf7074a0d499",
+        "driver": "9ddbaf043243a8c83db90d46def14a36c79651f2130395f7a887bcd889910981",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 19.8446,
+            "pageTtfb": 344.54,
+            "wssP50": 134.39,
+            "wssP95": 155.62,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 184.36,
+            "cpuMsPerMiB": 2.2092
+          },
+          "soft": {
+            "rounds": 4,
+            "MiBps": 19.8411,
+            "pageTtfb": 332.96,
+            "wssP50": 123.45,
+            "wssP95": 171.91,
+            "over200": 2,
+            "total": 112,
+            "worstMs": 206.28,
+            "cpuMsPerMiB": 2.4273
+          }
+        }
+      },
+      {
+        "name": "soft300",
+        "rateMbit": 300,
+        "raw": "179e356440f00312fcd03c11cb964c6e9011e966fd2a29529ea6c945b4c92224",
+        "driver": "69b7601d9bee8f40a576a2031141422401a1a5ca99dd1e60c6a2d317f1fc1f9b",
+        "cases": {
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 29.4924,
+            "pageTtfb": 302.17,
+            "wssP50": 120.39,
+            "wssP95": 141.43,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 149.58,
+            "cpuMsPerMiB": 1.5575
+          },
+          "soft": {
+            "rounds": 4,
+            "MiBps": 29.2686,
+            "pageTtfb": 318.65,
+            "wssP50": 120.77,
+            "wssP95": 143.89,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 156.41,
+            "cpuMsPerMiB": 1.7699
+          }
+        }
+      },
+      {
+        "name": "credit150",
+        "rateMbit": 150,
+        "raw": "da0ba8e39fb4f25ce114de6026a67e2ab7015a132eaba7b60d9afc7fe6fb588f",
+        "driver": "3a32f497346770229717a5419f98de96b496d632f6179024aa4cec77e856f53e",
+        "cases": {
+          "credit": {
+            "rounds": 4,
+            "MiBps": 14.793,
+            "pageTtfb": 356.73,
+            "wssP50": 138.89,
+            "wssP95": 162.56,
+            "over200": 4,
+            "total": 112,
+            "worstMs": 219.7,
+            "cpuMsPerMiB": 2.6967
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 14.9709,
+            "pageTtfb": 401.07,
+            "wssP50": 179.94,
+            "wssP95": 206.06,
+            "over200": 11,
+            "total": 112,
+            "worstMs": 223.92,
+            "cpuMsPerMiB": 2.1495
+          }
+        }
+      },
+      {
+        "name": "credit200",
+        "rateMbit": 200,
+        "raw": "064a25e29846f966f0c9135eba027e4b4a15800b7471644ee371ed452f02527b",
+        "driver": "9ddbaf043243a8c83db90d46def14a36c79651f2130395f7a887bcd889910981",
+        "cases": {
+          "credit": {
+            "rounds": 4,
+            "MiBps": 19.8421,
+            "pageTtfb": 341.25,
+            "wssP50": 134.19,
+            "wssP95": 155.09,
+            "over200": 1,
+            "total": 112,
+            "worstMs": 201.46,
+            "cpuMsPerMiB": 2.4907
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 19.8456,
+            "pageTtfb": 343.91,
+            "wssP50": 133.9,
+            "wssP95": 157.99,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 181.64,
+            "cpuMsPerMiB": 2.3305
+          }
+        }
+      },
+      {
+        "name": "credit300",
+        "rateMbit": 300,
+        "raw": "dac8e1d0e9263225242992a94ffb786a93042f806538ff10e1950c28406f99ad",
+        "driver": "69b7601d9bee8f40a576a2031141422401a1a5ca99dd1e60c6a2d317f1fc1f9b",
+        "cases": {
+          "credit": {
+            "rounds": 4,
+            "MiBps": 29.4995,
+            "pageTtfb": 301.51,
+            "wssP50": 120.35,
+            "wssP95": 138.35,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 156.5,
+            "cpuMsPerMiB": 1.8479
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 29.4826,
+            "pageTtfb": 301.28,
+            "wssP50": 122.1,
+            "wssP95": 141.94,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 144.26,
+            "cpuMsPerMiB": 1.6152
+          }
+        }
+      },
+      {
+        "name": "float150",
+        "rateMbit": 150,
+        "raw": "044d686679f9d1ac76e62ff9ad9807f350c12b805697c0f7712dbbd12f3dd793",
+        "driver": "3a32f497346770229717a5419f98de96b496d632f6179024aa4cec77e856f53e",
+        "cases": {
+          "float": {
+            "rounds": 4,
+            "MiBps": 14.7998,
+            "pageTtfb": 354.46,
+            "wssP50": 139.96,
+            "wssP95": 165.14,
+            "over200": 4,
+            "total": 112,
+            "worstMs": 219.36,
+            "cpuMsPerMiB": 2.3347
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 14.9731,
+            "pageTtfb": 436.46,
+            "wssP50": 178.61,
+            "wssP95": 205.69,
+            "over200": 14,
+            "total": 112,
+            "worstMs": 224.68,
+            "cpuMsPerMiB": 2.0403
+          }
+        }
+      },
+      {
+        "name": "float200",
+        "rateMbit": 200,
+        "raw": "449457ec9a2c9af0575105dc5a9457980f702aa25700d1dbd1056815c5ac216e",
+        "driver": "9ddbaf043243a8c83db90d46def14a36c79651f2130395f7a887bcd889910981",
+        "cases": {
+          "float": {
+            "rounds": 4,
+            "MiBps": 19.8488,
+            "pageTtfb": 339.22,
+            "wssP50": 136.45,
+            "wssP95": 158.72,
+            "over200": 1,
+            "total": 112,
+            "worstMs": 202.21,
+            "cpuMsPerMiB": 2.4665
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 19.8479,
+            "pageTtfb": 341.85,
+            "wssP50": 134.88,
+            "wssP95": 175.54,
+            "over200": 1,
+            "total": 112,
+            "worstMs": 201.61,
+            "cpuMsPerMiB": 2.2115
+          }
+        }
+      },
+      {
+        "name": "float300",
+        "rateMbit": 300,
+        "raw": "f9aaaa990890ecfb5ef7fcd4b13da5aa2edd5eae3fbfd64e9248aabbf1d124c2",
+        "driver": "69b7601d9bee8f40a576a2031141422401a1a5ca99dd1e60c6a2d317f1fc1f9b",
+        "cases": {
+          "float": {
+            "rounds": 4,
+            "MiBps": 29.4933,
+            "pageTtfb": 309.37,
+            "wssP50": 124.86,
+            "wssP95": 142.66,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 152.28,
+            "cpuMsPerMiB": 1.7922
+          },
+          "rerun": {
+            "rounds": 4,
+            "MiBps": 29.51,
+            "pageTtfb": 308.76,
+            "wssP50": 124.32,
+            "wssP95": 143.53,
+            "over200": 0,
+            "total": 112,
+            "worstMs": 148.57,
+            "cpuMsPerMiB": 1.6249
+          }
+        }
+      }
+    ],
+    "steps": [
+      {
+        "name": "jumptight100",
+        "rateMbit": 100,
+        "raw": "f4633c3c160e6131245345e1f48c58d6647294bcaef6a014b4d7eab44d2e3401",
+        "driver": "fb56e8af01f191c1e6bc535bd3ac1ab4b6df9b9a32eda051c4ac659141c391b7",
+        "cases": {
+          "rerun": {
+            "MiBps": 14.6367,
+            "cpuPerMiB": 4.8038,
+            "tailMs": 887.215,
+            "maxGapWorst": 103.559,
+            "trials": 4
+          },
+          "tight": {
+            "MiBps": 14.2684,
+            "cpuPerMiB": 5.3167,
+            "tailMs": 986.683,
+            "maxGapWorst": 103.123,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumptight150",
+        "rateMbit": 150,
+        "raw": "b4e420fca2b652578d3cb4797f464c36dbb6e514f2d5cc17e874052fa94c452c",
+        "driver": "2f4fa2cee0820bd0384b841c4e939539084494ee543da1492646dd009b854c7d",
+        "cases": {
+          "rerun": {
+            "MiBps": 20.7038,
+            "cpuPerMiB": 4.8734,
+            "tailMs": 546.631,
+            "maxGapWorst": 101.172,
+            "trials": 4
+          },
+          "tight": {
+            "MiBps": 20.8662,
+            "cpuPerMiB": 4.5139,
+            "tailMs": 544.649,
+            "maxGapWorst": 100.095,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumptight200",
+        "rateMbit": 200,
+        "raw": "0064210c04b7cd3899a232d35319c17d2b5e98862bf6504faa7c75f37aa69502",
+        "driver": "e780eedef1aa76f9fb8bd37a64e5b02db4a52bc6d6cbd2187011e88de154d92c",
+        "cases": {
+          "rerun": {
+            "MiBps": 23.4037,
+            "cpuPerMiB": 4.2198,
+            "tailMs": 541.257,
+            "maxGapWorst": 100.815,
+            "trials": 4
+          },
+          "tight": {
+            "MiBps": 23.0875,
+            "cpuPerMiB": 4.4342,
+            "tailMs": 564.083,
+            "maxGapWorst": 100.629,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumptight300",
+        "rateMbit": 300,
+        "raw": "5f10000c776264dd74b2fa93da5459f473d61d806722f4e8bcf4ca1dbe98c019",
+        "driver": "55f31ae461db554552249e3c0079376d9c7dfc73b1ddb8a17ba8c4a223686868",
+        "cases": {
+          "rerun": {
+            "MiBps": 26.5254,
+            "cpuPerMiB": 3.8965,
+            "tailMs": 541.713,
+            "maxGapWorst": 181.575,
+            "trials": 4
+          },
+          "tight": {
+            "MiBps": 26.233,
+            "cpuPerMiB": 3.8031,
+            "tailMs": 555.422,
+            "maxGapWorst": 136.624,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpsoft100",
+        "rateMbit": 100,
+        "raw": "4ea703f1ee6a2ad98d1e4c6b80c3940a9cc88c1e929d20cd14af2dcb23680007",
+        "driver": "fb56e8af01f191c1e6bc535bd3ac1ab4b6df9b9a32eda051c4ac659141c391b7",
+        "cases": {
+          "rerun": {
+            "MiBps": 14.4286,
+            "cpuPerMiB": 5.0188,
+            "tailMs": 900.747,
+            "maxGapWorst": 103.394,
+            "trials": 4
+          },
+          "soft": {
+            "MiBps": 14.5083,
+            "cpuPerMiB": 5.5231,
+            "tailMs": 886.649,
+            "maxGapWorst": 106.078,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpsoft150",
+        "rateMbit": 150,
+        "raw": "2d75193d6a175ada91f80f751170c69cb04a282a3ca4d0dd294f7ab5290e8e17",
+        "driver": "2f4fa2cee0820bd0384b841c4e939539084494ee543da1492646dd009b854c7d",
+        "cases": {
+          "rerun": {
+            "MiBps": 20.7362,
+            "cpuPerMiB": 4.5191,
+            "tailMs": 538.027,
+            "maxGapWorst": 100.065,
+            "trials": 4
+          },
+          "soft": {
+            "MiBps": 20.8418,
+            "cpuPerMiB": 4.339,
+            "tailMs": 546.372,
+            "maxGapWorst": 101.09,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpsoft200",
+        "rateMbit": 200,
+        "raw": "55ba12a639b054154f87b855278fe627decc63db5cf311ba9f69977507978ef7",
+        "driver": "e780eedef1aa76f9fb8bd37a64e5b02db4a52bc6d6cbd2187011e88de154d92c",
+        "cases": {
+          "rerun": {
+            "MiBps": 21.722,
+            "cpuPerMiB": 3.8481,
+            "tailMs": 558.431,
+            "maxGapWorst": 832.865,
+            "trials": 4
+          },
+          "soft": {
+            "MiBps": 23.1193,
+            "cpuPerMiB": 3.8152,
+            "tailMs": 552.044,
+            "maxGapWorst": 142.879,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpsoft300",
+        "rateMbit": 300,
+        "raw": "398a639c9cdb4a47e2896b5cfc3f89c3e26788828fcbf9d155fd0b439c34561a",
+        "driver": "55f31ae461db554552249e3c0079376d9c7dfc73b1ddb8a17ba8c4a223686868",
+        "cases": {
+          "rerun": {
+            "MiBps": 26.4409,
+            "cpuPerMiB": 3.8654,
+            "tailMs": 556.97,
+            "maxGapWorst": 200.796,
+            "trials": 4
+          },
+          "soft": {
+            "MiBps": 26.6045,
+            "cpuPerMiB": 3.8517,
+            "tailMs": 553.687,
+            "maxGapWorst": 130.877,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpcredit100",
+        "rateMbit": 100,
+        "raw": "d95a38f71cab13b21742b3e6f7bd00942a67e1720684e2a45f1ec7486cb5a3db",
+        "driver": "fb56e8af01f191c1e6bc535bd3ac1ab4b6df9b9a32eda051c4ac659141c391b7",
+        "cases": {
+          "credit": {
+            "MiBps": 13.5562,
+            "cpuPerMiB": 6.1046,
+            "tailMs": 1128.481,
+            "maxGapWorst": 103.393,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 13.8132,
+            "cpuPerMiB": 5.3845,
+            "tailMs": 1095.621,
+            "maxGapWorst": 103.312,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpcredit150",
+        "rateMbit": 150,
+        "raw": "8a5dd9ad84150d434df63e64aec0e44752fd5eda665867e3a1792f133c735116",
+        "driver": "2f4fa2cee0820bd0384b841c4e939539084494ee543da1492646dd009b854c7d",
+        "cases": {
+          "credit": {
+            "MiBps": 20.7816,
+            "cpuPerMiB": 4.5212,
+            "tailMs": 541.048,
+            "maxGapWorst": 101.049,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 20.6135,
+            "cpuPerMiB": 4.843,
+            "tailMs": 538.476,
+            "maxGapWorst": 100.136,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpcredit200",
+        "rateMbit": 200,
+        "raw": "7148537c0afc11b46dcca975cf688d82b4b41d6b0715f430ac3ed3044f418540",
+        "driver": "e780eedef1aa76f9fb8bd37a64e5b02db4a52bc6d6cbd2187011e88de154d92c",
+        "cases": {
+          "credit": {
+            "MiBps": 23.4979,
+            "cpuPerMiB": 4.1124,
+            "tailMs": 554.136,
+            "maxGapWorst": 99.933,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 23.3776,
+            "cpuPerMiB": 4.0877,
+            "tailMs": 537.167,
+            "maxGapWorst": 139.436,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpcredit300",
+        "rateMbit": 300,
+        "raw": "ee741006b4452989ed1bd9f8e29adf10d1b32268022811809c21ee03f3b023fb",
+        "driver": "55f31ae461db554552249e3c0079376d9c7dfc73b1ddb8a17ba8c4a223686868",
+        "cases": {
+          "credit": {
+            "MiBps": 26.3353,
+            "cpuPerMiB": 3.9125,
+            "tailMs": 555.159,
+            "maxGapWorst": 160.143,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 26.7543,
+            "cpuPerMiB": 3.6982,
+            "tailMs": 553.81,
+            "maxGapWorst": 99.737,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpfloat100",
+        "rateMbit": 100,
+        "raw": "0ace445e70d21423ab3bdfc4c46fda5e19990b8d1f6722e08fc49e98f153d2cb",
+        "driver": "fb56e8af01f191c1e6bc535bd3ac1ab4b6df9b9a32eda051c4ac659141c391b7",
+        "cases": {
+          "float": {
+            "MiBps": 14.5101,
+            "cpuPerMiB": 5.7005,
+            "tailMs": 876.467,
+            "maxGapWorst": 102.867,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 14.7998,
+            "cpuPerMiB": 4.7461,
+            "tailMs": 843.189,
+            "maxGapWorst": 104.191,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpfloat150",
+        "rateMbit": 150,
+        "raw": "406e7789d64b0ca9f44eefc873a75671fd4f904b7bd2cc1f694b2d913daef249",
+        "driver": "2f4fa2cee0820bd0384b841c4e939539084494ee543da1492646dd009b854c7d",
+        "cases": {
+          "float": {
+            "MiBps": 20.5096,
+            "cpuPerMiB": 4.3712,
+            "tailMs": 549.942,
+            "maxGapWorst": 100.112,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 20.6604,
+            "cpuPerMiB": 4.4822,
+            "tailMs": 554.212,
+            "maxGapWorst": 100.058,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpfloat200",
+        "rateMbit": 200,
+        "raw": "63e6663cc152ac8992c6ee5d4f7a0e1b7ea3c2f15fc3ba5f894cae19f0382c21",
+        "driver": "e780eedef1aa76f9fb8bd37a64e5b02db4a52bc6d6cbd2187011e88de154d92c",
+        "cases": {
+          "float": {
+            "MiBps": 21.6432,
+            "cpuPerMiB": 3.8282,
+            "tailMs": 615.85,
+            "maxGapWorst": 720.051,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 23.48,
+            "cpuPerMiB": 3.6377,
+            "tailMs": 518.762,
+            "maxGapWorst": 99.825,
+            "trials": 4
+          }
+        }
+      },
+      {
+        "name": "jumpfloat300",
+        "rateMbit": 300,
+        "raw": "b297e2e8df1be96d5901c48628fb30b9df65e666c387a630a513ea6c51a61660",
+        "driver": "55f31ae461db554552249e3c0079376d9c7dfc73b1ddb8a17ba8c4a223686868",
+        "cases": {
+          "float": {
+            "MiBps": 26.7329,
+            "cpuPerMiB": 3.6286,
+            "tailMs": 543.79,
+            "maxGapWorst": 150.035,
+            "trials": 4
+          },
+          "rerun": {
+            "MiBps": 26.4189,
+            "cpuPerMiB": 3.9586,
+            "tailMs": 550.594,
+            "maxGapWorst": 156.113,
+            "trials": 4
+          }
+        }
+      }
+    ]
+  }
 }

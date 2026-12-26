@@ -1617,6 +1617,27 @@ fn download_review_preserves_headroom_and_stops_after_a_failed_resize() {
         );
         assert_eq!(probe.next, 0);
     }
+    for (rate, expected) in [
+        (15_728_640, 1_572_864), // Inclusive lower bound, 1.5 MiB of BDP.
+        (18_000_000, 1_800_000),
+        (20_971_520, 2_097_152), // Back to the original 4 MiB effective floor.
+        (24_000_000, 2_097_152),
+    ] {
+        let mut smaller = DownloadProbe::new(&budget);
+        smaller.window = DownloadWindow::Expanded;
+        let mut actual = None;
+        let observation = TcpDelivery {
+            bytes_per_second: rate,
+            ..sample
+        };
+        assert!(
+            !smaller.review(DownloadProbe::STARTUP_END, observation, |n| {
+                actual = Some(n);
+                true
+            })
+        );
+        assert_eq!(actual, Some(expected));
+    }
     let mut request = None;
     assert!(!probe.review(DownloadProbe::STARTUP_END, sample, |n| {
         request = Some(n);

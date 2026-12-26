@@ -1275,9 +1275,10 @@ impl<'a> DownloadProbe<'a> {
                     && sample.pacing_bytes_per_second > sample.bytes_per_second.saturating_mul(2)
                     && (Self::FIRST * 3 / 8..Self::FIRST).contains(&bdp)
                 {
-                    // Linux doubles this request. Leave room for accounting
-                    // and acknowledgements, never below the original 4 MiB.
-                    let request = (bdp * 5 / 6).max(Self::FIRST / 2);
+                    // Linux doubles the request. On smaller paths two
+                    // measured BDPs leave room for accounting and ACKs
+                    // without forcing the queue back up to 4 MiB.
+                    let request = (bdp * 5 / 6).max(bdp.min(Self::FIRST / 2));
                     if !resize(request as usize) {
                         return false;
                     }

@@ -28,8 +28,18 @@ delivery rate, smoothed RTT at least 13/12 of minimum RTT, and BDP from
 observed startup queues from smaller paths that drain on their own and
 larger paths that need more capacity. They do not identify a congestion
 control algorithm. The effective target is five thirds of estimated BDP,
-with a 4 MiB floor. Linux doubles the request. Keep the same unsent
-threshold, congestion control and system limits.
+with a floor of the smaller of 4 MiB and twice the estimate. Linux
+doubles the request. Keep the same unsent threshold, congestion control
+and system limits.
+
+At 150 Mbit/s the fixed 4 MiB floor left excess queueing. Below 2 MiB
+of measured BDP the new floor ranges from 3 to 4 MiB. It leaves two
+measured windows for accounting and acknowledgements. At and above
+2 MiB the target is unchanged. The refinement trials below also cover
+a more aggressive multiplier that increased stalls at 200 Mbit/s.
+The smaller floor improved interactive latency at 150 Mbit/s with a
+small aggregate download cost in that trial. A recovery outlier also
+reduced throughput in one step test.
 
 Only a reduced socket continues sampling past startup. When delay drops
 below the threshold and the BDP estimate exceeds its reduction baseline
