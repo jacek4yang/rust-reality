@@ -55,3 +55,23 @@ guarantee. Changing sysctls during a run or intercepting socket options can
 invalidate the startup observation. Operators should restart after changing
 these limits. Transfer gains depend on RTT, bandwidth and contention.
 Framed traffic, userspace copy, uploads and QUIC keep their current paths.
+
+## Bandwidth limits and the timing of the check
+
+The [controlled comparisons](../../benchmarks/evidence/handoff-download-limits.json)
+include a 100 Mbit/s, 100 ms path. All four eligible streams increased
+their send limit. There was no consistent throughput gain, and median
+peak queued memory across the two proxies grew from 5.69 to 12.19 MiB.
+A blocked write is an opportunity to grow the queue, not proof that the
+queue limits throughput.
+
+We also tested delaying the decision until 12 MiB and requiring at least
+20 ms of cumulative send-buffer-limited time from TCP_INFO. On the capped
+path this avoided all four increases. In that separate comparison the
+median peak fell from 14.26 to 6.70 MiB. On an uncapped 100 ms path the
+delayed check was slower in all four 64 MiB pairs. Median throughput
+fell from 29.04 to 27.28 MiB/s. Four concurrent downloads and single
+16 MiB downloads had mixed results. Keep the earlier bounded check.
+Revisit admission if an earlier signal distinguishes link saturation
+without delaying growth on the uncapped path, or if measured deployment
+pressure justifies the throughput cost.

@@ -182,6 +182,10 @@ each charged 8 MiB, within 1/64 of detected memory capped by cgroup
 `memory.high` when available. These are nominal socket limits. Actual kernel
 memory can differ and queued data can outlive a closing connection.
 
+On a bandwidth-limited link, a blocked write can still trigger this
+increase even when the link is already full. In that case socket queues
+can grow without improving download speed.
+
 Short requests, framed downloads, buffered copy, uploads and QUIC keep
 the system defaults. Disabling splice also disables this increase.
 
