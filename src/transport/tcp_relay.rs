@@ -1431,7 +1431,7 @@ const SPLICE_PIPE_CAPACITY: usize = 512 * 1024;
 #[cfg(target_os = "linux")]
 impl PipePair {
     fn new() -> io::Result<Self> {
-        rr_linux::pipe::NonblockingPipe::open(SPLICE_PIPE_CAPACITY, SPLICE_PIPE_CAPACITY / 4)
+        rr_linux::pipe::NonblockingPipe::open(SPLICE_PIPE_CAPACITY)
             .map(|inner| Self { inner })
             .map_err(io::Error::from)
     }
@@ -1443,7 +1443,9 @@ impl PipePair {
         self.inner.write_fd()
     }
     fn capacity(&self) -> usize {
-        self.inner.capacity()
+        // A splice length is only an upper bound. Never use this estimate
+        // as evidence that short reads reflect the link rather than the pipe.
+        self.inner.capacity().unwrap_or(SPLICE_PIPE_CAPACITY / 4)
     }
 }
 
@@ -1528,9 +1530,9 @@ impl DownloadBatch {
     const WINDOW: u64 = 2 * 1024 * 1024;
     const DELAY: Duration = Duration::from_millis(1);
 
-    fn for_pipe(io: RelayIo, uplink: bool, capacity: usize) -> Option<Self> {
+    fn for_pipe(io: RelayIo, uplink: bool, capacity: Option<usize>) -> Option<Self> {
         // A downgraded pipe can force short reads even on a busy link.
-        (io.batch_downlink && !uplink && capacity >= 64 * 1024).then(Self::default)
+        (io.batch_downlink && !uplink && capacity? >= 64 * 1024).then(Self::default)
     }
 
     fn after_write(&mut self, bytes: usize, total: u64, clock: impl Fn() -> Instant) -> bool {
@@ -1585,7 +1587,7 @@ async fn splice_pump(
     use tokio::io::Interest;
 
     let chunk_bytes = pipe.capacity();
-    let mut batch = DownloadBatch::for_pipe(io, inbound_to_outbound, chunk_bytes);
+    let mut batch = DownloadBatch::for_pipe(io, inbound_to_outbound, pipe.inner.capacity());
     let RelayIo {
         write_stall,
         source_reset_is_eof,

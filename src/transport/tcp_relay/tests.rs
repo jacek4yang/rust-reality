@@ -1388,13 +1388,13 @@ fn only_a_handoff_downlink_with_a_large_enough_pipe_can_batch() {
         source_reset_is_eof: true,
         batch_downlink: true,
     };
-    assert!(DownloadBatch::for_pipe(io, false, 64 * 1024).is_some());
-    for capacity in [8192, 16 * 1024, 32 * 1024] {
+    assert!(DownloadBatch::for_pipe(io, false, Some(64 * 1024)).is_some());
+    for capacity in [None, Some(8192), Some(16 * 1024), Some(32 * 1024)] {
         assert!(DownloadBatch::for_pipe(io, false, capacity).is_none());
     }
-    assert!(DownloadBatch::for_pipe(io, true, 512 * 1024).is_none());
+    assert!(DownloadBatch::for_pipe(io, true, Some(512 * 1024)).is_none());
     io.batch_downlink = false;
-    assert!(DownloadBatch::for_pipe(io, false, 512 * 1024).is_none());
+    assert!(DownloadBatch::for_pipe(io, false, Some(512 * 1024)).is_none());
 }
 
 #[cfg(target_os = "linux")]

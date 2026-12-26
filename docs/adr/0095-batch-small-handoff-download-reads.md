@@ -27,7 +27,9 @@ link. This is an observation of local delivery progress, not a bandwidth
 measurement. A slow reader or a quiet period can also lengthen a window.
 
 Require at least 64 KiB of reported pipe capacity and consecutive chunks
-of 1 KiB to less than 32 KiB, drained within 4 ms of each other. Request
+of 1 KiB to less than 32 KiB, drained within 4 ms of each other. If the
+kernel reports no capacity, keep the existing splice request limit and
+disable batching. A full small pipe can mimic a paced link. Request
 one millisecond of sleep after draining and accounting for the current
 chunk. The previous write has finished. The write-stall timer for the
 next chunk begins only when it has bytes to send. An opposite-direction
