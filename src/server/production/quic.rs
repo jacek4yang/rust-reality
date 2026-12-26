@@ -31,6 +31,10 @@ use super::{
     store::RuntimeStore,
 };
 
+/// Leave time to deliver a stream reset and reuse a healthy transport
+/// after a brief admission spike. Further refusals cannot extend this.
+const REFUSAL_GRACE: Duration = Duration::from_secs(1);
+
 /// At most one quarter of the relay memory target in full send + receive
 /// windows, with a one-carrier floor and a process-wide hard ceiling.
 fn carrier_limit(relay_memory: u64) -> usize {
@@ -225,6 +229,8 @@ async fn serve_connection(
     };
     drop((admission.handshake, admission.crypto));
     let mut streams = JoinSet::new();
+    let idle_limit = Duration::from_millis(timing.pre_auth_idle_timeout_ms);
+    let mut idle_until = time::Instant::now() + idle_limit;
     loop {
         // A transport that sends only keepalives must not hold a slot forever.
         // Idle transports yield under pressure, active relays keep running.
@@ -244,9 +250,14 @@ async fn serve_connection(
         let (send, recv) = tokio::select! {
             biased;
             _ = shutdown.changed() => break,
-            _ = streams.join_next(), if !idle => continue,
+            _ = streams.join_next(), if !idle => {
+                if streams.is_empty() {
+                    idle_until = time::Instant::now() + idle_limit;
+                }
+                continue;
+            }
             () = pressure(&runtime), if idle => return,
-            () = time::sleep(Duration::from_millis(timing.pre_auth_idle_timeout_ms)), if idle => return,
+            () = time::sleep_until(idle_until), if idle => return,
             result = accept_transfer(&connection) => match result {
                 Ok(pair) => pair,
                 // LINE can retire its last handle after the final stream
@@ -271,10 +282,10 @@ async fn serve_connection(
             Ok(permit) => permit,
             Err(denied) => {
                 emit_admission(&snapshot.logger, denied);
-                // A session elsewhere can claim the remaining slot after
-                // admission. Refusals must not renew an idle carrier's lease.
+                // Dropping the carrier here can lose the reset and break
+                // other requests that can use it when capacity returns.
                 if idle {
-                    return;
+                    idle_until = idle_until.min(time::Instant::now() + REFUSAL_GRACE);
                 }
                 continue;
             }
@@ -421,8 +432,28 @@ mod tests {
             // A TCP session wins the free slot. A refusal must not start a
             // fresh idle interval on a carrier that cannot serve the request.
             let tcp = governor.try_acquire(AdmissionKind::Connection).unwrap();
-            let (mut incoming, _reply) = client.open_bi().await.unwrap();
+            let (mut incoming, mut reply) = client.open_bi().await.unwrap();
             incoming.write_all(b"H").await.unwrap();
+            assert!(matches!(
+                reply.read(&mut [0]).await,
+                Err(quinn::ReadError::Reset(_))
+            ));
+            // Keep attempting streams. A sliding deadline would never expire.
+            let attempts = async {
+                loop {
+                    time::sleep(REFUSAL_GRACE / 4).await;
+                    let Ok((mut request, _response)) = client.open_bi().await else {
+                        break;
+                    };
+                    if request.write_all(b"H").await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = attempts => {}
+                _ = client.closed() => {}
+            }
             client.closed().await;
             assert_eq!(governor.in_flight(AdmissionKind::Connection), 1);
             assert_eq!(governor.in_flight(AdmissionKind::PreAuthIdle), 0);

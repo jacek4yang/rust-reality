@@ -231,8 +231,10 @@ Each LANDING QUIC connection uses one connection slot. Each application
 stream uses another. The listener admits a new QUIC connection only when
 at least one slot will remain for traffic. A connection ceiling of one
 therefore leaves only TCP available for new sessions. If other traffic
-takes that slot before the first stream arrives, the idle connection
-closes when admission fails. Existing active streams keep their slots.
+takes that slot, LANDING resets the refused stream. An idle connection
+can be reused if capacity returns within one second and before the
+original idle deadline. More refusals cannot extend this interval.
+Existing active streams keep their slots.
 
 1. Choose a dedicated UDP port from 1 to 65535. It must differ from the
    effective XUDP port on both ends. If `udpPort` is omitted, XUDP uses

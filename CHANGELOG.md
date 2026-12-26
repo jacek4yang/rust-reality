@@ -5,7 +5,8 @@ All notable user-facing changes to this project are documented in this file.
 ## [Unreleased]
 
 - Keep a session slot available when admitting a Handoff QUIC connection.
-  Idle connections release their slots if stream admission fails.
+  Reset only the refused stream. An idle connection has at most one
+  second to accept a new session after a refusal.
 - Count distinct native Handoff UDP listeners in the descriptor reserve.
   Start warm connections only after all binds succeed and release them
   when supervision is cancelled. Stop UDP listeners on shutdown channel loss.

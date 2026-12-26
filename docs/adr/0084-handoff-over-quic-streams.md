@@ -128,9 +128,12 @@ credit. LINE retains TCP as a separate option when stream slots fill.
 A carrier with no room for its first stream can starve both transports.
 Claim its connection slot against the effective ceiling minus one in the
 same atomic acquisition. The remaining slot is available to all sessions.
-If an idle carrier then cannot admit a session, retire it immediately.
-Repeated refusals must never renew its idle lifetime. An active carrier
-continues to serve its admitted streams.
+Closing the carrier on a single refusal can discard the reset and prevent
+a later stream from using recovered capacity. Reset only the denied stream.
+An idle carrier retains at most one second of its existing idle allowance
+after a refusal. Further refusals cannot extend that deadline. After an
+admitted session completes, the usual idle interval starts when the last
+active stream exits. An active carrier continues serving admitted streams.
 
 Use BBR with bounded reordering tolerance. Short loss detection thresholds
 can retransmit much of an already delivered window on reordered paths.
