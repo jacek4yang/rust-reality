@@ -179,6 +179,17 @@ previous stream drains. Each further large completion renews that preference.
 A smaller completion for that destination clears it. The bounded history
 can evict a preference early. Other users keep their own routing history.
 
+For repeated transfers, LINE compares completion times in the same
+direction when sizes differ by at most 25% of the reference. It skips a
+comparison if the reference finished in the second half of the current
+transfer. If QUIC takes longer than a recent TCP transfer by more than
+both 50 ms and half the TCP time, LINE favors healthy TCP for five seconds.
+A faster comparable QUIC completion can end the wait early. After 30
+seconds without a new TCP sample, LINE uses the latest QUIC completion
+as a reference. If the next comparable transfer takes more than twice
+as long and adds over 250 ms, LINE gives TCP another chance. These
+measurements use real sessions and send no extra test payload.
+
 When a healthy TCP pool temporarily runs out and can grow, new short
 requests still count towards TCP demand. Without a usable reserve or
 room to grow, the second cold request in eight seconds starts a background
@@ -208,6 +219,16 @@ pool for new requests before waiting on another QUIC check. After one
 second of silence, new demand can also trigger one empty QUIC probe
 without delaying TCP. Another such probe requires ACK progress.
 A later transfer must still pass its own delivery check.
+
+A stalled download can also trigger recovery without a new request.
+After at least 128 more QUIC STREAM frames, LINE may send up to ten
+empty unidirectional streams on the same connection. This requires
+silence for at least 500 ms and three RTTs, spare stream capacity and
+no resource pressure. Attempts are at least 500 ms apart and stop on
+ACK progress or when the connection goes idle. This can help QUIC
+resume after a short interruption. It cannot move a live stream to TCP
+or extend its deadline.
+
 During setup, stream exhaustion, missing ACK progress or a loss cooldown,
 new sessions take TCP immediately. When a new low or rising RTT reveals
 severe jitter relative to TCP, LINE can favor TCP for ten seconds.

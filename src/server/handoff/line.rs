@@ -183,18 +183,24 @@ impl HandoffLine {
     pub(crate) fn relay_completed(
         &self,
         budget: &FdBudget,
-        key: Option<u64>,
+        workload: Option<(u64, Instant)>,
+        quic: bool,
         uplink: u64,
         downlink: u64,
     ) {
-        if let (Some(pool), Some(key)) = (&self.quic, key) {
+        if let (Some(pool), Some((key, started))) = (&self.quic, workload) {
             pool.relay_completed(
                 &self.address,
                 &self.connector,
                 budget,
                 self.connect_timeout,
                 key,
-                uplink.max(downlink) >= 128 * 1024,
+                super::quic::Transfer {
+                    quic,
+                    elapsed: started.elapsed(),
+                    uplink,
+                    downlink,
+                },
             );
         }
     }
@@ -210,11 +216,11 @@ impl HandoffLine {
         fd_budget: &FdBudget,
         state: &ContinuationState,
         client_random: [u8; 32],
-    ) -> Result<(HandoffCarrier, Option<u64>), HandoffLineError> {
+    ) -> Result<(HandoffCarrier, Option<(u64, Instant)>), HandoffLineError> {
         let mut workload = None;
         if let Some(quic) = &self.quic {
             let key = quic.workload(state.inbound_tag(), state.user_id(), state.destination());
-            workload = Some(key);
+            let started = Instant::now();
             let tcp = self
                 .pool
                 .as_ref()
@@ -238,7 +244,7 @@ impl HandoffLine {
                 match write_all_counted_before(stream.sender(), &message, deadline).await {
                     Ok(committed) => {
                         committed.commit_transport_ownership();
-                        return Ok((HandoffCarrier::Quic(stream), workload));
+                        return Ok((HandoffCarrier::Quic(stream), Some((key, started))));
                     }
                     Err(failure) => {
                         // Only this error proves HND1 was never completely
@@ -246,13 +252,16 @@ impl HandoffLine {
                         // a cold TCP socket. Never chain a third attempt.
                         let _discarded = failure.progress().bytes_discarded();
                         drop(stream);
+                        let cold = Some((key, Instant::now()));
                         return self
                             .transfer_cold(fd_budget, state, client_random)
                             .await
-                            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), workload));
+                            .map(|(tcp, permit)| (HandoffCarrier::Tcp(tcp, permit), cold));
                     }
                 }
             }
+            // Do not charge the TCP control for a failed QUIC attempt.
+            workload = Some((key, Instant::now()));
         }
         self.transfer(fd_budget, state, client_random)
             .await

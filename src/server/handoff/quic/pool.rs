@@ -24,12 +24,15 @@ use crate::{
     transport::{FdBudget, FdPressure, QuicStream, UNITS_OUTBOUND_SOCKET},
 };
 
-use super::{STREAMS, socket, tls};
+use super::{STREAMS, Transfer, socket, tls};
 
 // Sample the authenticated ACK counter in the existing connection driver.
 // A later checkout must never date an old ACK to the instant it was requested.
 const SAMPLE: Duration = Duration::from_millis(125);
 const IDLE_SAMPLE: Duration = Duration::from_millis(500);
+const RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
+const RECOVERY_FRAMES: u64 = 128;
+const RECOVERY_PROBES: u8 = 10;
 const PROBE_LIMIT: Duration = Duration::from_millis(350);
 const BURST: Duration = Duration::from_secs(8);
 const BULK_QUIET: Duration = Duration::from_secs(30);
@@ -70,6 +73,9 @@ struct Bulk {
     key: u64,
     completed: Instant,
     remaining: u8,
+    latest: Transfer,
+    tcp: Option<(Instant, Transfer)>,
+    prefer_tcp_until: Option<Instant>,
 }
 
 impl Demand {
@@ -83,19 +89,54 @@ impl Demand {
         &mut self.transfers[key as usize % STREAMS as usize]
     }
 
-    fn completed(&mut self, key: u64, bulk: bool, now: Instant) {
+    fn completed(&mut self, key: u64, sample: Transfer, now: Instant) {
+        let bulk = sample.bulk();
         if bulk {
             self.last_bulk = Some(now);
         }
         let slot = self.slot(key);
         if bulk {
-            let repeated = slot.is_some_and(|last| {
-                last.key == key && now.duration_since(last.completed) < BULK_QUIET
-            });
+            let history = slot
+                .filter(|last| last.key == key && now.duration_since(last.completed) < BULK_QUIET);
+            let tcp = history
+                .and_then(|last| last.tcp)
+                .filter(|(at, _)| now.duration_since(*at) < BULK_QUIET);
+            let reference = tcp.or_else(|| history.map(|last| (last.completed, last.latest)));
+            // Fast ACKs say little about downstream capacity. A fresh TCP
+            // transfer is a better control than a previous QUIC transfer.
+            let mut prefer_tcp_until = history.and_then(|last| last.prefer_tcp_until);
+            let mut remaining = if history.is_some() { 2 } else { 0 };
+            if sample.quic
+                && let Some((at, prior)) = reference
+                // Exclude completions in the latter half of this transfer.
+                // Parallel downloads can contend for the same bandwidth.
+                && now.duration_since(at) >= sample.elapsed / 2
+                && sample.comparable_to(prior)
+            {
+                let extra = sample.elapsed.saturating_sub(prior.elapsed);
+                if prior.quic {
+                    // After a long QUIC run there is no TCP measurement.
+                    // A sharp slowdown earns a TCP trial, not a cooldown.
+                    if extra > prior.elapsed.max(Duration::from_millis(250)) {
+                        remaining = 0;
+                    }
+                } else {
+                    // A fast overlapping completion can lift the penalty.
+                    let slower = extra > (prior.elapsed / 2).max(Duration::from_millis(50));
+                    prefer_tcp_until = slower.then_some(now + BACKOFF);
+                }
+            }
             *slot = Some(Bulk {
                 key,
                 completed: now,
-                remaining: if repeated { 2 } else { 0 },
+                remaining,
+                latest: sample,
+                tcp: if sample.quic {
+                    tcp
+                } else {
+                    Some((now, sample))
+                },
+                prefer_tcp_until,
             });
         } else if slot.is_some_and(|last| last.key == key) {
             *slot = None;
@@ -111,6 +152,7 @@ impl Demand {
         };
         if last.key != key
             || now.duration_since(last.completed) >= BULK_QUIET
+            || last.prefer_tcp_until.is_some_and(|until| now < until)
             || last.remaining == 0
         {
             return false;
@@ -135,6 +177,64 @@ struct Session {
     delivered: Arc<AtomicU64>,
     last_use: Instant,
     health: Health,
+    recovery: Recovery,
+}
+
+impl Session {
+    fn probe_recovery(&mut self, stats: &ConnectionStats, now: Instant) {
+        if self.recovery.due(stats, now.duration_since(self.health.last_rx.1), now)
+            && let Ok(_permit) = self.slots.try_acquire()
+            // The last application stream may have drained since the idle check.
+            && self.slots.available_permits() < STREAMS as usize - 1
+            && let Some(Ok(mut probe)) = self.connection.open_uni().now_or_never()
+            && probe.finish().is_ok()
+        {
+            self.recovery.sent(now, stats.frame_rx.acks);
+            self.health.opened(now, stats.frame_rx.acks);
+        }
+    }
+}
+
+// Recovery FINs only solicit packets from the existing authenticated
+// connection. They neither grant a checkout nor move any application data.
+#[derive(Default)]
+struct Recovery {
+    stream_mark: u64,
+    probes: u8,
+    last: Option<(Instant, u64)>,
+}
+
+impl Recovery {
+    fn reset(&mut self, streams: u64) {
+        *self = Self {
+            stream_mark: streams,
+            ..Self::default()
+        };
+    }
+
+    fn due(&mut self, stats: &ConnectionStats, silence: Duration, now: Instant) -> bool {
+        // Count authenticated STREAM frames, not arbitrary UDP bytes.
+        // Control frames and probes cannot replenish this allowance.
+        if stats.frame_rx.stream.saturating_sub(self.stream_mark) >= RECOVERY_FRAMES {
+            self.stream_mark = stats.frame_rx.stream;
+            self.probes = RECOVERY_PROBES;
+            self.last = None;
+        }
+        if let Some((when, acks)) = self.last {
+            if stats.frame_rx.acks > acks {
+                self.probes = 0;
+            }
+            if now.duration_since(when) < RECOVERY_INTERVAL {
+                return false;
+            }
+        }
+        self.probes > 0 && silence >= RECOVERY_INTERVAL.max(stats.path.rtt * 3)
+    }
+
+    fn sent(&mut self, now: Instant, acks: u64) {
+        self.probes -= 1;
+        self.last = Some((now, acks));
+    }
 }
 
 /// Cumulative counter deltas avoid penalizing a recovered path forever.
@@ -176,8 +276,14 @@ impl Health {
     }
 
     fn observe(&mut self, stats: &ConnectionStats, now: Instant) {
+        self.observe_sample(stats, now, now);
+    }
+
+    fn observe_sample(&mut self, stats: &ConnectionStats, now: Instant, received_at: Instant) {
+        // A late sample must neither refresh an old ACK nor count a
+        // just-observed packet as time spent waiting for recovery.
         if self.last_rx.0 != stats.udp_rx.bytes {
-            self.last_rx = (stats.udp_rx.bytes, now);
+            self.last_rx = (stats.udp_rx.bytes, received_at);
         }
         let path = &stats.path;
         if stats.frame_rx.acks > self.acknowledgements {
@@ -416,6 +522,9 @@ impl Pool {
             if quiet && !health.can_probe_silent_stream(now, stats.frame_rx.acks) {
                 return None;
             }
+            if session.slots.available_permits() == STREAMS as usize {
+                session.recovery.reset(stats.frame_rx.stream);
+            }
             let permit = session.slots.clone().try_acquire_owned().ok()?;
             let mut probe = conn.open_uni().now_or_never()?.ok()?;
             probe.finish().ok()?;
@@ -470,14 +579,15 @@ impl Pool {
         budget: &FdBudget,
         timeout: Duration,
         key: u64,
-        bulk: bool,
+        sample: Transfer,
     ) {
+        let bulk = sample.bulk();
         let mut state = self.lock();
         if state.retired || (bulk && !self.allowed(budget)) {
             return;
         }
         let now = Instant::now();
-        state.demand.completed(key, bulk, now);
+        state.demand.completed(key, sample, now);
         if bulk {
             self.dial(&mut state, address, connector, budget, timeout, now);
         }
@@ -562,6 +672,7 @@ impl Pool {
             }
             state.session = Some(Session {
                 health: Health::new(&connection.stats(), now),
+                recovery: Recovery::default(),
                 connection: connection.clone(),
                 slots: Arc::new(Semaphore::new(STREAMS as usize)),
                 delivered: Arc::default(),
@@ -601,10 +712,14 @@ impl Pool {
                 return;
             }
             let stats = connection.stats();
-            session.health.observe(&stats, now.min(check));
+            session.health.observe_sample(&stats, now.min(check), now);
             if idle {
+                session.recovery.reset(stats.frame_rx.stream);
                 let delivered = session.delivered.swap(0, Ordering::Relaxed);
                 session.health.drained(stats.udp_rx.bytes, delivered, now);
+            }
+            if !idle && pool.allowed(budget) {
+                session.probe_recovery(&stats, now);
             }
             check = now + if idle { IDLE_SAMPLE } else { SAMPLE };
         }

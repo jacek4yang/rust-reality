@@ -145,6 +145,7 @@ impl VisionHandler {
         line.relay_completed(
             self.relay.fd_budget(),
             workload,
+            matches!(handoff, HandoffCompletion::Quic(_)),
             outcome.inbound_to_outbound(),
             outcome.outbound_to_inbound(),
         );

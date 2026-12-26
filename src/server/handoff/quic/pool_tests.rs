@@ -1,5 +1,16 @@
 use super::*;
 
+const DOWNLOAD: Transfer = Transfer {
+    quic: false,
+    uplink: 100,
+    downlink: 1024 * 1024,
+    elapsed: Duration::from_millis(750),
+};
+const SMALL: Transfer = Transfer {
+    downlink: 256,
+    ..DOWNLOAD
+};
+
 #[test]
 fn a_stale_ack_high_delay_and_loss_each_prefer_tcp_and_can_recover() {
     let start = Instant::now();
@@ -57,7 +68,7 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
         let pressure = budget.try_acquire(15).unwrap();
         assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
-        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
         assert!(pool.lock().task.is_none());
         drop(pressure);
         assert!(checkout().await.is_none());
@@ -68,7 +79,7 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
             tokio::task::yield_now().await;
         }
         assert_eq!(budget.in_use(), 2);
-        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
         let mut streams: Vec<_> = futures_util::future::join_all((0..STREAMS).map(|_| checkout()))
             .await
             .into_iter()
@@ -77,7 +88,7 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
         assert!(checkout().await.is_none());
         assert_eq!(budget.in_use(), 2);
         pool.retire();
-        pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+        pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
         assert!(pool.lock().task.is_none());
         assert!(checkout().await.is_none());
         streams[0].sender().write_all(b"active").await.unwrap();
@@ -112,7 +123,7 @@ async fn unavailable_udp_never_blocks_checkout_or_spawns_parallel_dials() {
     .await
     .unwrap();
     assert!(checkout().await.is_none());
-    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
     let state = pool.lock();
     assert_eq!(state.failures, 1);
     assert!(state.task.is_none());
@@ -291,7 +302,7 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
         assert!(checkout().await.is_none());
     }
     assert!(pool.lock().task.is_none());
-    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
     let peer = time::timeout(timeout, async {
         let peer = server.accept().await.unwrap().await.unwrap();
         while pool.lock().session.is_none() {
@@ -310,7 +321,7 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
     assert!(matches!(checkout().now_or_never(), Some(None)));
     assert!(peer.accept_uni().now_or_never().is_none());
     // The first poll queues just a FIN, before the peer task can run.
-    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     assert_eq!(slots.available_permits(), STREAMS as usize - 1);
@@ -322,14 +333,14 @@ async fn available_tcp_skips_small_dials_and_unconfirmed_probes_never_open_trans
         .unwrap();
     assert!(empty.read_to_end(0).await.unwrap().is_empty());
 
-    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     let pressure = budget.try_acquire(13).unwrap();
     assert!(pending.await.is_none());
     drop(pressure);
     assert_eq!(slots.available_permits(), STREAMS as usize);
-    pool.relay_completed(&host, &connector, &budget, timeout, 0, true);
+    pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
     let mut pending = Box::pin(checkout());
     assert!(pending.as_mut().now_or_never().is_none());
     pool.retire();
@@ -395,30 +406,30 @@ fn repeated_bulk_allows_one_overlap_only_for_the_same_target() {
     let a = 1;
     let b = 2;
     let collision = a + u64::from(STREAMS);
-    demand.completed(a, true, now);
+    demand.completed(a, DOWNLOAD, now);
     assert!(!demand.take_preference(a, now));
-    demand.completed(a, true, now);
+    demand.completed(a, DOWNLOAD, now);
     assert!(!demand.take_preference(b, now));
     assert!(!demand.take_preference(collision, now));
-    demand.completed(collision, false, now);
+    demand.completed(collision, SMALL, now);
     assert!(demand.take_preference(a, now));
     assert!(demand.take_preference(a, now));
     assert!(!demand.take_preference(a, now));
-    demand.completed(a, true, now);
-    demand.completed(b, true, now);
-    demand.completed(b, true, now);
-    demand.completed(a, false, now);
+    demand.completed(a, DOWNLOAD, now);
+    demand.completed(b, DOWNLOAD, now);
+    demand.completed(b, DOWNLOAD, now);
+    demand.completed(a, SMALL, now);
     assert!(!demand.take_preference(a, now));
     assert!(demand.take_preference(b, now));
 
-    demand.completed(a, true, now);
-    demand.completed(a, true, now);
-    demand.completed(collision, true, now);
+    demand.completed(a, DOWNLOAD, now);
+    demand.completed(a, DOWNLOAD, now);
+    demand.completed(collision, DOWNLOAD, now);
     assert!(!demand.take_preference(a, now));
     assert!(!demand.take_preference(collision, now));
-    demand.completed(collision, true, now);
+    demand.completed(collision, DOWNLOAD, now);
     assert!(!demand.take_preference(collision, now + BULK_QUIET));
-    demand.completed(collision, true, now + BULK_QUIET);
+    demand.completed(collision, DOWNLOAD, now + BULK_QUIET);
     assert!(!demand.take_preference(collision, now + BULK_QUIET));
 }
 
@@ -448,8 +459,8 @@ fn bulk_history_is_scoped_to_inbound_user_and_destination() {
     let key = pool.workload("in", &[1; 16], &first);
     let now = Instant::now();
     let mut demand = Demand::default();
-    demand.completed(key, true, now);
-    demand.completed(key, true, now);
+    demand.completed(key, DOWNLOAD, now);
+    demand.completed(key, DOWNLOAD, now);
     for other in [
         pool.workload("other", &[1; 16], &first),
         pool.workload("in", &[2; 16], &first),
@@ -457,7 +468,7 @@ fn bulk_history_is_scoped_to_inbound_user_and_destination() {
         pool.workload("in", &[1; 16], &target("a.example", 80)),
     ] {
         assert!(!demand.take_preference(other, now));
-        demand.completed(other, false, now);
+        demand.completed(other, SMALL, now);
     }
     assert!(demand.take_preference(pool.workload("in", &[1; 16], &first), now));
 }
@@ -503,8 +514,8 @@ async fn recovery_fin_is_empty_immediate_and_never_shared_with_a_transfer() {
     let slots = {
         let mut state = pool.lock();
         let now = Instant::now();
-        state.demand.completed(7, true, now);
-        state.demand.completed(7, true, now);
+        state.demand.completed(7, DOWNLOAD, now);
+        state.demand.completed(7, DOWNLOAD, now);
         let session = state.session.as_mut().unwrap();
         session.health.last_rx.1 = now - Duration::from_secs(1);
         session.slots.clone()
@@ -516,8 +527,8 @@ async fn recovery_fin_is_empty_immediate_and_never_shared_with_a_transfer() {
         let mut state = pool.lock();
         assert!(state.session.as_ref().unwrap().health.pending.is_none());
         let now = Instant::now();
-        state.demand.completed(0, true, now);
-        state.demand.completed(0, true, now);
+        state.demand.completed(0, DOWNLOAD, now);
+        state.demand.completed(0, DOWNLOAD, now);
     }
     // Neither checkout yields to the peer. Only one FIN can be in flight.
     for _ in 0..2 {
@@ -530,7 +541,7 @@ async fn recovery_fin_is_empty_immediate_and_never_shared_with_a_transfer() {
         .unwrap();
     assert!(fin.read_to_end(0).await.unwrap().is_empty());
     drop(active);
-    pool.lock().demand.completed(0, true, Instant::now());
+    pool.lock().demand.completed(0, DOWNLOAD, Instant::now());
     // Even after delivery the next checkout has to wait for its own FIN.
     let mut next = Box::pin(checkout());
     assert!(next.as_mut().now_or_never().is_none());
@@ -558,4 +569,321 @@ fn bounded_fin_wait_uses_the_faster_path_only_with_a_healthy_tcp_pool() {
         health.probe_limit(ms(300), Some(ms(300)), true),
         PROBE_LIMIT
     );
+}
+
+#[test]
+fn a_slow_matched_download_yields_to_tcp_without_extending_the_hold_on_tcp() {
+    let start = Instant::now();
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    let mut demand = Demand::default();
+    demand.completed(1, DOWNLOAD, start - slow.elapsed);
+    demand.completed(1, slow, start);
+    demand.completed(2, DOWNLOAD, start);
+    demand.completed(2, DOWNLOAD, start);
+    assert!(demand.take_preference(2, start));
+    assert!(!demand.take_preference(1, start));
+    demand.completed(1, DOWNLOAD, start + BACKOFF - SAMPLE);
+    assert!(!demand.take_preference(1, start + BACKOFF - SAMPLE));
+    assert!(demand.take_preference(1, start + BACKOFF));
+    assert!(demand.take_preference(1, start + BACKOFF));
+    assert!(!demand.take_preference(1, start + BACKOFF));
+}
+
+#[test]
+fn compare_only_the_same_direction_and_similar_size_with_a_fresh_tcp_result() {
+    let start = Instant::now();
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    let upload = Transfer {
+        uplink: DOWNLOAD.downlink,
+        downlink: DOWNLOAD.uplink,
+        ..slow
+    };
+    for other in [
+        upload,
+        Transfer {
+            downlink: DOWNLOAD.downlink * 2,
+            ..slow
+        },
+        Transfer {
+            elapsed: Duration::from_millis(1125),
+            ..slow
+        },
+        Transfer {
+            quic: false,
+            ..slow
+        },
+    ] {
+        let mut demand = Demand::default();
+        demand.completed(1, DOWNLOAD, start);
+        demand.completed(1, other, start + slow.elapsed);
+        assert!(demand.take_preference(1, start + slow.elapsed));
+    }
+    let mut demand = Demand::default();
+    demand.completed(1, DOWNLOAD, start);
+    demand.completed(
+        1,
+        Transfer {
+            quic: true,
+            elapsed: Duration::from_millis(1100),
+            ..DOWNLOAD
+        },
+        start + SAMPLE,
+    );
+    demand.completed(1, slow, start + BULK_QUIET);
+    assert!(demand.take_preference(1, start + BULK_QUIET));
+    demand.completed(
+        1,
+        Transfer {
+            quic: false,
+            ..upload
+        },
+        start + BULK_QUIET,
+    );
+    demand.completed(
+        1,
+        Transfer {
+            elapsed: Duration::from_secs(4),
+            ..upload
+        },
+        start + BULK_QUIET + Duration::from_secs(4),
+    );
+    assert!(!demand.take_preference(1, start + BULK_QUIET + Duration::from_secs(4)));
+}
+
+#[test]
+fn a_collision_or_small_response_cannot_transfer_a_rate_penalty() {
+    let now = Instant::now();
+    let mut demand = Demand::default();
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    for next in [1, 1 + u64::from(STREAMS)] {
+        demand.completed(1, DOWNLOAD, now - slow.elapsed);
+        demand.completed(1, slow, now);
+        assert!(!demand.take_preference(1, now));
+        if next == 1 {
+            demand.completed(1, SMALL, now);
+        }
+        demand.completed(next, DOWNLOAD, now);
+        demand.completed(next, DOWNLOAD, now);
+        assert!(demand.take_preference(next, now));
+    }
+}
+
+#[test]
+fn a_fast_overlapping_transfer_can_end_only_its_own_slowdown() {
+    let now = Instant::now();
+    let mut demand = Demand::default();
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    for key in [5, 6] {
+        demand.completed(key, DOWNLOAD, now - slow.elapsed);
+        demand.completed(key, slow, now);
+    }
+    demand.completed(
+        5,
+        Transfer {
+            quic: true,
+            downlink: DOWNLOAD.downlink * 8,
+            ..DOWNLOAD
+        },
+        now,
+    );
+    assert!(!demand.take_preference(5, now));
+    demand.completed(
+        5,
+        Transfer {
+            quic: true,
+            ..DOWNLOAD
+        },
+        now + SAMPLE,
+    );
+    assert!(demand.take_preference(5, now + SAMPLE));
+    assert!(!demand.take_preference(6, now + SAMPLE));
+}
+
+#[test]
+fn recovery_is_bounded_by_stream_activity_rtt_spacing_and_ack_progress() {
+    let start = Instant::now();
+    let mut stats = ConnectionStats::default();
+    let mut recovery = Recovery::default();
+    let silence = Duration::from_secs(1);
+    stats.frame_rx.stream = 127;
+    stats.udp_rx.bytes = 1_000_000;
+    assert!(!recovery.due(&stats, silence, start));
+    stats.frame_rx.stream += 1;
+    stats.path.rtt = Duration::from_millis(250);
+    assert!(!recovery.due(&stats, Duration::from_millis(749), start));
+    assert!(recovery.due(&stats, Duration::from_millis(750), start));
+    recovery.sent(start, 0);
+    assert!(!recovery.due(
+        &stats,
+        silence,
+        start + RECOVERY_INTERVAL - Duration::from_nanos(1)
+    ));
+    assert!(recovery.due(&stats, silence, start + RECOVERY_INTERVAL));
+    stats.frame_rx.acks += 1;
+    assert!(!recovery.due(&stats, silence, start + RECOVERY_INTERVAL));
+    stats.frame_rx.ping += 1;
+    stats.udp_rx.bytes += 1_000_000;
+    assert!(!recovery.due(&stats, silence, start + silence));
+    stats.frame_rx.stream += 128;
+    let mut now = start + silence;
+    for _ in 0..10 {
+        assert!(recovery.due(&stats, silence, now));
+        recovery.sent(now, stats.frame_rx.acks);
+        now += RECOVERY_INTERVAL;
+    }
+    assert!(!recovery.due(&stats, silence, now));
+    stats.frame_rx.stream += 128;
+    assert!(recovery.due(&stats, silence, now));
+    recovery.reset(stats.frame_rx.stream);
+    assert!(!recovery.due(&stats, silence, now + silence));
+}
+
+#[test]
+fn a_slowdown_after_a_long_quic_run_earns_a_tcp_trial_without_periodic_sampling() {
+    let start = Instant::now();
+    let quic = Transfer {
+        quic: true,
+        elapsed: Duration::from_millis(200),
+        ..DOWNLOAD
+    };
+    let mut demand = Demand::default();
+    demand.completed(1, DOWNLOAD, start);
+    for i in 1..=5 {
+        let at = start + Duration::from_secs(i * 10);
+        demand.completed(1, quic, at);
+        assert!(demand.take_preference(1, at));
+    }
+    let now = start + Duration::from_secs(51);
+    demand.completed(
+        1,
+        Transfer {
+            elapsed: Duration::from_millis(451),
+            ..quic
+        },
+        now,
+    );
+    assert!(!demand.take_preference(1, now));
+    demand.completed(1, DOWNLOAD, now + SAMPLE);
+    assert!(demand.take_preference(1, now + SAMPLE));
+    demand.completed(
+        1,
+        Transfer {
+            elapsed: Duration::from_secs(2),
+            ..quic
+        },
+        now + SAMPLE + Duration::from_secs(2),
+    );
+    assert!(!demand.take_preference(1, now + SAMPLE + Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn recovery_requires_activity_and_spare_credit_and_only_sends_an_empty_fin() {
+    let (connection, peer) = super::super::test_pair().await;
+    let mut stats = connection.stats();
+    let start = Instant::now();
+    let slots = Arc::new(Semaphore::new(STREAMS as usize));
+    let mut session = Session {
+        health: Health::new(&stats, start),
+        recovery: Recovery::default(),
+        connection,
+        slots: slots.clone(),
+        delivered: Arc::default(),
+        last_use: start,
+    };
+    session.health.opened(start, stats.frame_rx.acks);
+    stats.frame_rx.stream += RECOVERY_FRAMES;
+    let now = start + RECOVERY_INTERVAL.max(stats.path.rtt * 3);
+    session.probe_recovery(&stats, now);
+    assert!(session.recovery.last.is_none());
+    let active = slots.try_acquire().unwrap();
+    let rest = slots.try_acquire_many(STREAMS - 1).unwrap();
+    session.probe_recovery(&stats, now);
+    assert!(session.recovery.last.is_none());
+    drop(rest);
+    session.probe_recovery(&stats, now);
+    assert_eq!(session.recovery.probes, RECOVERY_PROBES - 1);
+    assert_eq!(session.health.pending, Some((start, stats.frame_rx.acks)));
+    assert_eq!(slots.available_permits(), STREAMS as usize - 1);
+    time::timeout(Duration::from_secs(3), async {
+        let mut stream = peer.accept_uni().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+    assert!(peer.accept_bi().now_or_never().is_none());
+    assert!(peer.accept_uni().now_or_never().is_none());
+    drop(active);
+}
+
+#[test]
+fn a_concurrent_tcp_completion_is_not_an_independent_speed_sample() {
+    let now = Instant::now();
+    let busy = Transfer {
+        quic: true,
+        elapsed: Duration::from_millis(1142),
+        ..DOWNLOAD
+    };
+    for (gap_ms, expected) in [(0, true), (380, true), (570, true), (571, false)] {
+        let mut demand = Demand::default();
+        demand.completed(1, DOWNLOAD, now - Duration::from_millis(gap_ms));
+        demand.completed(1, busy, now);
+        assert_eq!(demand.take_preference(1, now), expected);
+    }
+}
+
+#[test]
+fn a_slow_transfer_that_crosses_tcp_expiry_still_has_a_recent_quic_reference() {
+    let now = Instant::now();
+    let mut demand = Demand::default();
+    demand.completed(1, DOWNLOAD, now);
+    let fast = Transfer {
+        quic: true,
+        elapsed: Duration::from_millis(200),
+        ..DOWNLOAD
+    };
+    demand.completed(1, fast, now + Duration::from_secs(29));
+    let at = now + Duration::from_secs(31);
+    demand.completed(
+        1,
+        Transfer {
+            elapsed: Duration::from_secs(2),
+            ..fast
+        },
+        at,
+    );
+    assert!(!demand.take_preference(1, at));
+    demand.completed(1, DOWNLOAD, at + DOWNLOAD.elapsed);
+    assert!(demand.take_preference(1, at + DOWNLOAD.elapsed));
+}
+
+#[test]
+fn a_delayed_sampler_cannot_backdate_reception_or_refresh_an_old_ack() {
+    let mut stats = ConnectionStats::default();
+    let start = Instant::now();
+    let mut health = Health::new(&stats, start);
+    let mut recovery = Recovery::default();
+    let now = start + Duration::from_secs(2);
+    stats.udp_rx.bytes += 200_000;
+    stats.frame_rx.stream += RECOVERY_FRAMES;
+    stats.frame_rx.acks += 1;
+    health.observe_sample(&stats, start + SAMPLE, now);
+    assert_eq!(health.observed, start + SAMPLE);
+    assert!(!recovery.due(&stats, now.duration_since(health.last_rx.1), now));
+    assert_eq!(health.last_rx.1, now);
 }

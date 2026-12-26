@@ -12,6 +12,27 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use crate::transport::FdPermit;
 use quinn::{Endpoint, TransportConfig, VarInt};
 
+#[derive(Clone, Copy)]
+pub(super) struct Transfer {
+    pub(super) quic: bool,
+    pub(super) elapsed: Duration,
+    pub(super) uplink: u64,
+    pub(super) downlink: u64,
+}
+
+impl Transfer {
+    fn bulk(self) -> bool {
+        self.uplink.max(self.downlink) >= 128 * 1024
+    }
+
+    fn comparable_to(self, prior: Self) -> bool {
+        let bytes = self.uplink.max(self.downlink);
+        let reference = prior.uplink.max(prior.downlink);
+        (self.downlink > self.uplink) == (prior.downlink > prior.uplink)
+            && bytes.abs_diff(reference) <= reference / 4
+    }
+}
+
 pub(crate) const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const STREAMS: u32 = 32;
 
