@@ -134,3 +134,4 @@ of the law is what it is.
 | [0091](0091-limit-unsent-handoff-download-data.md) | Limit unsent Handoff download data | Accepted |
 | [0092](0092-stagger-accounted-tcp-candidates.md) | Stagger accounted TCP candidates | Accepted |
 | [0093](0093-preserve-active-handoff-cooldowns.md) | Preserve active Handoff cooldowns across small responses | Accepted |
+| [0094](0094-refresh-a-recent-handoff-burst-once.md) | Refresh a recent Handoff burst once | Accepted |

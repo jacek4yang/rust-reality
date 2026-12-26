@@ -38,6 +38,8 @@ const ADAPT_INTERVAL: Duration = Duration::from_millis(100);
 // A small initial request can precede a fan-out by several round trips.
 // This ceiling only limits how long already-paid-for surplus may linger.
 const STARTUP_FOLLOW_UP: Duration = Duration::from_secs(1);
+// Leave room for a replacement dial before a ten-second idle probe.
+const REVISIT: Duration = Duration::from_secs(8);
 const QUIET_RECHECK: Duration = Duration::from_secs(30);
 const BASE_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -238,6 +240,8 @@ enum Startup {
 }
 
 struct PoolState {
+    // A real Handoff burst can request one refresh. Other pools opt out.
+    revisit: Option<u32>,
     startup: Startup,
     ready: VecDeque<ReadySocket>,
     connecting: u32,
@@ -321,14 +325,42 @@ impl PoolState {
             .min(limit)
     }
 
-    // Only the steady reserve merits overlapping a dial with a live socket.
-    // Leave excess burst capacity to normal expiry and shrink.
-    fn reserve(&self, policy: PoolPolicy) -> impl Iterator<Item = &ReadySocket> {
-        self.ready.iter().rev().take(policy.min_ready as usize)
+    fn renewal_deadlines(&self, policy: PoolPolicy) -> impl Iterator<Item = Instant> {
+        // A slow private hop may spend two extra flights sending the first
+        // response on an aged socket. Refresh at most one observed burst.
+        let revisit = if policy.min_ready > 0
+            && policy.lifetime > REVISIT
+            && self.connect_latency_ewma_ms >= (ADAPT_INTERVAL / 2).as_secs_f64() * 1_000.0
+        {
+            self.revisit.unwrap_or_default().min(self.target_ready)
+        } else {
+            0
+        };
+        let at = self.last_demand + REVISIT;
+        let admission_cutoff = at + policy.lifetime;
+        self.ready
+            .iter()
+            .rev()
+            .take(policy.min_ready.max(revisit) as usize)
+            .enumerate()
+            .filter_map(move |(i, s)| {
+                // Admission sets expiry from a fixed lifetime. Replacements
+                // admitted after this deadline cannot renew themselves.
+                let normal = (i < policy.min_ready as usize).then_some(s.renew_at);
+                if i < revisit as usize && s.expires_at < admission_cutoff {
+                    Some(normal.map_or(at, |due| due.min(at)))
+                } else {
+                    normal
+                }
+            })
     }
 
     fn due_for_renewal(&self, policy: PoolPolicy, now: Instant) -> u32 {
-        saturating_u32(self.reserve(policy).filter(|s| s.renew_at <= now).count())
+        saturating_u32(
+            self.renewal_deadlines(policy)
+                .filter(|&due| due <= now)
+                .count(),
+        )
     }
 }
 
@@ -462,6 +494,7 @@ impl AdaptiveTcpPool {
                 policy,
                 lifecycle: AtomicU8::new(LIFECYCLE_CREATED),
                 state: Mutex::new(PoolState {
+                    revisit: None,
                     startup: Startup::Off,
                     ready: VecDeque::new(),
                     connecting: 0,
@@ -491,7 +524,10 @@ impl AdaptiveTcpPool {
 
     /// Opt in only for Handoff peers, before activating the generation.
     pub(crate) fn with_handoff_startup(self) -> Self {
-        lock(&self.inner.state).startup = Startup::AwaitingReserve;
+        let mut state = lock(&self.inner.state);
+        state.startup = Startup::AwaitingReserve;
+        state.revisit = Some(0);
+        drop(state);
         self
     }
 
@@ -571,6 +607,15 @@ impl AdaptiveTcpPool {
                         self.inner.notify.notify_one();
                     }
                     state.arrivals_window = state.arrivals_window.saturating_add(1);
+                    // A burst may straddle two adaptation windows. Count
+                    // consecutive arrivals once, including a cold miss.
+                    let gap = now.saturating_duration_since(state.last_demand);
+                    if let Some(burst) = &mut state.revisit {
+                        let previous = if gap < ADAPT_INTERVAL { *burst } else { 0 };
+                        *burst = previous
+                            .saturating_add(1)
+                            .min(self.inner.policy.refill_batch);
+                    }
                     state.last_demand = now;
                 }
                 let candidate = state.ready.pop_back();
@@ -828,9 +873,9 @@ fn next_maintenance_deadline(inner: &PoolInner, now: Instant) -> Instant {
     if let Some(oldest) = state.ready.front() {
         next = next.min(oldest.expires_at + Duration::from_millis(1));
     }
-    for socket in state.reserve(inner.policy) {
-        if socket.renew_at > now {
-            next = next.min(socket.renew_at);
+    for due in state.renewal_deadlines(inner.policy) {
+        if due > now {
+            next = next.min(due);
         }
     }
     next.max(now)

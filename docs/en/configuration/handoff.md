@@ -164,6 +164,16 @@ for two address candidates per pending dial. With little headroom it limits
 new work to one batch at a time. Actual descriptor or memory pressure can
 still suspend refills and clear idle sockets.
 
+On a Handoff hop with measured TCP setup time of at least 50 ms, LINE
+can replace some idle connections once, eight seconds after a burst.
+Checkouts less than 100 ms apart count together. The limit is the smallest
+of the group size, the steady pool target and one refill batch. An old
+connection can still serve a request while its replacement connects.
+These extra TCP handshakes and closes cost traffic even if the user
+does not return. Without another checkout the pool keeps its usual
+renewal schedule. This can reduce delays after a short pause. It does
+not guarantee a fresh connection after a longer idle period.
+
 ## TCP download send buffers
 
 On Linux a Handoff LANDING can increase the send buffer toward LINE for a
