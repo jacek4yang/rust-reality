@@ -21,9 +21,19 @@ pub const SESSION_IDLE_WINDOW: Duration = Duration::from_secs(300);
 pub struct SessionActivity {
     progressed: AtomicBool,
     raw: AtomicBool,
+    // A TCP half-close can leave queued data on the write side while
+    // the other direction is still alive. Keep its capacity reservation
+    // with the shared session, including during cancellation.
+    #[cfg(target_os = "linux")]
+    send_capacity: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl SessionActivity {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_send_capacity(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        let _ = self.send_capacity.set(permit);
+    }
+
     /// Records one successful nonempty read, write, or copy operation.
     pub fn progress(&self) {
         self.progressed.store(true, Ordering::Relaxed);

@@ -164,6 +164,27 @@ for two address candidates per pending dial. With little headroom it limits
 new work to one batch at a time. Actual descriptor or memory pressure can
 still suspend refills and clear idle sockets.
 
+## TCP download send buffers
+
+On Linux a Handoff LANDING can increase the send buffer toward LINE for a
+large Vision Direct download using splice. The startup checks require
+`net.ipv4.tcp_wmem` to end at 4 MiB and `net.core.wmem_max` to allow a
+4 MiB request. Linux normally doubles that request to 8 MiB and turns off
+automatic sizing for this socket. No sysctl is changed. Restart after
+changing either limit to refresh the startup decision.
+
+Only a blocked write after at least 4 MiB of raw download is eligible.
+A transfer reaching that check in under 100 ms keeps automatic sizing.
+The socket must already have grown to 4 MiB. If it is still growing,
+one more check is possible after another 4 MiB. Resource pressure or a
+full budget skips the change. The budget covers up to 16 live sessions,
+each charged 8 MiB, within 1/64 of detected memory capped by cgroup
+`memory.high` when available. These are nominal socket limits. Actual kernel
+memory can differ and queued data can outlive a closing connection.
+
+Short requests, framed downloads, buffered copy, uploads and QUIC keep
+the system defaults. Disabling splice also disables this increase.
+
 ## Optional QUIC streams for TCP
 
 QUIC is **off by default**. To enable it for the examples above, add

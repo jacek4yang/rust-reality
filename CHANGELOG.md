@@ -4,6 +4,9 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Allow a busy LANDING-to-LINE TCP download to use up to 8 MiB of nominal
+  send capacity on eligible Linux hosts. This applies only to blocked Vision
+  Direct splice downloads and uses a shared session limit.
 - Reduce cold TCP connects on high-latency paths. Handoff keeps unused
   startup sockets briefly for follow-up requests. On one to three effective
   CPUs, each warm TCP pool can now have up to 32 dials in progress.

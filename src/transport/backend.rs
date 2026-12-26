@@ -489,6 +489,11 @@ impl TransferLedger {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn activity(&self) -> Option<&crate::io_activity::SessionActivity> {
+        self.activity.as_deref()
+    }
+
     pub(super) fn progress(&self, bytes: usize) {
         if bytes != 0
             && let Some(activity) = &self.activity

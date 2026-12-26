@@ -20,6 +20,28 @@ use std::path::{Path, PathBuf};
 
 use super::pressure::ResourcePressure;
 
+#[cfg(target_os = "linux")]
+use crate::transport::tcp_relay::LANDING_SEND_REQUEST;
+
+#[cfg(target_os = "linux")]
+fn supports_larger_send_queue(core_max: &str, tcp: &str) -> bool {
+    let mut values = tcp.split_ascii_whitespace().map(str::parse::<u32>);
+    matches!(
+        (core_max.trim().parse::<u32>(), values.next(), values.next(), values.next(), values.next()),
+        (Ok(core), Some(Ok(low)), Some(Ok(initial)), Some(Ok(high)), None)
+            if low > 0 && low <= initial && initial <= high
+                && core >= high && high == LANDING_SEND_REQUEST
+    )
+}
+
+/// Exercises the startup-only kernel limit check with arbitrary procfs text.
+#[cfg(all(target_os = "linux", feature = "fuzzing"))]
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_send_queue_limits(core_max: &str, tcp: &str) -> bool {
+    supports_larger_send_queue(core_max, tcp)
+}
+
 /// One detected view of the machine this process runs on.
 ///
 /// Every field is a machine- or process-wide quantity. None can carry a
@@ -69,6 +91,35 @@ struct CgroupReading {
 }
 
 impl MachineReport {
+    /// Bound the aggregate nominal send allowance of eligible sessions by
+    /// 1/64 of observed memory and 128 MiB. Charge the full effective size.
+    /// A missing limit or a smaller explicit cap must preserve autotuning.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn landing_send_slots(&self) -> usize {
+        let slots = self.send_slots();
+        if slots == 0 {
+            return 0;
+        }
+        let (Ok(core), Ok(tcp)) = (
+            std::fs::read_to_string("/proc/sys/net/core/wmem_max"),
+            std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem"),
+        ) else {
+            return 0;
+        };
+        if supports_larger_send_queue(&core, &tcp) {
+            slots
+        } else {
+            0
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_slots(&self) -> usize {
+        let memory = self.memory_high.unwrap_or(u64::MAX).min(self.memory_total);
+        let slots = memory / 64 / (2 * u64::from(LANDING_SEND_REQUEST));
+        usize::try_from(slots.min(16)).unwrap_or(0)
+    }
+
     /// Detects the machine view of the current process.
     #[must_use]
     pub fn detect() -> Self {

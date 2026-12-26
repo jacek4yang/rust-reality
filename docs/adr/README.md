@@ -130,3 +130,4 @@ of the law is what it is.
 | [0087](0087-use-transfer-times-and-bound-quic-recovery.md) | Use transfer times and bound QUIC recovery | Accepted |
 | [0088](0088-refill-warm-tcp-pools-from-observed-demand.md) | Refill warm TCP pools from observed demand | Accepted |
 | [0089](0089-overlap-refills-with-descriptor-headroom.md) | Overlap refills with descriptor headroom | Accepted |
+| [0090](0090-bound-tcp-send-capacity-on-handoff-downloads.md) | Bound TCP send capacity on Handoff downloads | Accepted |

@@ -30,6 +30,25 @@ use rustix::{
 /// This constant is resolved at compile time.
 const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 
+/// Returns the current kernel send buffer size in bytes.
+///
+/// # Errors
+///
+/// Returns the kernel error from `getsockopt(SO_SNDBUF)`.
+pub fn send_buffer_bytes(fd: impl AsFd) -> Result<usize, Errno> {
+    sockopt::socket_send_buffer_size(fd)
+}
+
+/// Requests a send buffer without overriding the system limit.
+/// Linux doubles the request for bookkeeping and locks automatic sizing.
+///
+/// # Errors
+///
+/// Returns the kernel error from `setsockopt(SO_SNDBUF)`.
+pub fn request_send_buffer(fd: impl AsFd, bytes: usize) -> Result<(), Errno> {
+    sockopt::set_socket_send_buffer_size(fd, bytes)
+}
+
 /// Shuts down only the write side of a socket.
 ///
 /// # Errors

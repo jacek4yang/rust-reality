@@ -132,6 +132,12 @@ pub(super) fn build(
         nxr: compile_nxr_replays(&node)?,
         handoff: compile_handoff_replays(&node)?,
     };
+    #[cfg(target_os = "linux")]
+    let send_slots = if policy.relay.splice && !listener_replays.handoff.is_empty() {
+        machine.landing_send_slots()
+    } else {
+        0
+    };
     let startup = derive_fd_budget(&node, &policy, resource_mode, machine)
         .map_err(ProductionServerError::DescriptorBudget)?;
     let tcp_relay = TcpRelay::new(
@@ -139,6 +145,17 @@ pub(super) fn build(
         startup.budget.clone(),
     )
     .map_err(RuntimeUpdateError::Relay)?;
+    #[cfg(target_os = "linux")]
+    let tcp_relay = if send_slots == 0 {
+        tcp_relay
+    } else {
+        let gauge = pressure.clone();
+        let fds = startup.budget.clone();
+        tcp_relay.with_landing_downloads(send_slots, move || {
+            gauge.state() == crate::runtime::ResourcePressure::Normal
+                && fds.pressure() == crate::transport::FdPressure::Normal
+        })
+    };
     let initial = RuntimeSnapshot::compile(
         node,
         &policy,

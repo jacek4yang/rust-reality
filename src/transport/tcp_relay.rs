@@ -137,6 +137,23 @@ impl TcpRelay {
         })
     }
 
+    /// Allows a bounded number of busy TCP downloads to outgrow the
+    /// kernel's small automatic send limit on a Handoff landing.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_landing_downloads(
+        mut self,
+        slots: usize,
+        available: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(pool) = &mut self.splice {
+            pool.downloads = Some(DownloadBudget {
+                slots: Arc::new(Semaphore::new(slots)),
+                available: Arc::new(available),
+            });
+        }
+        self
+    }
+
     /// Returns the process descriptor budget this relay admits against.
     #[must_use]
     pub fn fd_budget(&self) -> &FdBudget {
@@ -1062,9 +1079,78 @@ impl PipePool {
     }
 }
 
+/// Request 4 MiB only after Linux has automatically reached this same
+/// effective size. An explicit request locks sizing and counts double.
+#[cfg(target_os = "linux")]
+pub(crate) const LANDING_SEND_REQUEST: u32 = 4 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct DownloadBudget {
+    slots: Arc<Semaphore>,
+    available: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+struct DownloadProbe<'a> {
+    budget: &'a DownloadBudget,
+    started: Instant,
+    next: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> DownloadProbe<'a> {
+    const FIRST: u64 = LANDING_SEND_REQUEST as u64;
+
+    fn new(budget: &'a DownloadBudget) -> Self {
+        Self {
+            budget,
+            started: Instant::now(),
+            next: Self::FIRST,
+        }
+    }
+
+    // Only called after an actual pipe-to-socket EAGAIN. Fast paths and
+    // short transfers need no socket option or per-chunk clock reads.
+    fn blocked(&mut self, ledger: &TransferLedger, stream: &TcpStream) -> bool {
+        if self.next == 0 || ledger.outbound_to_inbound() < self.next {
+            return false;
+        }
+        let first = self.next == Self::FIRST;
+        self.next = 0;
+        if self.started.elapsed() < Duration::from_millis(100) || !(self.budget.available)() {
+            return false;
+        }
+        let Some(activity) = ledger.activity() else {
+            return false;
+        };
+        let Ok(permit) = self.budget.slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        let Ok(current) = rr_linux::socket::send_buffer_bytes(stream) else {
+            return false;
+        };
+        let request = LANDING_SEND_REQUEST as usize;
+        if current != request {
+            // The automatic limit can still be growing at the first stall.
+            // Allow one later observation, never a second setsockopt.
+            if first && current < request {
+                self.next = ledger.outbound_to_inbound().saturating_add(Self::FIRST);
+            }
+            return false;
+        }
+        if rr_linux::socket::request_send_buffer(stream, request).is_err() {
+            return false;
+        }
+        activity.retain_send_capacity(permit);
+        true
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct SplicePool {
+    downloads: Option<DownloadBudget>,
     permits: Arc<Semaphore>,
     fd_budget: FdBudget,
     pipes: Option<PipePool>,
@@ -1074,6 +1160,7 @@ struct SplicePool {
 impl SplicePool {
     fn new(max_relays: u32, fd_budget: FdBudget, pipe_pool: Option<(bool, u32)>) -> Self {
         Self {
+            downloads: None,
             permits: Arc::new(Semaphore::new(
                 usize::try_from(max_relays).unwrap_or(usize::MAX),
             )),
@@ -1141,7 +1228,7 @@ impl SplicePool {
             inbound,
             outbound,
             &pipes.uplink,
-            pipes.uplink.capacity(),
+            None,
             ledger,
             true,
             write_stall,
@@ -1151,7 +1238,7 @@ impl SplicePool {
             outbound,
             inbound,
             &pipes.downlink,
-            pipes.downlink.capacity(),
+            self.downloads.as_ref(),
             ledger,
             false,
             write_stall,
@@ -1190,7 +1277,7 @@ impl SplicePool {
                 inbound,
                 outbound,
                 &uplink_pipe.pair,
-                uplink_pipe.pair.capacity(),
+                None,
                 ledger,
                 true,
                 write_stall,
@@ -1200,7 +1287,7 @@ impl SplicePool {
                 outbound,
                 inbound,
                 &downlink_pipe.pair,
-                downlink_pipe.pair.capacity(),
+                self.downloads.as_ref(),
                 ledger,
                 false,
                 write_stall,
@@ -1244,7 +1331,7 @@ impl SplicePool {
                 source,
                 destination,
                 pipe,
-                pipe.capacity(),
+                self.downloads.as_ref(),
                 ledger,
                 direction.is_inbound_to_outbound(),
                 write_stall,
@@ -1274,7 +1361,7 @@ impl SplicePool {
             source,
             destination,
             &pipe,
-            pipe.capacity(),
+            self.downloads.as_ref(),
             ledger,
             direction.is_inbound_to_outbound(),
             write_stall,
@@ -1355,7 +1442,7 @@ async fn splice_direction(
     source: &TcpStream,
     destination: &TcpStream,
     pipe: &PipePair,
-    chunk_bytes: usize,
+    downloads: Option<&DownloadBudget>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
     write_stall: Option<Duration>,
@@ -1365,7 +1452,7 @@ async fn splice_direction(
         source,
         destination,
         pipe,
-        chunk_bytes,
+        downloads,
         ledger,
         inbound_to_outbound,
         write_stall,
@@ -1395,7 +1482,7 @@ async fn splice_owned_direction(
     source: &mut OwnedReadHalf,
     destination: &mut OwnedWriteHalf,
     pipe: &PipePair,
-    chunk_bytes: usize,
+    downloads: Option<&DownloadBudget>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
     write_stall: Option<Duration>,
@@ -1404,7 +1491,7 @@ async fn splice_owned_direction(
         source.as_ref(),
         destination.as_ref(),
         pipe,
-        chunk_bytes,
+        downloads,
         ledger,
         inbound_to_outbound,
         write_stall,
@@ -1436,7 +1523,7 @@ async fn splice_pump(
     source: &TcpStream,
     destination: &TcpStream,
     pipe: &PipePair,
-    chunk_bytes: usize,
+    downloads: Option<&DownloadBudget>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
     write_stall: Option<Duration>,
@@ -1444,6 +1531,10 @@ async fn splice_pump(
 ) -> io::Result<()> {
     use tokio::io::Interest;
 
+    let chunk_bytes = pipe.capacity();
+    let mut probe = downloads
+        .filter(|_| !inbound_to_outbound)
+        .map(DownloadProbe::new);
     let mut idle = write_stall.map(|_| IdleDeadline::new());
     loop {
         let read = source
@@ -1467,22 +1558,23 @@ async fn splice_pump(
             if let (Some(idle), Some(window)) = (&mut idle, write_stall) {
                 idle.reset(window).map_err(idle_io_error)?;
             }
-            let written = match &mut idle {
-                Some(idle) => idle
-                    .guard(destination.async_io(Interest::WRITABLE, || {
-                        rr_linux::pipe::splice_nonblocking(pipe.read_fd(), destination, pending)
-                            .map_err(io::Error::from)
-                    }))
-                    .await
-                    .map_err(idle_io_error)?,
-                None => {
-                    destination
-                        .async_io(Interest::WRITABLE, || {
-                            rr_linux::pipe::splice_nonblocking(pipe.read_fd(), destination, pending)
-                                .map_err(io::Error::from)
-                        })
-                        .await?
+            let write = destination.async_io(Interest::WRITABLE, || {
+                let attempt =
+                    || rr_linux::pipe::splice_nonblocking(pipe.read_fd(), destination, pending);
+                let result = attempt();
+                if matches!(result, Err(rr_linux::Errno::AGAIN))
+                    && let Some(probe) = &mut probe
+                    && probe.blocked(ledger, destination)
+                {
+                    // Retest before clearing reactor readiness. The extra
+                    // capacity can make this very splice writable.
+                    return attempt().map_err(io::Error::from);
                 }
+                result.map_err(io::Error::from)
+            });
+            let written = match &mut idle {
+                Some(idle) => idle.guard(write).await.map_err(idle_io_error)?,
+                None => write.await?,
             };
             if written == 0 {
                 return Err(io::Error::new(

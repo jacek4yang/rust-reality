@@ -1282,3 +1282,97 @@ async fn a_slow_destination_receives_every_spliced_byte() {
     drop(sending.await.expect("sender"));
     let _ = relaying.await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn download_probe_skips_short_transfers_and_rechecks_a_growing_buffer_only_once() {
+    use super::{DownloadBudget, DownloadProbe, TransferLedger};
+    use std::sync::Arc;
+
+    let (_peer, stream) = tcp_pair().await;
+    rr_linux::socket::request_send_buffer(&stream, 4096).unwrap();
+    let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
+    let budget = DownloadBudget {
+        slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        available: Arc::new(|| true),
+    };
+    let ledger = TransferLedger::with_activity(None);
+    let mut probe = DownloadProbe::new(&budget);
+    probe.started -= Duration::from_secs(1);
+    ledger.add_inbound_to_outbound(u64::MAX).unwrap();
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST - 1)
+        .unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, DownloadProbe::FIRST);
+    ledger.add_outbound_to_inbound(1).unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 2 * DownloadProbe::FIRST);
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 2 * DownloadProbe::FIRST);
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST)
+        .unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 0);
+    assert_eq!(budget.slots.available_permits(), 1);
+    assert_eq!(
+        rr_linux::socket::send_buffer_bytes(&stream).unwrap(),
+        before
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pressure_or_exhausted_download_budget_stops_speculation_without_waiting() {
+    use super::{DownloadBudget, DownloadProbe, TransferLedger};
+    use std::sync::Arc;
+
+    let (_peer, stream) = tcp_pair().await;
+    let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
+    let ledger = TransferLedger::with_activity(None);
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST)
+        .unwrap();
+    for (normal, slots) in [(true, 0), (false, 1)] {
+        let budget = DownloadBudget {
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            available: Arc::new(move || normal),
+        };
+        let mut probe = DownloadProbe::new(&budget);
+        probe.started -= Duration::from_secs(1);
+        assert!(!probe.blocked(&ledger, &stream));
+        assert_eq!(probe.next, 0);
+        assert_eq!(budget.slots.available_permits(), slots);
+        assert_eq!(
+            rr_linux::socket::send_buffer_bytes(&stream).unwrap(),
+            before
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn download_capacity_outlives_a_direction_and_returns_on_session_cancellation() {
+    use super::TransferLedger;
+    use crate::io_activity::SessionActivity;
+    use std::sync::Arc;
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let session = Arc::new(SessionActivity::default());
+    let down = TransferLedger::with_activity(Some(Arc::clone(&session)));
+    let up = TransferLedger::with_activity(Some(session));
+    let permit = Arc::clone(&slots).try_acquire_owned().unwrap();
+    down.activity().unwrap().retain_send_capacity(permit);
+    drop(down);
+    assert_eq!(slots.available_permits(), 0);
+    let task = tokio::spawn(async move {
+        let _up = up;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(slots.available_permits(), 0);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 1);
+}

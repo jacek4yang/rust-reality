@@ -1,0 +1,103 @@
+{
+  "parent": "bd59455671662e1fb8cd59a3d9fb45a166dbad70",
+  "compiler": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "xray": "26.10.31",
+  "xraySha256": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+  "hypothesis": "After sustained TCP backpressure, increase only the LANDING send allowance on the private hop. Leave Linux automatic sizing alone on fast flows and on unsupported machines.",
+  "setup": "Local Linux loopback in isolated network namespaces, stock Xray Vision to LINE, Handoff TCP to LANDING and HTTPS origin. Warm TCP, MTU 1500, no injected loss. Both tcp_wmem maximum and wmem_max were 4194304. Four paired trials alternating order per workload. LINE stayed on the parent. Only LANDING varied.",
+  "limits": "Development measurements on shared hardware with concurrent builds and diagnostics on other logical CPUs. Sequential socket samples can miss peaks. r+w is queued kernel memory, not RSS. Namespace TCPTimeouts include all TCP legs. The 8 ms measurements have outliers on both sides and do not establish neutrality.",
+  "builds": "Parent, trial with one check, guarded with a single recheck after another 4 MiB if still below the automatic limit and a session-scoped permit. Version stamp is the first 40 patch hash digits. cargo rustc --locked --release --bin rust-reality -- -C strip=none then strip --strip-all.",
+  "workloads": "t1r8, t1r100 and t1r200 each transfer 64 MiB on one stream at the stated RTT in milliseconds. t4r100 uses four concurrent 32 MiB streams. Each group row contains medians across four trials except IP bytes, timeouts, verified counts and observed increases which are totals. Pair changes are in trial order.",
+  "audit": "Independent strace socket option runs. Only LANDING-to-LINE connections received SO_SNDBUF. Rechecks read 4125696 then 4194304 before one 4194304 request. The 8 ms, 1 MiB, framed HTTP and splice-disabled controls had no write. Truncated responses are prefix checks. Timings exclude tracing.",
+  "assembly": "nm -S -C and objdump -Cd on x86-64. Disassembly includes async state machines and changes in inlining. Function length alone cannot establish performance. Checked stripped and symbol-bearing text hashes.",
+  "buildColumns": ["binarySha256", "textSha256", "patchSha256"],
+  "functionColumns": ["bytes", "staticCalls", "lockPrefixes", "directAllocatorReferences", "disassemblySha256"],
+  "build": {
+    "base": ["91f280037e0e54bee685a430b36b1feffe77607ef013442e1afbd01aea9058e8", "0dd3eb1d24d35a8ec558d7d78f378903998594127443c8dc0ea0cfe5bd6eae12", null],
+    "trial": ["69a8212fdc9f5dadba72b469720620c163965535b4e6a30e7601ac494a2f01ca", "22e67750ad61bd54bc95dd2905b68fab864fe7cdc3b7fc6670b5450eaac004e2", "1f371072fbe0927ed007fd0350064269d19c2f0f7c27d7b4091e345cdc82f4d5"],
+    "guarded": ["839f12d3727572c9ca28e7ecd4f33d282bd279ab421dc75f946a25066d932a5b", "ec713df6ea21708ce47446056352cda60cc52ce88bc5fe1f5fbb5bbfcb2dbf7b", "958a577e6dfc1398fe07ff9230e8200b6070db6328fd6b3c6ea7fa1e6f227d09"]
+  },
+  "code": {
+    "base": {
+      "rust_reality::transport::tcp_relay::splice_pump::{closure#0}": [4833, 43, 5, 0, "e2576547efac4819fcc1bd9d7f8e31e8d85054a76946864ce086396d84447355"]
+    },
+    "trial": {
+      "rust_reality::transport::tcp_relay::splice_pump::{closure#0}": [3052, 37, 4, 0, "4502497addbf7aaf3f333ca348cc65c37626b969b9ceaf597f296a551696d24f"],
+      "<rust_reality::transport::tcp_relay::DownloadBudget>::grow": [364, 6, 2, 0, "ac2261565336a0d4ceecf97de95ca1bc03b5a1e455891017314f7a7eec61a3fb"]
+    },
+    "guarded": {
+      "rust_reality::transport::tcp_relay::splice_pump::{closure#0}": [2926, 34, 3, 0, "ca8e289fc5b6db0deb81f6b71ca1366c439d00463c57eba940947dfa8c77e270"],
+      "<rust_reality::transport::tcp_relay::DownloadProbe>::blocked": [638, 11, 5, 0, "abdbc6d57af16cc81c3153d1b4588d327c328ecf20de5579926cf25b7eeed40a"]
+    }
+  },
+  "archiveSha256": {
+    "guarded-bulk.tgz": "999b6db6ad12114e2b388f36949253f6fc1a2d8d4d93368ab18546abde746354",
+    "guarded-traces.tar.gz": "1c0f0b6b7dd47c9b1959cd23d902b1c1258f1356ca30ee37ecc5fa48b636c0a5",
+    "sndbuf.tgz": "d067cadeb79be798d1f47f43e863281c33854a4bf9b6b454e7a5c4bbf0d27516",
+    "trial-bulk.tgz": "ae575725eb5a4564e7d32bb0deeeddb1b649a1cee481c38201bbf3a1363ed9fd",
+    "trial-traces.tar.gz": "71bbbb6c40f66efe9ca1e9bf35874c778899fd8af8befc4d4c5db97f95a46650"
+  },
+  "groupColumns": ["profile", "role", "requests", "above4MiB", "ipBytes", "tcpTimeouts", "MiBps", "perFlowMiBpsAfter16MiB", "firstBodyMs", "completionP50Ms", "senderLimitedMs", "senderQueuePeakMiBPerFlow", "bothServerQueuesPeakMiB", "lineMsPerMiB", "landingMsPerMiB"],
+  "pairedColumns": ["profile", "throughputPercentByPair", "ipBytesPercentByPair"],
+  "traceColumns": ["arm", "profile", "runs", "complete", "expectedTruncations", "gets", "sets"],
+  "trial": {
+    "groups": [
+      ["t1r100", "base", 4, 0, 279706884, 0, 19.518, 27.2152, 328.951, 3279.7685, 1465.0, 3.9685, 5.5465, 2.1665, 0.6426],
+      ["t1r100", "candidate", 4, 4, 280158502, 1, 29.5915, 53.7567, 280.294, 2162.7125, 524.0, 7.9706, 12.0439, 1.9272, 0.611],
+      ["t1r200", "base", 4, 0, 279566932, 0, 9.7555, 13.4357, 608.182, 6562.5945, 2916.5, 4.0173, 5.9298, 2.798, 0.6375],
+      ["t1r200", "candidate", 4, 4, 279871032, 0, 14.2895, 26.7238, 704.2005, 4478.6485, 1164.5, 7.9597, 11.9832, 2.5047, 0.6283],
+      ["t1r8", "base", 4, 0, 285142324, 0, 187.9145, 256.0162, 42.4995, 340.7755, 22.0, 3.6227, 5.3918, 1.3648, 0.8741],
+      ["t1r8", "candidate", 4, 0, 284286292, 0, 184.591, 265.1908, 42.354, 346.7735, 17.5, 3.9659, 5.5193, 1.1516, 0.8736],
+      ["t4r100", "base", 16, 0, 560189967, 0, 60.367, 27.7743, 285.168, 2061.6957, 589.75, 3.958, 20.6398, 1.621, 0.5091],
+      ["t4r100", "candidate", 16, 15, 562400096, 4, 73.2685, 53.7766, 285.4185, 1647.3133, 148.0, 7.972, 49.6302, 1.5537, 0.5761]
+    ],
+    "paired": [
+      ["t1r100", [46.169, 50.593, 54.658, 53.99], [0.75, -0.063, -0.081, 0.04]],
+      ["t1r200", [50.025, 43.222, 49.733, 49.117], [-0.15, 0.054, 0.242, 0.29]],
+      ["t1r8", [-6.407, -4.332, 3.249, -2.914], [-0.053, 0.187, -0.797, -0.536]],
+      ["t4r100", [25.047, 5.018, 20.528, 22.216], [0.232, -0.045, 0.952, 0.44]]
+    ],
+    "traces": [
+      ["base", "t1r100large", 1, 1, 0, 0, 0],
+      ["trial", "h1r100large", 1, 1, 0, 0, 0],
+      ["trial", "h1r100small", 1, 1, 0, 0, 0],
+      ["trial", "t1r100abort", 2, 1, 2, 1, 1],
+      ["trial", "t1r100after", 2, 1, 2, 3, 3],
+      ["trial", "t1r100copy", 1, 1, 0, 0, 0],
+      ["trial", "t1r100large", 3, 3, 0, 3, 2],
+      ["trial", "t1r100small", 1, 1, 0, 0, 0],
+      ["trial", "t1r100two", 1, 2, 0, 2, 2],
+      ["trial", "t1r8large", 3, 3, 0, 0, 0]
+    ]
+  },
+  "guarded": {
+    "groups": [
+      ["t1r100", "base", 4, 0, 279636260, 0, 19.145, 27.1656, 376.5915, 3342.817, 1469.5, 3.9202, 5.3863, 2.0124, 0.5651],
+      ["t1r100", "candidate", 4, 4, 279913889, 0, 28.9155, 54.5898, 327.485, 2214.0785, 525.5, 7.9904, 11.659, 1.7253, 0.5507],
+      ["t1r200", "base", 4, 0, 279782038, 0, 9.7415, 13.3134, 605.923, 6570.3245, 2944.0, 4.0148, 8.3822, 2.8855, 0.6119],
+      ["t1r200", "candidate", 4, 4, 279973437, 0, 14.2875, 26.7614, 704.715, 4479.367, 1163.5, 7.9949, 11.5312, 2.4877, 0.5649],
+      ["t1r8", "base", 4, 0, 286850600, 1, 167.1325, 229.4284, 45.7925, 382.815, 28.0, 3.903, 6.8346, 1.548, 1.0369],
+      ["t1r8", "candidate", 4, 0, 284398212, 2, 154.234, 219.2819, 41.6435, 414.857, 40.5, 4.0411, 9.3784, 1.5138, 0.9133],
+      ["t4r100", "base", 16, 0, 560166620, 0, 60.9945, 27.4494, 287.004, 2050.058, 605.0, 3.9784, 21.2546, 1.6606, 0.5005],
+      ["t4r100", "candidate", 16, 16, 561356271, 3, 77.3195, 48.4552, 285.4685, 1612.9985, 100.75, 7.949, 44.1685, 1.6114, 0.595]
+    ],
+    "paired": [
+      ["t1r100", [53.928, 41.912, 56.999, 48.195], [0.094, 0.096, 0.119, 0.088]],
+      ["t1r200", [45.126, 54.945, 49.534, 45.241], [0.088, 0.036, 0.094, 0.055]],
+      ["t1r8", [128.002, -10.442, -41.611, -8.026], [-0.883, 0.53, -0.705, -2.337]],
+      ["t4r100", [24.424, 26.256, 23.459, 30.577], [0.36, 0.07, 0.435, -0.016]]
+    ],
+    "traces": [
+      ["base", "t1r100large", 1, 1, 0, 0, 0],
+      ["guarded", "h1r100large", 1, 1, 0, 0, 0],
+      ["guarded", "h1r100small", 1, 1, 0, 0, 0],
+      ["guarded", "t1r100abort", 2, 1, 2, 2, 1],
+      ["guarded", "t1r100after", 2, 1, 2, 3, 3],
+      ["guarded", "t1r100copy", 1, 1, 0, 0, 0],
+      ["guarded", "t1r100large", 8, 8, 0, 8, 8],
+      ["guarded", "t1r100small", 1, 1, 0, 0, 0],
+      ["guarded", "t1r100two", 1, 2, 0, 3, 2],
+      ["guarded", "t1r8large", 1, 1, 0, 0, 0]
+    ]
+  }
+}
