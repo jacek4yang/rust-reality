@@ -151,7 +151,8 @@ pub(super) fn build(
     } else {
         let gauge = pressure.clone();
         let fds = startup.budget.clone();
-        tcp_relay.with_landing_downloads(send_slots, move || {
+        let limit_unsent = MachineReport::default_notsent_lowat();
+        tcp_relay.with_landing_downloads(send_slots, limit_unsent, move || {
             gauge.state() == crate::runtime::ResourcePressure::Normal
                 && fds.pressure() == crate::transport::FdPressure::Normal
         })

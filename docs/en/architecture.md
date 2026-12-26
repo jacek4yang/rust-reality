@@ -417,6 +417,8 @@ it still compiles every mechanism. The daemon itself remains a std/Tokio
 application and still links glibc on the GNU target: this is a boundary
 property, not a libc-free binary. Wildcard Handoff UDP sockets use the narrow
 packet-info exception in [ADR 0074](../adr/0074-handoff-udp-local-reply-address.md).
+On eligible Handoff downloads rr-linux also sets the unsent threshold
+described in [ADR 0091](../adr/0091-limit-unsent-handoff-download-data.md).
 
 Raw relay liveness uses a Transport-local reusable idle deadline. TLS record and
 application I/O retain their protocol-owned deadline, so Transport does not

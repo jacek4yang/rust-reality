@@ -49,6 +49,34 @@ pub fn request_send_buffer(fd: impl AsFd, bytes: usize) -> Result<(), Errno> {
     sockopt::set_socket_send_buffer_size(fd, bytes)
 }
 
+/// Request a threshold for unsent TCP bytes on a connected socket.
+///
+/// # Errors
+///
+/// Returns the kernel error from `setsockopt(TCP_NOTSENT_LOWAT)`.
+pub fn limit_unsent(fd: impl AsFd, bytes: u32) -> Result<(), Errno> {
+    use rustix::fd::AsRawFd;
+
+    let len =
+        libc::socklen_t::try_from(core::mem::size_of::<u32>()).map_err(|_| Errno::OVERFLOW)?;
+    // SAFETY: fd is borrowed across the call. The kernel copies the supplied
+    // Linux unsigned int before this function returns.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            core::ptr::from_ref(&bytes).cast(),
+            len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(crate::errno::last_error())
+    }
+}
+
 /// Shuts down only the write side of a socket.
 ///
 /// # Errors
@@ -206,6 +234,21 @@ pub(crate) mod tests {
         LISTEN_BACKLOG, abort_linger, bind_tcp_listener_v6only, ipv6_only, keepalive_enabled,
         pending_input, set_keepalive, shutdown_write, whole_seconds,
     };
+
+    #[test]
+    fn the_unsent_threshold_is_socket_local_and_reports_kernel_errors() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_stream, _) = listener.accept().unwrap();
+        let before = super::send_buffer_bytes(&peer).unwrap();
+        super::limit_unsent(&peer, 2 * 1024 * 1024).unwrap();
+        assert_eq!(super::send_buffer_bytes(&peer).unwrap(), before);
+        let (read, _write) = rustix::pipe::pipe().unwrap();
+        assert_eq!(
+            super::limit_unsent(&read, 1).unwrap_err(),
+            rustix::io::Errno::NOTSOCK
+        );
+    }
 
     /// Pins the listen backlog to the C library policy of each release target.
     ///

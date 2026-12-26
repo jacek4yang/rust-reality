@@ -1293,6 +1293,7 @@ async fn download_probe_skips_short_transfers_and_rechecks_a_growing_buffer_only
     rr_linux::socket::request_send_buffer(&stream, 4096).unwrap();
     let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
     let budget = DownloadBudget {
+        limit_unsent: true,
         slots: Arc::new(tokio::sync::Semaphore::new(1)),
         available: Arc::new(|| true),
     };
@@ -1336,6 +1337,7 @@ async fn pressure_or_exhausted_download_budget_stops_speculation_without_waiting
         .unwrap();
     for (normal, slots) in [(true, 0), (false, 1)] {
         let budget = DownloadBudget {
+            limit_unsent: true,
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             available: Arc::new(move || normal),
         };

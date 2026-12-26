@@ -28,3 +28,9 @@ pub const EHOSTDOWN: i32 = Errno::HOSTDOWN.raw_os_error();
 pub const EHOSTUNREACH: i32 = Errno::HOSTUNREACH.raw_os_error();
 pub const ENONET: i32 = Errno::NONET.raw_os_error();
 pub const EPROTO: i32 = Errno::PROTO.raw_os_error();
+
+/// Read immediately after a failed libc operation on this thread.
+pub(crate) fn last_error() -> Errno {
+    // SAFETY: Linux libc returns a valid pointer to this thread's errno.
+    Errno::from_raw_os_error(unsafe { *libc::__errno_location() })
+}

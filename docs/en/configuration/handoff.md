@@ -182,9 +182,18 @@ each charged 8 MiB, within 1/64 of detected memory capped by cgroup
 `memory.high` when available. These are nominal socket limits. Actual kernel
 memory can differ and queued data can outlive a closing connection.
 
-On a bandwidth-limited link, a blocked write can still trigger this
-increase even when the link is already full. In that case socket queues
-can grow without improving download speed.
+A full link can also trigger the increase. To reduce the backlog on
+these links, LANDING requests a 2 MiB `TCP_NOTSENT_LOWAT` on that socket
+after increasing the buffer. This controls when the socket accepts more
+data waiting for its first transmission. Bytes already sent and awaiting
+acknowledgement still use the larger buffer. The threshold can be exceeded
+and does not cap the total queue or the transfer rate.
+
+LANDING checks `net.ipv4.tcp_notsent_lowat` at startup. Only the Linux
+default of `4294967295` enables this additional request. A custom or
+unreadable value leaves the namespace policy in force. If the request
+fails, the transfer continues with the larger send buffer. Restart
+LANDING after changing this setting.
 
 Short requests, framed downloads, buffered copy, uploads and QUIC keep
 the system defaults. Disabling splice also disables this increase.

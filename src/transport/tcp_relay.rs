@@ -143,11 +143,13 @@ impl TcpRelay {
     pub(crate) fn with_landing_downloads(
         mut self,
         slots: usize,
+        limit_unsent: bool,
         available: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         if let Some(pool) = &mut self.splice {
             pool.downloads = Some(DownloadBudget {
                 slots: Arc::new(Semaphore::new(slots)),
+                limit_unsent,
                 available: Arc::new(available),
             });
         }
@@ -1087,6 +1089,7 @@ pub(crate) const LANDING_SEND_REQUEST: u32 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct DownloadBudget {
+    limit_unsent: bool,
     slots: Arc<Semaphore>,
     available: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -1141,6 +1144,11 @@ impl<'a> DownloadProbe<'a> {
         }
         if rr_linux::socket::request_send_buffer(stream, request).is_err() {
             return false;
+        }
+        // Allow space for unacknowledged data without filling the rest
+        // of the enlarged queue with bytes waiting for their first send.
+        if self.budget.limit_unsent {
+            let _ = rr_linux::socket::limit_unsent(stream, LANDING_SEND_REQUEST / 2);
         }
         activity.retain_send_capacity(permit);
         true

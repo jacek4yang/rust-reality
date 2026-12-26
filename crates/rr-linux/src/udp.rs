@@ -64,16 +64,11 @@ pub fn bind_listener(address: SocketAddr) -> Result<OwnedFd, Errno> {
             )
         } < 0
         {
-            return Err(last_error());
+            return Err(crate::errno::last_error());
         }
     }
     rustix::net::bind(&fd, &address)?;
     Ok(fd)
-}
-
-fn last_error() -> Errno {
-    // SAFETY: Linux libc returns a valid pointer to this thread's errno.
-    Errno::from_raw_os_error(unsafe { *libc::__errno_location() })
 }
 
 #[repr(C)]
@@ -199,7 +194,7 @@ impl<'a> Receiver<'a> {
         // the exclusively borrowed buffer, with lengths set to their capacities.
         let n = unsafe { libc::recvmsg(self.0.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
         if n < 0 {
-            return Err(last_error());
+            return Err(crate::errno::last_error());
         }
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return Err(Errno::MSGSIZE);
@@ -288,7 +283,7 @@ pub fn send(
         )
     };
     if n < 0 {
-        Err(last_error())
+        Err(crate::errno::last_error())
     } else {
         Ok(n as usize)
     }

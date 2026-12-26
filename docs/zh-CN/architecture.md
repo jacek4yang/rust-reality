@@ -427,6 +427,8 @@ XUDP 支持 Direct、NXR 和 Handoff 出站。LINE 保留 REALITY/Vision/XUDP，
 分别限制每个监听器和每个会话等待 DNS 的数据报数量，使共享 UDP 监听器能继续服务
 其他会话。两条路径都不会回退到 Direct。通配监听的 UDP 通道固定回包源地址，内核接口边界见
 [ADR 0074](../adr/0074-handoff-udp-local-reply-address.md)。
+对符合条件的 Handoff TCP 下载，rr-linux 还会设置未发送数据阈值，详见
+[ADR 0091](../adr/0091-limit-unsent-handoff-download-data.md)。
 
 XUDP 关联从建立过程到销毁始终拥有自己的 GlobalID 租约。失败和取消会自动释放
 租约；同一认证用户的并发关联分别持有租约，最后一个所有者释放后才开始既有宽限期。

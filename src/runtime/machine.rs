@@ -91,6 +91,14 @@ struct CgroupReading {
 }
 
 impl MachineReport {
+    /// Only set a per-socket low water mark when the namespace uses the
+    /// Linux default of UINT_MAX. Preserve explicit policy and unknowns.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn default_notsent_lowat() -> bool {
+        std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat")
+            .is_ok_and(|value| value.trim() == "4294967295")
+    }
+
     /// Bound the aggregate nominal send allowance of eligible sessions by
     /// 1/64 of observed memory and 128 MiB. Charge the full effective size.
     /// A missing limit or a smaller explicit cap must preserve autotuning.
