@@ -203,7 +203,10 @@ fn the_adapter_layer_is_the_only_caller_of_a_raw_capability() {
     for path in rust_sources(&root) {
         let source = fs::read_to_string(&path).expect("source must be readable");
         let code = without_line_comments(&source);
-        if code.contains(".relay_owned(") || code.contains(".relay_direction(") {
+        if code.contains(".relay_owned(")
+            || code.contains(".relay_direction(")
+            || code.contains(".relay_handoff_line(")
+        {
             callers.push(path);
         }
     }

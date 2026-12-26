@@ -89,6 +89,16 @@ pub struct TcpRelay {
     fd_budget: FdBudget,
 }
 
+/// Effective I/O policy for a relay attempt. Only the private Handoff
+/// downlink opts into receive batching, independently of EOF handling.
+#[derive(Clone, Copy)]
+struct RelayIo {
+    write_stall: Option<Duration>,
+    source_reset_is_eof: bool,
+    #[cfg(target_os = "linux")]
+    batch_downlink: bool,
+}
+
 /// Owns the sockets until the relay future settles. Cancellation must never
 /// manufacture a clean short EOF; Drop runs before either descriptor closes.
 /// Owning the streams (rather than caching raw descriptor numbers) also makes
@@ -189,11 +199,35 @@ impl TcpRelay {
     /// Returns allocation, socket, pipe, or shutdown errors. A backend error
     /// after transfer starts terminates the relay and is never replayed through
     /// another backend.
-    pub async fn relay_owned(
+    pub fn relay_owned(
         &self,
         inbound: TcpStream,
         outbound: TcpStream,
         context: RelayContext,
+    ) -> impl Future<Output = io::Result<RelayOutcome>> + '_ {
+        self.relay_sockets(inbound, outbound, context, false)
+    }
+
+    /// Both sockets carry the session's TLS records. The endpoints enforce
+    /// their own close semantics, so a teardown reset ends its direction.
+    pub(crate) fn relay_handoff_line(
+        &self,
+        inbound: TcpStream,
+        outbound: TcpStream,
+        write_stall: Duration,
+    ) -> impl Future<Output = io::Result<RelayOutcome>> + '_ {
+        let context = RelayContext::owned()
+            .with_write_stall(write_stall)
+            .with_source_reset_as_eof();
+        self.relay_sockets(inbound, outbound, context, true)
+    }
+
+    async fn relay_sockets(
+        &self,
+        inbound: TcpStream,
+        outbound: TcpStream,
+        context: RelayContext,
+        handoff_line: bool,
     ) -> io::Result<RelayOutcome> {
         let mut sockets = OwnedRelaySockets {
             inbound,
@@ -201,7 +235,12 @@ impl TcpRelay {
             completed: false,
         };
         let outcome = self
-            .run(&mut sockets.inbound, &mut sockets.outbound, context)
+            .run(
+                &mut sockets.inbound,
+                &mut sockets.outbound,
+                context,
+                handoff_line,
+            )
             .await;
         // `run` owns normal EOF and returned-error semantics. Only a dropped
         // pending future needs the cancellation backstop below.
@@ -434,14 +473,21 @@ impl TcpRelay {
         inbound: &mut TcpStream,
         outbound: &mut TcpStream,
         context: RelayContext,
+        _handoff_line: bool,
     ) -> io::Result<RelayOutcome> {
+        let io = RelayIo {
+            write_stall: context.write_stall,
+            source_reset_is_eof: context.source_reset_is_eof,
+            #[cfg(target_os = "linux")]
+            batch_downlink: _handoff_line,
+        };
         let order = selection_order(context.request);
         let mut last_decline = BackendDeclineReason::Disabled;
         for backend in order {
             let ledger = TransferLedger::with_activity(context.activity.clone());
             let started = Instant::now();
             let run = self
-                .run_backend(*backend, inbound, outbound, &context, &ledger, started)
+                .run_backend(*backend, inbound, outbound, io, &ledger, started)
                 .await;
             let run = match run {
                 Err(error) if !ledger.is_untouched() => {
@@ -468,7 +514,7 @@ impl TcpRelay {
         backend: RelayBackend,
         inbound: &mut TcpStream,
         outbound: &mut TcpStream,
-        context: &RelayContext,
+        io: RelayIo,
         ledger: &TransferLedger,
         started: Instant,
     ) -> io::Result<BackendRun> {
@@ -479,22 +525,15 @@ impl TcpRelay {
                         inbound,
                         outbound,
                         ledger,
-                        context.write_stall,
-                        context.source_reset_is_eof,
+                        io.write_stall,
+                        io.source_reset_is_eof,
                     )
                     .await?;
                 Ok(ledger.complete(RelayBackend::Buffered, started.elapsed()))
             }
             RelayBackend::Splice => {
-                self.run_splice(
-                    inbound,
-                    outbound,
-                    ledger,
-                    started,
-                    context.write_stall,
-                    context.source_reset_is_eof,
-                )
-                .await
+                self.run_splice(inbound, outbound, ledger, started, io)
+                    .await
             }
         }
     }
@@ -506,16 +545,12 @@ impl TcpRelay {
         outbound: &mut TcpStream,
         ledger: &TransferLedger,
         started: Instant,
-        write_stall: Option<Duration>,
-        source_reset_is_eof: bool,
+        io: RelayIo,
     ) -> io::Result<BackendRun> {
         let Some(splice) = &self.splice else {
             return ledger.decline(BackendDeclineReason::Disabled);
         };
-        match splice
-            .try_relay(inbound, outbound, ledger, write_stall, source_reset_is_eof)
-            .await?
-        {
+        match splice.try_relay(inbound, outbound, ledger, io).await? {
             Some(()) => Ok(ledger.complete(RelayBackend::Splice, started.elapsed())),
             None => ledger.decline(BackendDeclineReason::ResourceLimit),
         }
@@ -528,8 +563,7 @@ impl TcpRelay {
         _outbound: &mut TcpStream,
         ledger: &TransferLedger,
         _started: Instant,
-        _write_stall: Option<Duration>,
-        _source_reset_is_eof: bool,
+        _io: RelayIo,
     ) -> io::Result<BackendRun> {
         ledger.decline(BackendDeclineReason::UnsupportedOperatingSystem)
     }
@@ -1199,22 +1233,14 @@ impl SplicePool {
         inbound: &TcpStream,
         outbound: &TcpStream,
         ledger: &TransferLedger,
-        write_stall: Option<Duration>,
-        source_reset_is_eof: bool,
+        io: RelayIo,
     ) -> io::Result<Option<()>> {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
             return Ok(None);
         };
         if let Some(pool) = &self.pipes {
             let result = self
-                .try_relay_pooled(
-                    pool,
-                    inbound,
-                    outbound,
-                    ledger,
-                    write_stall,
-                    source_reset_is_eof,
-                )
+                .try_relay_pooled(pool, inbound, outbound, ledger, io)
                 .await;
             drop(permit);
             return result;
@@ -1232,16 +1258,7 @@ impl SplicePool {
             }
         }
         let _permit = permit;
-        let uplink = splice_direction(
-            inbound,
-            outbound,
-            &pipes.uplink,
-            None,
-            ledger,
-            true,
-            write_stall,
-            source_reset_is_eof,
-        );
+        let uplink = splice_direction(inbound, outbound, &pipes.uplink, None, ledger, true, io);
         let downlink = splice_direction(
             outbound,
             inbound,
@@ -1249,8 +1266,7 @@ impl SplicePool {
             self.downloads.as_ref(),
             ledger,
             false,
-            write_stall,
-            source_reset_is_eof,
+            io,
         );
         tokio::try_join!(uplink, downlink)?;
         Ok(Some(()))
@@ -1264,8 +1280,7 @@ impl SplicePool {
         inbound: &TcpStream,
         outbound: &TcpStream,
         ledger: &TransferLedger,
-        write_stall: Option<Duration>,
-        source_reset_is_eof: bool,
+        io: RelayIo,
     ) -> io::Result<Option<()>> {
         let Some(uplink_pipe) = pool.take() else {
             return Ok(None);
@@ -1281,16 +1296,8 @@ impl SplicePool {
             }
         }
         let result = {
-            let uplink = splice_direction(
-                inbound,
-                outbound,
-                &uplink_pipe.pair,
-                None,
-                ledger,
-                true,
-                write_stall,
-                source_reset_is_eof,
-            );
+            let uplink =
+                splice_direction(inbound, outbound, &uplink_pipe.pair, None, ledger, true, io);
             let downlink = splice_direction(
                 outbound,
                 inbound,
@@ -1298,8 +1305,7 @@ impl SplicePool {
                 self.downloads.as_ref(),
                 ledger,
                 false,
-                write_stall,
-                source_reset_is_eof,
+                io,
             );
             tokio::try_join!(uplink, downlink)
         };
@@ -1442,10 +1448,6 @@ impl PipePair {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one parameter per splice direction input"
-)]
 async fn splice_direction(
     source: &TcpStream,
     destination: &TcpStream,
@@ -1453,8 +1455,7 @@ async fn splice_direction(
     downloads: Option<&DownloadBudget>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
-    write_stall: Option<Duration>,
-    source_reset_is_eof: bool,
+    io: RelayIo,
 ) -> io::Result<()> {
     splice_pump(
         source,
@@ -1463,14 +1464,13 @@ async fn splice_direction(
         downloads,
         ledger,
         inbound_to_outbound,
-        write_stall,
-        source_reset_is_eof,
+        io,
     )
     .await?;
     rr_linux::socket::shutdown_write(destination)
         .map_err(io::Error::from)
         .or_else(|error| {
-            if source_reset_is_eof && is_peer_gone(&error) {
+            if io.source_reset_is_eof && is_peer_gone(&error) {
                 Ok(())
             } else {
                 Err(error)
@@ -1502,11 +1502,61 @@ async fn splice_owned_direction(
         downloads,
         ledger,
         inbound_to_outbound,
-        write_stall,
-        false,
+        RelayIo {
+            write_stall,
+            source_reset_is_eof: false,
+            batch_downlink: false,
+        },
     )
     .await?;
     destination.shutdown().await
+}
+
+/// Give a burst of short reads a chance to accumulate in the kernel.
+/// Applied only after the pipe has drained and accounting is complete.
+/// A long read or a small control message immediately breaks the streak.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DownloadBatch {
+    checkpoint: Option<(u64, Instant)>,
+    limited: bool,
+    previous_small: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl DownloadBatch {
+    const WINDOW: u64 = 2 * 1024 * 1024;
+    const DELAY: Duration = Duration::from_millis(1);
+
+    fn for_pipe(io: RelayIo, uplink: bool, capacity: usize) -> Option<Self> {
+        // A downgraded pipe can force short reads even on a busy link.
+        (io.batch_downlink && !uplink && capacity >= 64 * 1024).then(Self::default)
+    }
+
+    fn after_write(&mut self, bytes: usize, total: u64, clock: impl Fn() -> Instant) -> bool {
+        if total < Self::WINDOW {
+            return false;
+        }
+        // Skip the first window to avoid timing connection setup. A full sample must
+        // take at least 128 ms before we consider batching small reads.
+        if let Some((last, at)) = self.checkpoint {
+            if total - last >= Self::WINDOW {
+                let now = clock();
+                self.limited = now.duration_since(at) >= Duration::from_millis(128);
+                self.checkpoint = Some((total, now));
+            }
+        } else {
+            self.checkpoint = Some((total, clock()));
+        }
+        if !self.limited || !(1024..32 * 1024).contains(&bytes) {
+            self.previous_small = None;
+            return false;
+        }
+        let now = clock();
+        self.previous_small
+            .replace(now)
+            .is_some_and(|previous| now.duration_since(previous) <= Duration::from_millis(4))
+    }
 }
 
 /// Moves bytes source -> pipe -> destination until source EOF.
@@ -1523,10 +1573,6 @@ async fn splice_owned_direction(
 /// With `source_reset_is_eof`, a source reset ends the direction like an EOF;
 /// see [`RelayContext::source_reset_is_eof`].
 #[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one parameter per splice pump input"
-)]
 async fn splice_pump(
     source: &TcpStream,
     destination: &TcpStream,
@@ -1534,12 +1580,17 @@ async fn splice_pump(
     downloads: Option<&DownloadBudget>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
-    write_stall: Option<Duration>,
-    source_reset_is_eof: bool,
+    io: RelayIo,
 ) -> io::Result<()> {
     use tokio::io::Interest;
 
     let chunk_bytes = pipe.capacity();
+    let mut batch = DownloadBatch::for_pipe(io, inbound_to_outbound, chunk_bytes);
+    let RelayIo {
+        write_stall,
+        source_reset_is_eof,
+        ..
+    } = io;
     let mut probe = downloads
         .filter(|_| !inbound_to_outbound)
         .map(DownloadProbe::new);
@@ -1592,6 +1643,13 @@ async fn splice_pump(
             }
             pending = pending.saturating_sub(written);
             record(ledger, inbound_to_outbound, written)?;
+        }
+        if let Some(batch) = &mut batch
+            && batch.after_write(read, ledger.outbound_to_inbound(), Instant::now)
+        {
+            // The pipe is empty. No write deadline or payload is pending.
+            // This is a scheduling hint, subject to timer granularity.
+            tokio::time::sleep(DownloadBatch::DELAY).await;
         }
     }
 }

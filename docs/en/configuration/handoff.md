@@ -174,6 +174,18 @@ does not return. Without another checkout the pool keeps its usual
 renewal schedule. This can reduce delays after a short pause. It does
 not guarantee a fresh connection after a longer idle period.
 
+## TCP download batching on LINE
+
+On Linux, LINE can briefly defer its next read during a sustained
+Handoff TCP download using splice. After the first 2 MiB, LINE checks
+how long each subsequent 2 MiB window takes. If it takes at least
+128 ms, closely spaced short chunks can trigger a one-millisecond wait
+after LINE has forwarded the available chunk. A faster window turns
+batching off. Actual scheduling delay can exceed one millisecond.
+This saves CPU on some limited links. Data immediately following a
+burst on the same connection can take slightly longer to arrive.
+See [ADR 0095](../../adr/0095-batch-small-handoff-download-reads.md).
+
 ## TCP download send buffers
 
 On Linux a Handoff LANDING can increase the send buffer toward LINE for a

@@ -1378,3 +1378,130 @@ async fn download_capacity_outlives_a_direction_and_returns_on_session_cancellat
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(slots.available_permits(), 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_handoff_downlink_with_a_large_enough_pipe_can_batch() {
+    use super::{DownloadBatch, RelayIo};
+    let mut io = RelayIo {
+        write_stall: Some(Duration::from_secs(5)),
+        source_reset_is_eof: true,
+        batch_downlink: true,
+    };
+    assert!(DownloadBatch::for_pipe(io, false, 64 * 1024).is_some());
+    for capacity in [8192, 16 * 1024, 32 * 1024] {
+        assert!(DownloadBatch::for_pipe(io, false, capacity).is_none());
+    }
+    assert!(DownloadBatch::for_pipe(io, true, 512 * 1024).is_none());
+    io.batch_downlink = false;
+    assert!(DownloadBatch::for_pipe(io, false, 512 * 1024).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_batch_requires_slow_delivery_and_consecutive_short_reads() {
+    use super::DownloadBatch;
+    let mut batch = DownloadBatch::default();
+    let t = std::time::Instant::now();
+    let window = DownloadBatch::WINDOW;
+    let no_clock = || panic!("no clock on a fast or unmeasured chunk");
+    assert!(!batch.after_write(1448, window - 1, no_clock));
+    assert!(!batch.after_write(1448, window, || t));
+    assert!(!batch.after_write(1448, 2 * window - 1, no_clock));
+    let start = t + Duration::from_millis(128);
+    assert!(!batch.after_write(1448, 2 * window, || start));
+    let next = start + Duration::from_millis(4);
+    assert!(batch.after_write(1448, 2 * window + 1448, || next));
+    let after_idle = next + Duration::from_secs(1);
+    assert!(!batch.after_write(1448, 2 * window + 2896, || after_idle));
+    for boundary in [1, 1023, 32 * 1024, 64 * 1024] {
+        assert!(!batch.after_write(boundary, 2 * window + 8192, no_clock));
+        assert!(!batch.after_write(1024, 2 * window + 9216, || after_idle));
+        assert!(batch.after_write(32 * 1024 - 1, 2 * window + 65536, || after_idle));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_batch_withdraws_after_the_next_fast_window() {
+    use super::DownloadBatch;
+    let mut batch = DownloadBatch::default();
+    let start = std::time::Instant::now();
+    let window = DownloadBatch::WINDOW;
+    assert!(!batch.after_write(1448, window, || start));
+    let slow = start + Duration::from_millis(200);
+    assert!(!batch.after_write(1448, 2 * window, || slow));
+    assert!(batch.after_write(1448, 2 * window + 1448, || slow));
+    let fast = slow + Duration::from_millis(127);
+    assert!(!batch.after_write(1448, 3 * window, || fast));
+    assert!(!batch.after_write(1448, 3 * window + 1448, || panic!(
+        "no clock before next sample"
+    )));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn handoff_line_splice_keeps_the_tail_and_reverse_direction_after_a_bulk_burst() {
+    let payload: Vec<u8> = (0..4 * 1024 * 1024 + 4096)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    for pooled in [true, false] {
+        let budget = FdBudget::new(64);
+        let relay = TcpRelay::new(
+            TcpRelayConfig {
+                pipe_pool: pooled,
+                max_pooled_pipes: 2,
+                ..splice_policy()
+            },
+            budget.clone(),
+        )
+        .unwrap();
+        let (mut client, inbound) = tcp_pair().await;
+        let (outbound, mut peer) = tcp_pair().await;
+        let traffic = async {
+            let mut actual = vec![0; payload.len()];
+            let (write, read) =
+                tokio::join!(peer.write_all(&payload), client.read_exact(&mut actual));
+            write.unwrap();
+            read.unwrap();
+            assert!(actual == payload);
+            // Each small write must be delivered even when no more data
+            // or FIN is available to wake the receive side.
+            for byte in 0..4 {
+                let chunk = [byte; 1448];
+                peer.write_all(&chunk).await.unwrap();
+                let mut received = [0; 1448];
+                client.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, chunk);
+            }
+            client.write_all(b"pong").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut reverse = Vec::new();
+            peer.read_to_end(&mut reverse).await.unwrap();
+            assert_eq!(reverse, b"pong");
+            peer.write_all(b"x").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, b"x");
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                relay.relay_handoff_line(inbound, outbound, Duration::from_secs(5)),
+                traffic
+            )
+        })
+        .await
+        .unwrap();
+        let stats = result.unwrap();
+        assert_eq!(stats.backend(), RelayBackend::Splice);
+        assert_eq!(stats.inbound_to_outbound(), 4);
+        assert_eq!(
+            stats.outbound_to_inbound(),
+            payload.len() as u64 + 4 * 1448 + 1
+        );
+        drop(relay);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+    }
+}

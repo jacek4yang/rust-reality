@@ -17,7 +17,7 @@ use crate::protocol::handoff::{
 use crate::protocol::reality::tls13::{TlsApplicationReader, TlsApplicationWriter};
 use crate::server::handoff::{HandoffCarrier, HandoffLineError, TLS_APPLICATION_DATA};
 use crate::server::xudp::XudpSessionError;
-use crate::transport::{QuicStream, RelayContext, RelayDirection, RelayOutcome};
+use crate::transport::{QuicStream, RelayDirection, RelayOutcome};
 
 use super::VisionHandler;
 use super::abort::{PendingHandoffWriter, QuicTcpPeer, SocketAbortGuard};
@@ -206,16 +206,7 @@ impl VisionHandler {
         // another connection may have recycled those descriptor numbers into.
         let result = self
             .relay
-            .relay_owned(
-                client_stream,
-                handoff_stream,
-                // Both sockets carry the session's TLS records, whose own
-                // close semantics LANDING and the client enforce; a teardown
-                // reset from either side ends its direction like an EOF.
-                RelayContext::owned()
-                    .with_write_stall(self.io_timeout)
-                    .with_source_reset_as_eof(),
-            )
+            .relay_handoff_line(client_stream, handoff_stream, self.io_timeout)
             .await;
         result
             .map_err(HandoffLineError::Relay)

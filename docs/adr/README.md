@@ -135,3 +135,4 @@ of the law is what it is.
 | [0092](0092-stagger-accounted-tcp-candidates.md) | Stagger accounted TCP candidates | Accepted |
 | [0093](0093-preserve-active-handoff-cooldowns.md) | Preserve active Handoff cooldowns across small responses | Accepted |
 | [0094](0094-refresh-a-recent-handoff-burst-once.md) | Refresh a recent Handoff burst once | Accepted |
+| [0095](0095-batch-small-handoff-download-reads.md) | Batch small Handoff download reads on limited links | Accepted |
