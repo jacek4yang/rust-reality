@@ -1023,10 +1023,21 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
             .min(inner.policy.min_ready.max(1))
     };
     let local_slots = connecting_limit.saturating_sub(state.connecting);
-    let to_spawn = deficit
+    let mut to_spawn = deficit
         .max(startup)
         .min(local_slots)
         .min(inner.policy.refill_batch);
+    // A second batch can overlap dials that have not acquired their
+    // descriptors yet. Near pressure, keep one batch making progress
+    // instead of risking a pool-wide cancellation. The actual per-socket
+    // FD permit is always required, even if the estimate allows overlap.
+    let pending = state.connecting.saturating_add(to_spawn);
+    if to_spawn != 0
+        && pending > inner.policy.refill_batch
+        && !inner.fd_budget.below_pressure_with(2 * u64::from(pending))
+    {
+        to_spawn = inner.policy.refill_batch.saturating_sub(state.connecting);
+    }
     for index in 0..to_spawn {
         let extra = index >= deficit;
         let Some(global_permit) = inner.authority.try_connecting() else {

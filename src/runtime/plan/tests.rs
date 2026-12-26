@@ -665,10 +665,11 @@ fn the_bootstrap_topology_matches_the_documented_sizing() {
 }
 
 #[test]
-fn single_cpu_can_overlap_refills_without_growing_the_batch_or_idle_capacity() {
+fn small_machines_can_overlap_refills_without_growing_the_batch_or_idle_capacity() {
     for (cpus, ready, connecting, batch) in [
-        (1, 32, 16, 8),
-        (2, 64, 16, 16),
+        (1, 32, 32, 8),
+        (2, 64, 32, 16),
+        (3, 96, 32, 16),
         (4, 128, 32, 16),
         (8, 256, 64, 16),
     ] {

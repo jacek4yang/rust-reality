@@ -5,9 +5,9 @@ All notable user-facing changes to this project are documented in this file.
 ## [Unreleased]
 
 - Reduce cold TCP connects on high-latency paths. Handoff keeps unused
-  startup sockets briefly for follow-up requests. On one effective CPU,
-  warm TCP pools can refill two batches concurrently without increasing
-  their idle capacity.
+  startup sockets briefly for follow-up requests. On one to three effective
+  CPUs, each warm TCP pool can now have up to 32 dials in progress.
+  Overlapping batches require descriptor headroom. Idle limits stay unchanged.
 - Recover warm TCP connections sooner after a brief outage. Concurrent
   failures in one backoff window now count as one retry round in
   `pool_failure_streak`. Per-socket failure counters still count every dial.

@@ -1499,24 +1499,37 @@ async fn truncated_startup_sample_cannot_turn_a_single_arrival_into_sustained_lo
 
 #[tokio::test]
 async fn concurrent_failures_back_off_once_and_limit_recovery_to_the_reserve() {
+    for limit in [16, 32] {
+        check_failed_batches(limit).await;
+    }
+}
+
+async fn check_failed_batches(limit: u32) {
     use futures_util::StreamExt;
 
     let policy = WarmConnectionPolicy {
-        max_connecting: 16,
+        max_connecting: limit,
         refill_batch: 8,
         ..WarmConnectionPolicy::default()
     };
-    let (_fixture, pool) = primed_pool(&policy).await;
-    let inner = &pool.inner;
+    let (_fixture, mut pool) = primed_pool(&policy).await;
     for _ in 0..policy.min_ready {
         drop(pool.checkout().unwrap());
     }
+    assert_eq!(pool.inner.fd_budget.in_use(), 0);
+    if limit == 32 {
+        // Leave room for both address candidates of all 32 pending dials.
+        Arc::get_mut(&mut pool.inner).unwrap().fd_budget = FdBudget::new(128);
+    }
+    let inner = &pool.inner;
     super::lock(&inner.state).target_ready = policy.max_connecting;
     let mut dials = super::FuturesUnordered::new();
-    super::reconcile(inner, &mut dials);
-    super::reconcile(inner, &mut dials);
-    assert_eq!(dials.len(), 16);
-    for (expected, failures, delay) in [(1, 16, 100), (2, 20, 200)] {
+    for _ in 0..limit / policy.refill_batch {
+        super::reconcile(inner, &mut dials);
+    }
+    assert_eq!(dials.len(), limit as usize);
+    let initial = u64::from(limit);
+    for (expected, failures, delay) in [(1, initial, 100), (2, initial + 4, 200)] {
         time::resume();
         let mut completed = Vec::new();
         while let Some(mut outcome) = dials.next().await {
@@ -1553,4 +1566,55 @@ async fn concurrent_failures_back_off_once_and_limit_recovery_to_the_reserve() {
     pool.deactivate();
     assert_eq!(inner.authority.counts(), (0, 0));
     assert_eq!(inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn refill_overlap_requires_headroom_even_before_the_first_dial_is_polled() {
+    let policy = WarmConnectionPolicy {
+        max_connecting: 32,
+        max_ready: 32,
+        refill_batch: 8,
+        ..WarmConnectionPolicy::default()
+    };
+    let fixture = CoverFixture::start().await;
+    let authority = WarmPoolAuthority::new(&policy, 1, PressureGauge::new());
+    let budget = FdBudget::new(128);
+    let current = pool(&fixture, 101, &policy, authority.clone(), budget.clone());
+    let replacement = pool(&fixture, 102, &policy, authority.clone(), budget.clone());
+    for p in [&current, &replacement] {
+        p.inner.lifecycle.store(
+            super::LIFECYCLE_ACTIVE,
+            std::sync::atomic::Ordering::Release,
+        );
+        super::lock(&p.inner.state).target_ready = policy.max_ready;
+    }
+
+    // The high watermark is 120. Pending futures may consume two
+    // descriptors each even though none have run yet.
+    let held = budget.try_acquire(88).unwrap();
+    let mut dials = super::FuturesUnordered::new();
+    for _ in 0..4 {
+        super::reconcile(&current.inner, &mut dials);
+        assert_eq!(dials.len(), 8);
+        assert_eq!(budget.in_use(), 88);
+        assert_eq!(budget.pressure(), FdPressure::Normal);
+    }
+    drop(held);
+    for expected in [16, 24, 32, 32] {
+        super::reconcile(&current.inner, &mut dials);
+        assert_eq!(dials.len(), expected);
+    }
+    let mut other = super::FuturesUnordered::new();
+    super::reconcile(&replacement.inner, &mut other);
+    assert!(other.is_empty());
+    assert_eq!(authority.counts(), (0, 32));
+    current.deactivate();
+    super::cancel_speculative_dials(&current.inner, &mut dials);
+    super::reconcile(&replacement.inner, &mut other);
+    assert_eq!(other.len(), 8);
+    super::cancel_speculative_dials(&replacement.inner, &mut other);
+    replacement.deactivate();
+    assert_eq!(authority.counts(), (0, 0));
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(budget.underflows(), 0);
 }

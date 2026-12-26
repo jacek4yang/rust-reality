@@ -154,10 +154,15 @@ that window. The original deadline, the shorter of the shrink delay and
 half the socket lifetime, still applies. Only observed demand drives
 replenishment. A reload creates a new pool and can incur this cost again.
 
-With one effective CPU the shared TCP pool policy allows up to 16 dials
-in flight per pool, in batches of at most eight. This lets two batches
-overlap on a slow path. The minimum reserve stays at four. Resource
-pressure can still suspend refills and clear idle sockets.
+With one to three effective CPUs the shared warm TCP policy allows up to
+32 simultaneous dials per pool. One CPU submits at most eight per pass,
+two or three CPUs at most 16. A high request rate on a slow path can keep
+several batches in flight. The minimum reserve stays at four.
+
+Before overlapping batches, the pool checks for enough descriptor headroom
+for two address candidates per pending dial. With little headroom it limits
+new work to one batch at a time. Actual descriptor or memory pressure can
+still suspend refills and clear idle sockets.
 
 ## Optional QUIC streams for TCP
 

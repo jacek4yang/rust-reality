@@ -129,3 +129,4 @@ of the law is what it is.
 | [0086](0086-bound-handoff-probe-wait-and-download-credit.md) | Bound Handoff probe wait and download credit | Accepted |
 | [0087](0087-use-transfer-times-and-bound-quic-recovery.md) | Use transfer times and bound QUIC recovery | Accepted |
 | [0088](0088-refill-warm-tcp-pools-from-observed-demand.md) | Refill warm TCP pools from observed demand | Accepted |
+| [0089](0089-overlap-refills-with-descriptor-headroom.md) | Overlap refills with descriptor headroom | Accepted |
