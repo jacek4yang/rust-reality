@@ -20,8 +20,9 @@
 //! and a dynamic entry for the same name are independent slots with
 //! independent lifetimes, so the static TTL can never extend a dynamic
 //! answer and a dynamic answer can never satisfy a static lookup. One global
-//! table keeps the configured entry bound exact; both entries count against
-//! it.
+//! table counts both classes against the configured entry bound. If all
+//! slots are in flight, extra lookups can coalesce under the governor's
+//! limit, but cannot leave an oversized cache behind.
 //!
 //! Cancellation and accounting: every upstream query is a detached flight
 //! task holding one `DnsLookup` permit. Dropping a waiter never disturbs the
@@ -709,7 +710,7 @@ impl DnsResolver {
                         // claimed as well; only a table of purely in-flight
                         // entries may transiently exceed it, bounded by the
                         // governor's DNS permit count.
-                        if slots.len() >= self.inner.bounds.max_entries {
+                        if slots.len() == self.inner.bounds.max_entries {
                             evict_pressure(&self.inner, &mut slots, now);
                         }
                         let (sender, _) = broadcast::channel(1);
@@ -816,14 +817,16 @@ impl DnsResolver {
                     (slot, Ok((ips, expires)))
                 }
             };
-            match slot {
-                Some(slot) => insert_bounded(&inner, key, slot, now),
-                None => {
-                    inner
-                        .slots
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&key);
+            {
+                let mut slots = inner.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                // With more flights than cache slots, publish each answer to
+                // its waiters but retain none until the table fits again.
+                if let Some(slot) = slot
+                    && slots.len() <= inner.bounds.max_entries
+                {
+                    slots.insert(key, slot);
+                } else {
+                    slots.remove(&key);
                 }
             }
             let _ignored = sender.send(outcome);
@@ -879,15 +882,6 @@ fn filter_family(ips: &Arc<[IpAddr]>, family: IpFamily) -> Result<Arc<[IpAddr]>,
     Ok(Arc::from(filtered))
 }
 
-fn insert_bounded(inner: &ResolverInner, key: CacheKey, slot: Slot, now: Instant) {
-    let mut slots = inner.slots.lock().unwrap_or_else(PoisonError::into_inner);
-    // Replacing our own in-flight entry never grows the table.
-    if slots.len() >= inner.bounds.max_entries && !slots.contains_key(&key) {
-        evict_pressure(inner, &mut slots, now);
-    }
-    slots.insert(key, slot);
-}
-
 /// Makes room for a new entry: expired entries first, then the
 /// earliest-expiring cached entry. In-flight entries are never evicted;
 /// their waiters would otherwise lose the flight.
@@ -901,9 +895,9 @@ fn evict_pressure(inner: &ResolverInner, slots: &mut HashMap<CacheKey, Slot>, no
     if slots.len() >= inner.bounds.max_entries {
         let victim = slots
             .iter()
-            .filter_map(|(key, slot)| Some((key.clone(), slot.expires_at()?)))
+            .filter_map(|(key, slot)| Some((key, slot.expires_at()?)))
             .min_by_key(|(_, expires)| *expires)
-            .map(|(key, _)| key);
+            .map(|(key, _)| key.clone());
         if let Some(victim) = victim {
             slots.remove(&victim);
             inner.metrics.bump(&inner.metrics.evictions);

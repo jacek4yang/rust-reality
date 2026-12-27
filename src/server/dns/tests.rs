@@ -608,6 +608,67 @@ async fn timeouts_release_the_slot_and_recovery_works() {
     assert_eq!(addresses.as_ref(), &[v4(2)]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn completed_parallel_lookups_stay_within_the_shared_cache_bound() {
+    let cache = DnsCacheConfig {
+        max_entries: Some(2),
+        ..cache_config()
+    };
+    let timeout = Duration::from_secs(5);
+    let harness = build(
+        MockBackend::answering(vec![v4(1)], Some(Duration::from_secs(30))),
+        &cache,
+        timeout,
+        3,
+    );
+    // All three flights are admitted before the spawned backends run.
+    // A fourth request shares the first flight even while the table is full.
+    let resolver = &harness.resolver;
+    let (a, b, c, shared) = tokio::join!(
+        resolver.resolve("one.test", IpFamily::Any, timeout),
+        resolver.resolve_static("one.test", IpFamily::Any, timeout),
+        resolver.resolve("two.test", IpFamily::Any, timeout),
+        resolver.resolve("one.test", IpFamily::Any, timeout),
+    );
+    for result in [a, b, c, shared] {
+        assert_eq!(result.unwrap().as_ref(), &[v4(1)]);
+    }
+    assert_eq!(harness.backend.calls(), 3);
+    assert_eq!(resolver.metrics().coalesced, 1);
+    assert_eq!(resolver.cache_len(), 2);
+}
+
+#[test]
+fn cache_pressure_copies_at_most_one_name() {
+    let harness = build(
+        MockBackend::answering(vec![v4(1)], None),
+        &cache_config(),
+        Duration::from_secs(5),
+        1,
+    );
+    let resolver = &harness.resolver;
+    let mut slots = resolver.locked_slots();
+    let now = time::Instant::now();
+    let capacity = resolver.inner.bounds.max_entries;
+    for index in 0..capacity {
+        slots.insert(
+            super::CacheKey {
+                class: super::QueryClass::Dynamic,
+                name: format!("negative-{index}.test").into_boxed_str(),
+            },
+            super::Slot::Negative {
+                nxdomain: true,
+                expires: now + Duration::from_secs(10),
+            },
+        );
+    }
+    let allocations = allocation_counter::measure(|| {
+        super::evict_pressure(&resolver.inner, &mut slots, now);
+    });
+    assert_eq!(slots.len(), capacity - 1);
+    assert!(allocations.count_total <= 1, "{allocations:?}");
+}
+
 #[tokio::test]
 async fn cache_pressure_evicts_the_earliest_expiring_entry() {
     let cache = DnsCacheConfig {

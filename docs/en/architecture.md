@@ -218,8 +218,11 @@ can affect the decision. See [ADR 0081](../adr/0081-resolve-destinations-at-egre
 Configured static peers — the REALITY cover target and fixed
 SOCKS5/NXR/Handoff endpoints — are cached for `staticTtlSeconds` in **every**
 mode, including system; the operator owns that staleness trade-off, and static
-negative results are never cached. The whole cache is bounded by
-`maxEntries`, counting positive, negative, and in-flight entries.
+negative results are never cached. Positive, negative and in-flight entries
+share the `maxEntries` budget. If every slot is in flight, additional
+lookups can still coalesce under the governor's DNS limit. While the table
+exceeds `maxEntries`, completed lookups serve their waiters and release
+their slots without caching the answer.
 
 Identical concurrent lookups coalesce into one upstream flight whose waiters
 share the result, and every flight holds a `DnsLookup` admission permit from
