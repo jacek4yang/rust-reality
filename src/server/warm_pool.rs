@@ -770,7 +770,8 @@ type DialFuture = Pin<Box<dyn Future<Output = DialOutcome> + Send>>;
 
 async fn run_controller(inner: Arc<PoolInner>) {
     let mut dials = FuturesUnordered::<DialFuture>::new();
-    let maintenance = time::sleep_until(next_maintenance_deadline(&inner, Instant::now()));
+    let mut scheduled = next_maintenance_deadline(&inner, Instant::now());
+    let maintenance = time::sleep_until(scheduled);
     tokio::pin!(maintenance);
     let mut resource_pressure = inner.authority.pressure.state();
     let mut fd_pressure = inner.fd_budget.pressure();
@@ -789,20 +790,18 @@ async fn run_controller(inner: Arc<PoolInner>) {
         if inner.lifecycle.load(Ordering::Acquire) != LIFECYCLE_ACTIVE {
             break;
         }
-        tokio::select! {
+        let now = tokio::select! {
             biased;
             _ = &mut notified => {
                 let now = Instant::now();
                 adjust_if_due(&inner, now);
-                maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
+                now
             }
-            completed = dials.next(), if !dials.is_empty() => {
-                if let Some(outcome) = completed {
-                    handle_dial_completion(&inner, outcome);
-                    let now = Instant::now();
-                    adjust_if_due(&inner, now);
-                    maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
-                }
+            Some(outcome) = dials.next(), if !dials.is_empty() => {
+                handle_dial_completion(&inner, outcome);
+                let now = Instant::now();
+                adjust_if_due(&inner, now);
+                now
             }
             changed = inner.authority.pressure.wait_for_change(resource_pressure) => {
                 resource_pressure = changed;
@@ -811,7 +810,7 @@ async fn run_controller(inner: Arc<PoolInner>) {
                 }
                 let now = Instant::now();
                 prune_and_adjust(&inner, now);
-                maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
+                now
             }
             changed = inner.fd_budget.wait_for_pressure_change(fd_pressure) => {
                 fd_pressure = changed;
@@ -820,22 +819,32 @@ async fn run_controller(inner: Arc<PoolInner>) {
                 }
                 let now = Instant::now();
                 prune_and_adjust(&inner, now);
-                maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
+                now
             }
             () = &mut maintenance => {
                 let now = Instant::now();
+                if now < scheduled {
+                    // Only the first hit woke the controller. Later hits can
+                    // move the burst deadline, but never defer other work.
+                    let at = lock(&inner.state).last_demand + REVISIT;
+                    if now < at {
+                        maintenance.as_mut().reset(at.min(scheduled));
+                        continue;
+                    }
+                }
                 prune_and_adjust(&inner, now);
-                maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
+                now
             }
             () = inner.rearm_revisit.notified() => {
-                // Preserve earlier work and coalesce hits above the watermark.
                 let at = lock(&inner.state).last_demand + REVISIT;
                 if at < maintenance.deadline() {
                     maintenance.as_mut().reset(at);
                 }
                 continue;
             }
-        }
+        };
+        scheduled = next_maintenance_deadline(&inner, now);
+        maintenance.as_mut().reset(scheduled);
         reconcile(&inner, &mut dials);
     }
     drop(dials);

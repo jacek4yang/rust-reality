@@ -1621,11 +1621,20 @@ async fn refill_overlap_requires_headroom_even_before_the_first_dial_is_polled()
 
 #[tokio::test]
 async fn a_handoff_hit_above_the_watermark_arms_revisit_without_an_immediate_refill() {
+    check_coalesced_revisit(8, 1).await;
+}
+
+#[tokio::test]
+async fn a_later_hit_above_the_watermark_moves_the_revisit_without_extra_dials() {
+    check_coalesced_revisit(12, 2).await;
+}
+
+async fn check_coalesced_revisit(ready: u32, hits: u32) {
     use futures_util::FutureExt;
 
     let policy = WarmConnectionPolicy {
-        min_ready: 8,
-        max_ready: 8,
+        min_ready: ready,
+        max_ready: ready,
         ..WarmConnectionPolicy::default()
     };
     let (_fixture, pool) = primed_pool(&policy).await;
@@ -1633,20 +1642,22 @@ async fn a_handoff_hit_above_the_watermark_arms_revisit_without_an_immediate_ref
     let mut controller = Box::pin(super::run_controller(Arc::clone(&pool.inner)));
     assert!(controller.as_mut().now_or_never().is_none());
     let initial = pool.snapshot().refill;
-    // Seven ready sockets remain above the watermark of six. Only the
-    // controller's existing maintenance deadline should move earlier.
-    drop(pool.checkout().unwrap());
-    assert!(controller.as_mut().now_or_never().is_none());
-    time::sleep(super::REVISIT - super::ADAPT_INTERVAL).await;
+    for i in 0..hits {
+        if i > 0 {
+            time::advance(Duration::from_millis(90)).await;
+        }
+        drop(pool.checkout().unwrap());
+        assert!(controller.as_mut().now_or_never().is_none());
+    }
+    assert_eq!(pool.snapshot().ready, ready - hits);
+    assert!(ready - hits > super::low_watermark(ready));
+    // With two hits this is past the first timer, before the second.
+    time::sleep(super::REVISIT - Duration::from_millis(80)).await;
     assert!(controller.as_mut().now_or_never().is_none());
     assert_eq!(pool.snapshot().refill, initial);
-    time::sleep(super::ADAPT_INTERVAL * 2).await;
+    time::sleep(super::ADAPT_INTERVAL).await;
     assert!(controller.as_mut().now_or_never().is_none());
-    assert_eq!(
-        pool.snapshot().refill,
-        initial + 1,
-        "the new socket also fills the vacancy"
-    );
+    assert_eq!(pool.snapshot().refill, initial + u64::from(hits));
     pool.deactivate();
     assert!(controller.now_or_never().is_some());
     assert_eq!(pool.inner.fd_budget.in_use(), 0);
