@@ -65,6 +65,10 @@ Xray-compatible client
   **When upgrading from before v2.5.0, upgrade LANDING before LINE.**
   Test XUDP with both an IP address and a domain name. Older receivers
   can drop domain datagrams.
+- Handoff uses TCP by default. To also carry TCP sessions on authenticated
+  QUIC streams, configure [a dedicated UDP port](docs/en/configuration/handoff.md#optional-quic-streams-for-tcp)
+  on both nodes. LINE selects a transport for each new session. A session
+  already submitted to LANDING cannot move to a different transport.
 - The [warm TCP pool](docs/adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
   starts replacing its minimum reserve before idle expiry. This can save
   a TCP round trip when a request arrives as several connections expire.
@@ -113,7 +117,10 @@ Xray-compatible client
 
 ## Performance vs Xray-core
 
-v2.5.1 keeps the original measurements and hardware attribution in these
+See the [v2.6.0 download and page latency results](docs/en/performance.md#v260-release-evidence)
+for the new Handoff measurements.
+
+v2.6.0 keeps the original measurements and hardware attribution in these
 historical tables. For current provider decisions and the limits of the
 evidence, see
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md).
@@ -266,7 +273,7 @@ REALITY + Vision (SOCKS5 UDP ASSOCIATE / Mux `0x03`); it is not a raw UDP
 proxy inbound. NXR is not a public protocol and does not
 encrypt payload after its one-time authenticated request. The public protocol
 carries an end-to-end interoperability gate using an unmodified Xray-core
-26.7.28 client; operators must still review the threat model, firewall
+26.10.31 client. Operators must still review the threat model, firewall
 policy, cover target, and resource limits for their own VPS.
 
 ## Quick start

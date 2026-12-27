@@ -4,6 +4,10 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-27
+
+- Reduce LANDING queueing during busy TCP downloads. A Linux sender can
+  restore capacity if the path speeds up. See [ADR 0096](docs/adr/0096-adjust-handoff-download-queues.md).
 - Bound stalled relay buffer admission and abort a timed-out first write.
   Quiet authenticated reads still have no read deadline. Cancelling a
   pending relay resets the connection. Dial and handshake failures now
