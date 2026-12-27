@@ -139,3 +139,4 @@ of the law is what it is.
 | [0096](0096-adjust-handoff-download-queues.md) | Adjust Handoff download queues under TCP send pressure | Accepted |
 | [0097](0097-bound-raw-buffer-admission.md) | Bound raw buffer admission and preserve transport ownership | Accepted |
 | [0098](0098-own-pending-relay-sockets.md) | Own pending relay sockets across cancellation | Accepted |
+| [0099](0099-reject-aggregate-retransmission-tuning.md) | Reject splice tuning based on aggregate retransmissions | Rejected |

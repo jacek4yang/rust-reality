@@ -1,0 +1,135 @@
+{
+  "scope": "Local development diagnostics of TCP retransmissions, splice and shared download queues. No release qualification or live WAN estimate.",
+  "identities": {
+    "rr": {
+      "version": "2.6.0",
+      "sourceCommit": "7be7e5a09dcfa8d9b0458d70324f2def0e4d4ba3",
+      "binarySha256": "b3f3d3bdc0e9f3f900765c5d678ecc444cbcdeafbf96e85ca77c6a11eea7bb22"
+    },
+    "xray": {
+      "version": "26.12.22",
+      "sourceCommit": "cb0b20ee851d7fd68a903756b0c6ae3cd6486349",
+      "binarySha256": "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd"
+    },
+    "lab": {
+      "base": "rr",
+      "version": "2.6.0",
+      "sourceBlobId": "466f3230be991816f98094e847d1c45754ac28eb",
+      "sourceReceiptSha256": "bc9afc52c2a7d4ec97dba4dfa3787ccd6c31475f4b46f061f9bd7f0e92e8a70c",
+      "patchSha256": "ed1b22809a2dbc40e3f1aa4cd2179edaf2766827cd4cb43287fa7f1df5ac461e",
+      "binarySha256": "23ca0ba8b327811c7e9b50e057689fe4b00875901c5dcf796c7b4121e4773caf"
+    },
+    "rrDev": {
+      "version": "0.1.0",
+      "binarySha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c"
+    },
+    "labSource": "Base commit in lowercase hexadecimal, LF, then diagnostic patch. The lab build reports the Git blob ID of that input."
+  },
+  "receiptsSha256": {
+    "flowRaw": "7bf60af95cc6cfc55df15f978c89ac1b81baa8cbe6055ff2a06ffdf3ae99b59b",
+    "pipeRaw": "38e3d90834b9b81ad740dd5dd495a1d5f802b3302aeb092a1e525a25147a63cf",
+    "traceRaw": "0cf2456cac28d5803d9e75f0fbaae27851ca5164e7b9a1f993ff8b5a596ca9d9",
+    "traceSummary": "d0c2845d83fcb8fb63ff7472b61b32f546f670d05c1763a56e2590c86a697054",
+    "traceAnalysisManifest": "aa27db3980017d024568004fa2ba18aea10b481b45f827ee25163aaac6d2e1ad",
+    "ack2Raw": "83ea48209bf700fcddc583afbe7076c571d9ee44c2b309ac37a5bffa1acfb898",
+    "ack10Raw": "1958d115bf99cf9bc3403a1b331e8116a661766ee8d73d4eb5d922e18a312f2d",
+    "ackAggregateManifest": "c06eaa6a76077fbbf6e16113c252883673a850ee7080fec07b6ae09b66e0596e",
+    "handoffManifest": "c834f5e727f5dfeab1e1dab54ac16a02b6832a6337e05ce393ed841692e1d0f8",
+    "rawMethod": "For each run root named raw, sort files by relative name. Hash the concatenation of lowercase hexadecimal file SHA256, two spaces, relative name and LF. Manifest digests cover the original SHA256SUMS files."
+  },
+  "directMethod": [
+    "Linux 7.0.0-34-generic x86_64, BBR default, isolated namespaces, pinned CPUs. Stock Xray client to one Vision server over a 40 ms RTT, 100 Mbit/s veth with MTU 1500. Local TLS origin uses loopback. No configured loss. Compare arms within each series only.",
+    "Per run, 54 proxied HTTPS bodies and two direct controls verified, no extra GETs. Four serial, eight concurrent and 32 concurrent small requests precede a 32 MiB solo download and a 64 MiB mixed download. During mixed, 20 WSS echoes start at 400 ms every 200 ms and eight concurrent 16 KiB requests start at 2 s.",
+    "Rows in execution order. Rates divide body MiB by elapsed request seconds. Hot latency is the median first body byte across eight requests. WSS P95 is rank 19 of 20. CPU is process time summed across solo and mixed windows, including other activity. Scheduling, shared host load and small samples limit inference.",
+    "For all 36 untraced direct runs, ss close counters matched both namespaces' RetransSegs by phase and origin connection. All retransmitted segments were sent by the local origin on the two large transfers. No such segments on ingress, no TCPTimeouts. DSACK counts matched RetransSegs. Tail loss probes can outnumber retransmissions."
+  ],
+  "directColumns": ["job","soloRetransSegs","mixedRetransSegs","totalRetransBytes","totalLossProbes","soloMiBps","mixedMiBps","hotMedianMs","wssP95Ms","wssMaxMs","serverCpuMs"],
+  "flow": {
+    "servers": "rr and stock xray. The local origin sent 238 and 54 retransmitted segments respectively. Socket records locate these segments on loopback.",
+    "rows": [
+      ["rr-1",26,51,3879062,77,10.2081,10.7309,215.133,114.516,126.524,32.523],
+      ["xray-1",8,9,870298,18,10.1347,10.7104,310.057,98.32,127.255,53.41],
+      ["xray-2",9,10,1018229,20,10.1597,10.7021,313.485,97.791,127.09,48.327],
+      ["rr-2",31,51,4295914,82,10.187,10.7279,221.165,117.201,125.995,37.701],
+      ["rr-3",30,49,4029540,79,10.1963,10.7279,237.685,127.754,129.068,37.737],
+      ["xray-3",9,9,866431,21,10.1373,10.7012,296.189,97.303,126.666,54.779]
+    ]
+  },
+  "trace": {
+    "method": "Separate strace observation per server. Input is socket to pipe. Output is pipe to client socket. Trace order, descriptors, pipe sizes, exact byte balance and EOF identify each transfer. Xray switched pipes in the mixed transfer and read 8702 bytes before splice in both transfers.",
+    "columns": ["server","bodyMiB","pipeKiB","bytesEachLeg","clientFdBytes","positiveIn","positiveOut","againIn","againOut","partialOut","callsWithEof","groups","medianWritesPerGroup","writeGapP95Us","retryGapMedianUs","writeGapsAtLeast100ms","tracedServerCpuMs"],
+    "rows": [
+      ["rr",32,512,33600138,33606223,68,98,1,29,30,197,30,4,120182,119130,21,15.342],
+      ["rr",64,512,67199626,67205955,132,184,1,52,52,370,53,4,120061,119298.5,44,41.321],
+      ["xray",32,1024,33591436,33603803,37,66,0,29,29,133,30,2,120865,119254,21,26.043],
+      ["xray",64,1024,67190924,67203207,70,122,0,52,52,245,53,2,120629,119180.0,44,53.468]
+    ],
+    "limits": "Both arms accepted a median and maximum of 1433520 bytes between output EAGAIN boundaries. More calls per group did not reduce this size. Group size describes kernel acceptance only. Client FD bytes include earlier handshakes and exclude packet headers and retransmissions. Entry gaps include tracing and scheduling. CPU cannot be attributed to splice."
+  },
+  "pipe": {
+    "server": "lab, including control. Baseline pipe 512 KiB. big requests 1024 KiB. small limits read chunks to 64 KiB. low64 sets TCP_NOTSENT_LOWAT to 64 KiB. ack requests TCP_QUICKACK on the origin receiver at first output EAGAIN per chunk. ackread requests it after each positive input read.",
+    "appendColumns": ["soloChunkKiB","mixedChunkKiB"],
+    "rows": [
+      ["control-1",27,51,4248809,78,10.1947,10.7381,221.582,109.728,124.742,39.933,512,512],
+      ["big-1",8,18,1447196,27,10.1846,10.7311,266.202,114.626,127.385,37.171,1024,64],
+      ["low64-1",6,6,619944,12,10.2098,10.7251,261.845,119.142,126.137,61.601,512,512],
+      ["ack-1",6,9,846513,15,10.1896,10.7298,233.863,115.357,124.776,37.577,512,512],
+      ["small-1",16,28,2319996,44,10.2059,10.7471,210.303,121.126,126.667,36.993,64,64],
+      ["ackread-1",20,19,2346991,39,10.1949,10.7436,256.113,114.129,127.018,36.378,512,512],
+      ["ackread-2",21,18,1398008,39,10.185,10.7234,217.954,116.94,129.75,41.251,512,512],
+      ["small-2",15,19,1995193,34,10.2081,10.7288,209.993,127.586,128.221,48.164,64,64],
+      ["ack-2",4,19,1409961,23,10.1891,10.727,258.963,117.264,126.358,39.973,512,512],
+      ["low64-2",6,6,675929,12,10.1917,10.7259,230.736,115.325,125.597,57.138,512,512],
+      ["big-2",10,9,1027763,19,10.181,10.731,268.862,115.43,125.674,33.812,1024,1024],
+      ["control-2",30,52,4883438,82,10.2247,10.73,230.822,116.4,128.388,31.708,512,512],
+      ["control-3",25,55,4408360,80,10.2243,10.736,206.573,114.257,126.258,16.52,512,512],
+      ["big-3",24,11,1802664,35,10.2278,10.744,213.774,110.683,125.517,15.583,64,1024],
+      ["low64-3",6,7,782707,13,10.2209,10.7432,217.993,114.371,124.96,31.545,512,512],
+      ["ack-3",8,9,848455,17,10.2123,10.7449,207.207,114.0,126.695,17.986,512,512],
+      ["small-3",7,23,1515679,30,10.2175,10.7457,254.996,109.142,126.153,18.825,64,64],
+      ["ackread-3",9,15,1291565,24,10.214,10.7345,218.475,124.394,129.116,33.11,512,512]
+    ],
+    "limits": "Per-transfer chunk limits inferred from startup marker order, without connection IDs. Two big trials showed a 64 KiB limit on one long download each. Markers do not count successful socket option calls. low64 cut local retransmissions from 240 to 37 while increasing summed server CPU from 88.16 to 150.28 ms. ack cut them to 55 without a consistent page or echo gain."
+  },
+  "ackOriginDelay": {
+    "method": "Same lab control and ack modes with added symmetric delay only on the origin HTTPS loopback leg. Loopback kept MTU 65536 and offloads. Non-data segments are reverse segs_out minus data_segs_out on the two downloads and include control traffic.",
+    "appendColumns": ["soloChunkKiB","mixedChunkKiB","reverseNonDataSegs","originCpuMs"],
+    "rtt2ms": [
+      ["control-1",9,8,843177,19,10.1762,10.7196,267.053,127.48,128.281,61.181,64,8,364,146.571],
+      ["ack-1",15,13,1360862,29,10.1804,10.731,261.984,113.644,123.541,47.897,8,8,582,87.739],
+      ["ack-2",12,6,925820,21,10.1837,10.7327,260.267,116.576,126.392,47.789,8,8,510,85.241],
+      ["control-2",3,5,419030,10,10.1992,10.735,251.377,115.719,126.23,18.717,512,512,282,56.787],
+      ["control-3",14,6,1110387,23,10.2003,10.7346,251.702,124.474,125.659,29.869,8,8,537,55.855],
+      ["ack-3",9,6,775947,19,10.1994,10.7277,267.551,118.352,125.797,40.436,8,8,405,79.168]
+    ],
+    "rtt10ms": [
+      ["control-1",1,0,1077,3,10.1306,10.6941,277.871,126.59,126.909,20.384,512,512,308,55.861],
+      ["ack-1",0,1,1077,3,10.1039,10.6778,289.123,124.252,127.759,35.05,512,512,310,125.663],
+      ["ack-2",0,0,0,2,10.1275,10.6766,256.017,125.429,127.805,38.703,512,512,309,128.373],
+      ["control-2",0,0,0,2,10.0882,10.6753,243.16,123.55,126.695,38.974,512,512,307,133.722],
+      ["control-3",1,1,39389,4,10.1298,10.6778,249.875,124.315,125.51,35.537,512,512,314,128.457],
+      ["ack-3",0,1,1077,3,10.1087,10.6739,261.959,124.243,128.163,38.147,512,512,311,144.769]
+    ],
+    "limits": "At 2 ms the ack arm increased retransmissions from 45 to 61 and reverse non-data segments from 1183 to 1497. Pipe limits were unequal. At 10 ms all six runs had 512 KiB limits and only three versus two retransmissions, with server CPU rising from 94.90 to 111.90 ms. These data do not support a general QUICKACK change."
+  },
+  "handoff": {
+    "method": "Separate two-hop series with rr at LINE and LANDING. Stock Xray ingress, 100 ms private TCP RTT at 100 Mbit/s, 64 MiB download. After 12 s idle, an echo and ping precede the download. 28 WSS echoes start at 400 ms, spaced 200 ms. Six small requests start at 2.5 s. All 13 proxied bodies, two controls and 14 TCP sessions verified per run.",
+    "columns": ["run","socketQuery","medianPeriodMs","lineLoopRetrans","originLoopRetrans","peakDownBacklogBytes","returnMedianMsAt1To1p8s","wssMaxMs","wssMaxFrom2sMs","bulkMs"],
+    "rows": [
+      [1,"dump",20.043,1,7,3158358,249.734,302.902,130.904,6356.144],
+      [2,"dump",19.623,1,35,3149274,247.949,301.642,128.621,6355.48],
+      [3,"dump",17.611,1,66,3146246,247.935,302.139,134.074,6353.543],
+      [4,"target",2.0,1,59,3168956,248.412,299.357,129.11,6355.523]
+    ],
+    "observations": "No retransmissions were recorded on the private hop. In every run the five echoes sent at 1.0 through 1.8 s were the only ones above 200 ms. Full-table queries in the first three runs exceeded the 10 ms polling target. The fourth used targeted TCP_INFO for both private sockets and peers at 2 ms median spacing. Counter crossings bound the return leg without packet timestamps.",
+    "targetColumns": ["sendMs","returnMs","privateReturnLowerMs","backlogBytes","bbrPacingGain"],
+    "targetTail": [
+      [1000.061,227.242,224.001,2870544,2.88671875],
+      [1200.047,248.412,245.999,3129592,2.88671875],
+      [1399.988,249.024,245.999,3117480,2.88671875],
+      [1600.045,249.15,245.973,3122022,2.88671875],
+      [1800.048,200.119,197.931,2502796,0.34375]
+    ],
+    "limits": "During saturation the five return times were within 2.41 ms of downlink backlog divided by 12500 bytes per ms. This proxy includes netem propagation and cannot measure individual packet residence. The evidence supports startup queueing on this shaped link only."
+  }
+}
