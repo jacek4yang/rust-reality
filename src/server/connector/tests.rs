@@ -425,6 +425,42 @@ async fn cancelling_a_pending_dial_returns_its_descriptor_reservation() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_single_address_honors_the_deadline_before_and_after_connect() {
+    use futures_util::FutureExt;
+
+    let timeout = Duration::from_millis(20);
+    let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+    for expired in [false, true] {
+        let deadline = Instant::now() + timeout;
+        let budget = FdBudget::new(1);
+        let mut dial = Box::pin(race_with(
+            test_planner(DialPolicy::Ipv4Only, 250),
+            vec![address],
+            deadline,
+            timeout,
+            Some(budget.clone()),
+            move |address| async move {
+                if !expired {
+                    time::sleep_until(deadline).await;
+                }
+                Ok(address)
+            },
+        ));
+        if !expired {
+            assert!(dial.as_mut().now_or_never().is_none());
+            assert_eq!(budget.in_use(), 1);
+        }
+        time::sleep(timeout * 2).await;
+        assert!(matches!(
+            dial.await,
+            Err(DestinationConnectError::TimedOut { .. })
+        ));
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.peak_in_use(), u64::from(!expired));
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn failed_and_timed_out_dials_return_acquired_descriptor_permits() {
     let budget = FdBudget::new(1);
@@ -863,6 +899,75 @@ async fn accounted_same_family_keeps_fast_path_and_recycles_a_refusal_immediatel
         drop(permit);
         assert_eq!(budget.in_use(), 0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_last_candidate_frees_its_permit_while_the_first_is_pending() {
+    use futures_util::FutureExt;
+
+    let mut addresses = same_family_candidates();
+    addresses.truncate(2);
+    let first = addresses[0];
+    let budget = FdBudget::new(2);
+    let timeout = Duration::from_secs(10);
+    let mut dial = Box::pin(race_with(
+        test_planner(DialPolicy::Ipv4Only, 250),
+        addresses,
+        Instant::now() + timeout,
+        timeout,
+        Some(budget.clone()),
+        move |address| async move {
+            if address == first {
+                std::future::pending::<()>().await;
+            }
+            Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+        },
+    ));
+    assert!(dial.as_mut().now_or_never().is_none());
+    time::sleep(Duration::from_millis(300)).await;
+    assert!(dial.as_mut().now_or_never().is_none());
+    assert_eq!(budget.peak_in_use(), 2);
+    assert_eq!(budget.in_use(), 1);
+    drop(dial);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_alternate_wins_before_replacing_a_refused_candidate() {
+    let addresses = same_family_candidates();
+    let (first, second) = (addresses[0], addresses[1]);
+    let started = Instant::now();
+    let ready = started + Duration::from_millis(500);
+    let budget = FdBudget::new(2);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&attempts);
+    let (winner, permit) = race_with(
+        test_planner(DialPolicy::Ipv4Only, 250),
+        addresses,
+        started + Duration::from_secs(10),
+        Duration::from_secs(10),
+        Some(budget.clone()),
+        move |address| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if address != first && address != second {
+                    std::future::pending::<()>().await;
+                }
+                time::sleep_until(ready).await;
+                if address == first {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                Ok(address)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(winner, second);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(budget.peak_in_use(), 2);
+    drop(permit);
+    assert_eq!(budget.in_use(), 0);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

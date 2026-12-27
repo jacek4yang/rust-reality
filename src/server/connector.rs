@@ -522,6 +522,10 @@ where
     C: Fn(SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: std::future::Future<Output = io::Result<T>> + Send + 'static,
 {
+    let started = Instant::now();
+    if started >= deadline {
+        return Err(DestinationConnectError::TimedOut { timeout });
+    }
     let permit = match fd_budget.as_ref() {
         Some(budget) => Some(
             budget
@@ -530,14 +534,20 @@ where
         ),
         None => None,
     };
-    let started = Instant::now();
-    let outcome = time::timeout_at(deadline, connector(address)).await;
+    // timeout_at polls the socket first, even on a late wakeup.
+    let outcome = time::timeout_at(deadline, connector(address))
+        .await
+        .map_err(|_| DestinationConnectError::TimedOut { timeout })?;
+    let finished = Instant::now();
+    if finished >= deadline {
+        return Err(DestinationConnectError::TimedOut { timeout });
+    }
     match outcome {
-        Ok(Ok(value)) => {
-            planner.record_success(AddressFamily::of(address.ip()), started.elapsed());
+        Ok(value) => {
+            planner.record_success(AddressFamily::of(address.ip()), finished - started);
             Ok((value, permit))
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             planner.environment().record_connect_error(
                 AddressFamily::of(address.ip()),
                 &error,
@@ -545,7 +555,6 @@ where
             );
             Err(DestinationConnectError::Io(error))
         }
-        Err(_) => Err(DestinationConnectError::TimedOut { timeout }),
     }
 }
 
@@ -578,6 +587,7 @@ where
     let mut active = [None; 2];
     let mut recycled = None;
     let mut next = 0;
+    let mut launch = true;
     let mut launch_at = Instant::now();
     let mut fd_blocked = false;
     let mut last_error = None;
@@ -587,7 +597,7 @@ where
         if now >= deadline {
             return Err(DestinationConnectError::TimedOut { timeout });
         }
-        if next < addresses.len() && now >= launch_at && !fd_blocked {
+        if launch && next < addresses.len() {
             let permit = match &fd_budget {
                 None => None,
                 Some(budget) => recycled
@@ -659,7 +669,14 @@ where
                 active[1] = None;
                 result
             }
-            () = time::sleep_until(wake) => continue,
+            () = async {
+                if wake > now {
+                    time::sleep_until(wake).await;
+                }
+            } => {
+                launch = true;
+                continue;
+            }
         };
         if Instant::now() >= deadline {
             return Err(DestinationConnectError::TimedOut { timeout });
@@ -682,8 +699,11 @@ where
                     planner.hard_failure_penalty(),
                 );
                 last_error = Some(error);
-                recycled = result.permit;
+                recycled = result.permit.filter(|_| next < addresses.len());
                 fd_blocked = false;
+                // Poll a surviving attempt before reusing the failed one's
+                // slot. If it is pending the timer branch is ready immediately.
+                launch = first.is_none() && second.is_none();
                 launch_at = Instant::now();
             }
         }
