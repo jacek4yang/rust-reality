@@ -238,6 +238,9 @@ impl VisionHandler {
         Self {
             outbounds,
             routing,
+            #[cfg(target_os = "linux")]
+            relay: relay.with_ingress_pacing(),
+            #[cfg(not(target_os = "linux"))]
             relay,
             request_timeout: Duration::from_millis(governor.handshake_timeout_ms),
             io_timeout: WRITE_STALL_TIMEOUT,

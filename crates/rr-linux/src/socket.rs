@@ -32,7 +32,7 @@ use rustix::{
 const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 
 /// A snapshot of the kernel's RTT and rate estimates for a TCP socket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TcpDelivery {
     /// Minimum round-trip time in microseconds.
     pub min_rtt_us: u32,
@@ -42,6 +42,16 @@ pub struct TcpDelivery {
     pub bytes_per_second: u64,
     /// Current pacing rate in bytes per second.
     pub pacing_bytes_per_second: u64,
+    /// Cumulative bytes acknowledged on this connection, including prior protocol data.
+    pub bytes_acked: u64,
+    /// Configured pacing ceiling in bytes per second, distinct from the current rate.
+    pub max_pacing_rate: u64,
+    /// Cumulative retransmissions on this connection.
+    pub total_retrans: u32,
+    /// The application limited the delivery rate sample.
+    pub app_limited: bool,
+    /// Queued bytes that have not yet been sent.
+    pub not_sent: u32,
 }
 
 impl TcpDelivery {
@@ -56,6 +66,11 @@ impl TcpDelivery {
             rtt_us: info.tcpi_rtt,
             bytes_per_second: info.tcpi_delivery_rate,
             pacing_bytes_per_second: info.tcpi_pacing_rate,
+            bytes_acked: info.tcpi_bytes_acked,
+            max_pacing_rate: info.tcpi_max_pacing_rate,
+            total_retrans: info.tcpi_total_retrans,
+            app_limited: info.tcpi_delivery_rate_app_limited() != 0,
+            not_sent: info.tcpi_notsent_bytes,
         })
     }
 }
@@ -88,6 +103,69 @@ pub fn tcp_delivery(fd: impl AsFd) -> Result<TcpDelivery, Errno> {
         return Err(crate::errno::last_error());
     }
     TcpDelivery::from_info(&info, len as usize)
+}
+
+/// Checks the congestion controller selected on this particular TCP socket.
+///
+/// # Errors
+///
+/// Returns the socket error or `OPNOTSUPP` for a malformed algorithm name.
+pub fn tcp_uses_bbr(fd: impl AsFd) -> Result<bool, Errno> {
+    use rustix::fd::AsRawFd;
+
+    // rustix's TCP_CONGESTION getter requires alloc and returns a String.
+    let mut name = [0_u8; 16];
+    let mut len = libc::socklen_t::try_from(name.len()).map_err(|_| Errno::OVERFLOW)?;
+    // SAFETY: the borrowed socket and the entire output buffer remain live for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(crate::errno::last_error());
+    }
+    let bytes = name.get(..len as usize).ok_or(Errno::OPNOTSUPP)?;
+    let algorithm = core::ffi::CStr::from_bytes_until_nul(bytes).map_err(|_| Errno::OPNOTSUPP)?;
+    Ok(algorithm.to_bytes() == b"bbr")
+}
+
+/// Sets the socket's pacing ceiling in bytes per second.
+///
+/// The caller owns policy. Check [`tcp_delivery`] before taking over an
+/// unlimited socket and restore its original ceiling only while the installed
+/// value still belongs to this transfer.
+///
+/// # Errors
+///
+/// Returns the socket error or `OPNOTSUPP` on a target without a 64-bit
+/// Linux unsigned long. Never truncate a rate or the unlimited sentinel.
+pub fn set_max_pacing_rate(fd: impl AsFd, bytes_per_second: u64) -> Result<(), Errno> {
+    use rustix::fd::AsRawFd;
+
+    if size_of::<libc::c_ulong>() != size_of::<u64>() {
+        return Err(Errno::OPNOTSUPP);
+    }
+    let len = libc::socklen_t::try_from(size_of::<u64>()).map_err(|_| Errno::OVERFLOW)?;
+    // SAFETY: the socket is borrowed and the kernel copies the u64 during the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MAX_PACING_RATE,
+            core::ptr::from_ref(&bytes_per_second).cast(),
+            len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(crate::errno::last_error())
+    }
 }
 
 /// Returns the current kernel send buffer size in bytes.
@@ -316,6 +394,11 @@ pub(crate) mod tests {
         info.tcpi_rtt = 125;
         info.tcpi_delivery_rate = 1 << 33;
         info.tcpi_pacing_rate = 1 << 34;
+        info.tcpi_bytes_acked = 1 << 35;
+        info.tcpi_max_pacing_rate = 1 << 36;
+        info.tcpi_total_retrans = 23;
+        info.set_tcpi_delivery_rate_app_limited(1);
+        info.tcpi_notsent_bytes = 456;
         let end = core::mem::offset_of!(tcp_info, tcpi_delivery_rate) + size_of::<u64>();
         assert_eq!(
             TcpDelivery::from_info(&info, end - 1),
@@ -328,8 +411,65 @@ pub(crate) mod tests {
                 rtt_us: 125,
                 bytes_per_second: 1 << 33,
                 pacing_bytes_per_second: 1 << 34,
+                bytes_acked: 1 << 35,
+                max_pacing_rate: 1 << 36,
+                total_retrans: 23,
+                app_limited: true,
+                not_sent: 456,
             })
         );
+    }
+
+    #[test]
+    fn pacing_operations_preserve_descriptor_errors() {
+        use rustix::io::Errno;
+
+        let (read, _write) = rustix::pipe::pipe().unwrap();
+        assert_eq!(super::tcp_delivery(&read), Err(Errno::NOTSOCK));
+        assert_eq!(super::tcp_uses_bbr(&read), Err(Errno::NOTSOCK));
+        let error = if cfg!(target_pointer_width = "64") {
+            Errno::NOTSOCK
+        } else {
+            Errno::OPNOTSUPP
+        };
+        assert_eq!(super::set_max_pacing_rate(&read, 1), Err(error));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn pacing_ceiling_is_socket_local_and_restorable() {
+        use rustix::io::Errno;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (other, _) = listener.accept().unwrap();
+        let original = match super::tcp_delivery(&peer) {
+            Err(Errno::OPNOTSUPP | Errno::NOPROTOOPT) => return,
+            sample => sample.unwrap().max_pacing_rate,
+        };
+        if original != u64::MAX {
+            return;
+        }
+        let bbr = match super::tcp_uses_bbr(&peer) {
+            Err(Errno::OPNOTSUPP | Errno::NOPROTOOPT) => return,
+            result => result.unwrap(),
+        };
+        let other_rate = super::tcp_delivery(&other).unwrap().max_pacing_rate;
+        let cap = (1_u64 << 33) + 1_000_000;
+        match super::set_max_pacing_rate(&peer, cap) {
+            Err(Errno::OPNOTSUPP | Errno::NOPROTOOPT) => return,
+            result => result.unwrap(),
+        }
+        let observed = super::tcp_delivery(&peer);
+        let unchanged = super::tcp_delivery(&other);
+        super::set_max_pacing_rate(&peer, original).unwrap();
+        assert_eq!(observed.unwrap().max_pacing_rate, cap);
+        assert_eq!(unchanged.unwrap().max_pacing_rate, other_rate);
+        assert_eq!(
+            super::tcp_delivery(&peer).unwrap().max_pacing_rate,
+            original
+        );
+        assert_eq!(super::tcp_uses_bbr(&peer).unwrap(), bbr);
     }
 
     #[test]

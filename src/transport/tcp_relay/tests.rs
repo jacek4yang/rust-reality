@@ -1567,6 +1567,7 @@ fn earlier_download_feedback_is_limited_to_the_original_window() {
             rtt_us: delay,
             bytes_per_second: bdp * 10,
             pacing_bytes_per_second: bdp * 30,
+            ..TcpDelivery::default()
         };
         let mut resized = false;
         let written = DownloadProbe::FIRST + DownloadProbe::SAMPLE_STEP;
@@ -1598,6 +1599,7 @@ fn download_review_reduces_once_then_reopens_only_after_delivery_recovers() {
         rtt_us: 120_000,
         bytes_per_second: 24_000_000,
         pacing_bytes_per_second: 67_000_000,
+        ..TcpDelivery::default()
     };
     let mib = DownloadProbe::SAMPLE_STEP;
     let mut review = |n, sample, expected| {
@@ -1665,6 +1667,7 @@ fn download_review_preserves_headroom_and_stops_after_a_failed_resize() {
         rtt_us: 135_000,
         bytes_per_second: 36_000_000,
         pacing_bytes_per_second: 100_000_000,
+        ..TcpDelivery::default()
     };
     for observation in [
         TcpDelivery {
@@ -1894,4 +1897,25 @@ async fn first_quic_chunk_renews_its_deadline_after_every_partial_write() {
     result.expect("each write progressed within its own window");
     assert_eq!(reader.read_u8().await.unwrap(), b'c');
     assert_eq!(ledger.outbound_to_inbound(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ingress_pacing_is_local_to_one_relay_clone_and_never_overrides_landing() {
+    use super::DownloadPolicy;
+
+    let original = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(64)).unwrap();
+    let public = original.clone().with_ingress_pacing();
+    assert!(original.splice.as_ref().unwrap().downloads.is_none());
+    assert!(matches!(
+        public.splice.as_ref().unwrap().downloads,
+        Some(DownloadPolicy::Ingress)
+    ));
+    let landing = original.with_landing_downloads(1, true, || true);
+    for relay in [landing.clone(), landing.with_ingress_pacing()] {
+        assert!(matches!(
+            relay.splice.as_ref().unwrap().downloads,
+            Some(DownloadPolicy::Landing(_))
+        ));
+    }
 }

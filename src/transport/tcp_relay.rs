@@ -102,6 +102,9 @@ struct RelayIo {
 pub(crate) mod pending;
 use pending::PendingSocket;
 
+#[cfg(target_os = "linux")]
+mod startup;
+
 impl TcpRelay {
     /// Compiles immutable relay settings and pre-reserves all pool metadata.
     ///
@@ -131,6 +134,16 @@ impl TcpRelay {
         })
     }
 
+    /// Opt in only on the public Vision handler's private relay clone.
+    /// A relay already managing landing queues keeps that policy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_ingress_pacing(mut self) -> Self {
+        if let Some(pool) = &mut self.splice {
+            pool.downloads.get_or_insert(DownloadPolicy::Ingress);
+        }
+        self
+    }
+
     /// Allows a bounded number of busy TCP downloads to outgrow the
     /// kernel's small automatic send limit on a Handoff landing.
     #[cfg(target_os = "linux")]
@@ -141,11 +154,11 @@ impl TcpRelay {
         available: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         if let Some(pool) = &mut self.splice {
-            pool.downloads = Some(DownloadBudget {
+            pool.downloads = Some(DownloadPolicy::Landing(DownloadBudget {
                 slots: Arc::new(Semaphore::new(slots)),
                 limit_unsent,
                 available: Arc::new(available),
-            });
+            }));
         }
         self
     }
@@ -1118,6 +1131,13 @@ pub(crate) const LANDING_SEND_REQUEST: u32 = 4 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
+enum DownloadPolicy {
+    Ingress,
+    Landing(DownloadBudget),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct DownloadBudget {
     limit_unsent: bool,
     slots: Arc<Semaphore>,
@@ -1278,7 +1298,7 @@ impl<'a> DownloadProbe<'a> {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct SplicePool {
-    downloads: Option<DownloadBudget>,
+    downloads: Option<DownloadPolicy>,
     permits: Arc<Semaphore>,
     fd_budget: FdBudget,
     pipes: Option<PipePool>,
@@ -1540,7 +1560,7 @@ async fn splice_direction(
     source: &TcpStream,
     destination: &TcpStream,
     pipe: &PipePair,
-    downloads: Option<&DownloadBudget>,
+    downloads: Option<&DownloadPolicy>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
     io: RelayIo,
@@ -1578,7 +1598,7 @@ async fn splice_owned_direction(
     source: &mut OwnedReadHalf,
     destination: &mut OwnedWriteHalf,
     pipe: &PipePair,
-    downloads: Option<&DownloadBudget>,
+    downloads: Option<&DownloadPolicy>,
     ledger: &TransferLedger,
     inbound_to_outbound: bool,
     write_stall: Option<Duration>,
@@ -1656,12 +1676,43 @@ impl DownloadBatch {
 /// chunk's splice-in and splice-out steps: steady progress never times out,
 /// while a stalled peer ends the direction with [`io::ErrorKind::TimedOut`]
 /// instead of parking on its pipes and permits forever. `None` keeps the
-/// unbounded behavior and constructs no timer at all.
+/// unbounded behavior without arming a write deadline.
 ///
 /// With `source_reset_is_eof`, a source reset ends the direction like an EOF;
 /// see [`RelayContext::source_reset_is_eof`].
 #[cfg(target_os = "linux")]
 async fn splice_pump(
+    source: &TcpStream,
+    destination: &TcpStream,
+    pipe: &PipePair,
+    downloads: Option<&DownloadPolicy>,
+    ledger: &TransferLedger,
+    inbound_to_outbound: bool,
+    io: RelayIo,
+) -> io::Result<()> {
+    let policy = downloads.filter(|_| !inbound_to_outbound && ledger.activity().is_some());
+    let budget = match policy {
+        Some(DownloadPolicy::Landing(budget)) => Some(budget),
+        _ => None,
+    };
+    let transfer = splice_transfer(
+        source,
+        destination,
+        pipe,
+        budget,
+        ledger,
+        inbound_to_outbound,
+        io,
+    );
+    if matches!(policy, Some(DownloadPolicy::Ingress)) {
+        startup::watch(destination, ledger, transfer).await
+    } else {
+        transfer.await
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn splice_transfer(
     source: &TcpStream,
     destination: &TcpStream,
     pipe: &PipePair,
@@ -1679,9 +1730,7 @@ async fn splice_pump(
         source_reset_is_eof,
         ..
     } = io;
-    let mut probe = downloads
-        .filter(|_| !inbound_to_outbound)
-        .map(DownloadProbe::new);
+    let mut probe = downloads.map(DownloadProbe::new);
     let mut idle = write_stall.map(|_| IdleDeadline::new());
     loop {
         let read = source
