@@ -4,6 +4,16 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Honor the Handoff TCP pool's eight-second refresh after a single
+  checkout above the refill watermark. Count a new reserve connection
+  toward the same refresh to avoid a redundant dial.
+- Reset interrupted Vision transfers even during framed reads, Direct
+  handoff and cancellation before the first poll. Preserve graceful
+  half-close on a normal end of stream.
+- Keep the measured TCP preference when a slow Handoff QUIC transfer ends
+  under resource pressure. This cannot start a speculative connection or
+  extend idle retention while the pool is under pressure.
+
 ## [2.6.0] - 2026-12-27
 
 - Reduce LANDING queueing during busy TCP downloads. A Linux sender can

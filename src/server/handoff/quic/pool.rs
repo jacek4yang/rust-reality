@@ -90,11 +90,10 @@ impl Demand {
         &mut self.transfers[key as usize % STREAMS as usize]
     }
 
-    fn completed(&mut self, key: u64, sample: Transfer, now: Instant) {
+    /// Record real traffic even when a new carrier cannot be admitted.
+    /// Return whether this completion qualifies for bulk warming.
+    fn completed(&mut self, key: u64, sample: Transfer, now: Instant) -> bool {
         let bulk = sample.bulk();
-        if bulk {
-            self.last_bulk = Some(now);
-        }
         let slot = self.slot(key);
         if bulk {
             let history = slot
@@ -151,6 +150,7 @@ impl Demand {
                 *slot = None;
             }
         }
+        bulk
     }
 
     // A client can open the next connection before the previous QUIC
@@ -591,14 +591,13 @@ impl Pool {
         key: u64,
         sample: Transfer,
     ) {
-        let bulk = sample.bulk();
         let mut state = self.lock();
-        if state.retired || (bulk && !self.allowed(budget)) {
+        if state.retired {
             return;
         }
         let now = Instant::now();
-        state.demand.completed(key, sample, now);
-        if bulk {
+        if state.demand.completed(key, sample, now) && self.allowed(budget) {
+            state.demand.last_bulk = Some(now);
             self.dial(&mut state, address, connector, budget, timeout, now);
         }
     }

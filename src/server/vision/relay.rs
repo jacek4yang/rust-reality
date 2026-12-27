@@ -8,6 +8,7 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::{
+    io::AsyncWrite,
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
     time::Instant,
 };
@@ -15,12 +16,15 @@ use tokio::{
 use rr_session::{PairRendezvous, RendezvousStep};
 
 use crate::io_activity::{SESSION_IDLE_WINDOW, SessionActivity};
+use crate::protocol::reality::tls13::IdleDeadline;
 use crate::server::direct::{
-    DirectHandoff, Direction, DirectionState, InvalidTransition, RawRelayGrant,
+    DirectHandoff, Direction, DirectionState, InvalidTransition, RawDecision, RawRelayGrant,
 };
+use crate::transport::tcp_relay::pending::PendingSocket;
 use crate::transport::{DirectionalRelayContext, RelayContext, RelayDirection, TcpRelay};
 
-use super::error::{VisionSessionError, is_benign_teardown};
+use super::error::{VisionSessionError, idle_failure, is_benign_teardown};
+use super::framing::length_u64;
 use super::stats::{BoundaryBytes, DirectionStats};
 
 pub(super) async fn join_directions(
@@ -47,6 +51,79 @@ pub(super) struct SessionContext<'session> {
     pub(super) timeout: Duration,
     pub(super) handoff: &'session DirectHandoff,
     pub(super) relay: &'session TcpRelay,
+}
+
+/// Flush bytes read ahead after the final framed write, before either TCP
+/// or QUIC may enter raw mode. Release the read buffer before the long relay.
+pub(super) async fn drain_boundary(
+    context: &SessionContext<'_>,
+    direction: Direction,
+    destination: &mut (impl AsyncWrite + Unpin),
+    pending: Vec<u8>,
+    bytes: u64,
+) -> Result<u64, VisionSessionError> {
+    let handoff = context.handoff;
+    handoff
+        .advance(direction, DirectionState::DirectPending)
+        .map_err(VisionSessionError::DirectTransition)?;
+    if !pending.is_empty() {
+        let mut idle = IdleDeadline::new();
+        idle.set_activity(Arc::clone(context.activity));
+        idle.reset(context.timeout).map_err(idle_failure)?;
+        idle.write_all(destination, &pending)
+            .await
+            .map_err(idle_failure)?;
+    }
+    let total = bytes.saturating_add(length_u64(pending.len()));
+    drop(pending);
+    handoff
+        .advance(direction, DirectionState::RawReady)
+        .map_err(VisionSessionError::DirectTransition)?;
+    Ok(total)
+}
+
+/// Keep both halves armed across the drain and the bounded rendezvous.
+/// The handoff or directional relay takes over without a suspension point.
+pub(super) async fn finish_direct(
+    context: &SessionContext<'_>,
+    direction: Direction,
+    source: OwnedReadHalf,
+    destination: OwnedWriteHalf,
+    pending: Vec<u8>,
+    bytes: u64,
+) -> Result<DirectionStats, VisionSessionError> {
+    let started = Instant::now();
+    let source = PendingSocket::new(source);
+    let mut destination = PendingSocket::new(destination);
+    let total = drain_boundary(context, direction, destination.get_mut(), pending, bytes).await?;
+    let counts = BoundaryBytes {
+        total,
+        direct_at: bytes,
+    };
+    let decision = decide_raw_relay(context.handoff, direction)
+        .await
+        .map_err(VisionSessionError::DirectTransition)?
+        .into_decision();
+    match decision {
+        RawDecision::Pair => {
+            let recovered = context
+                .handoff
+                .deposit(direction, source, destination)
+                .map_err(VisionSessionError::Handoff)?;
+            run_handoff(context, direction, recovered, counts, started).await
+        }
+        RawDecision::Directional => {
+            run_directional(
+                context,
+                direction,
+                source.release(),
+                destination.release(),
+                counts,
+                started,
+            )
+            .await
+        }
+    }
 }
 
 /// Runs one independent directional raw relay at a Direct boundary.
@@ -123,7 +200,7 @@ pub(super) async fn run_directional(
 /// until it deposits — transitioning `Closed` here would strand the deposited
 /// halves with no runner. The coordinator is per-session, so the lingering
 /// state is dropped with it.
-pub(super) async fn run_handoff(
+async fn run_handoff(
     context: &SessionContext<'_>,
     direction: Direction,
     recovered: Option<crate::server::direct::RecoveredSockets>,
@@ -213,7 +290,7 @@ pub(super) fn settle(handoff: &DirectHandoff, direction: Direction, state: Direc
 /// can never disagree about the relay form — a peer that observed `RawReady` or
 /// `PairPending` pairs, and a peer that observed `Relaying` relays
 /// directionally, with no interleaving in between.
-pub(super) async fn decide_raw_relay(
+async fn decide_raw_relay(
     handoff: &DirectHandoff,
     direction: Direction,
 ) -> Result<RawRelayGrant, InvalidTransition> {

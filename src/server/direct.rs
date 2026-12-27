@@ -27,6 +27,7 @@ use std::{
     },
 };
 
+use crate::transport::tcp_relay::pending::PendingSocket;
 pub use rr_session::{
     Direction, DirectionState, InvalidTransition, RawDecision, RawRelayGrant, RawRelayTransition,
 };
@@ -43,32 +44,19 @@ pub struct RecoveredSockets {
     pub destination: TcpStream,
 }
 
-#[derive(Default)]
-struct HandoffSlots {
-    client_reader: Option<OwnedReadHalf>,
-    client_writer: Option<OwnedWriteHalf>,
-    destination_reader: Option<OwnedReadHalf>,
-    destination_writer: Option<OwnedWriteHalf>,
-}
-
-impl HandoffSlots {
-    const fn complete(&self) -> bool {
-        self.client_reader.is_some()
-            && self.client_writer.is_some()
-            && self.destination_reader.is_some()
-            && self.destination_writer.is_some()
-    }
+/// The first direction retains abort authority until the other one arrives.
+struct Deposit {
+    direction: Direction,
+    reader: PendingSocket<OwnedReadHalf>,
+    writer: PendingSocket<OwnedWriteHalf>,
 }
 
 /// Shared, allocation-stable coordination state for one Vision session.
-///
-/// Only two atomics and one mutex guarding four socket-half slots exist per
-/// session. No queue and no payload ever passes through this type, so no
-/// unbounded growth is possible.
+/// At most one direction is parked. No queue or payload crosses the mutex.
 pub struct DirectHandoff {
     uplink: AtomicU8,
     downlink: AtomicU8,
-    slots: Mutex<HandoffSlots>,
+    pending: Mutex<Option<Deposit>>,
 }
 
 impl Default for DirectHandoff {
@@ -84,7 +72,7 @@ impl DirectHandoff {
         Self {
             uplink: AtomicU8::new(DirectionState::Framed as u8),
             downlink: AtomicU8::new(DirectionState::Framed as u8),
-            slots: Mutex::new(HandoffSlots::default()),
+            pending: Mutex::new(None),
         }
     }
 
@@ -168,7 +156,7 @@ impl DirectHandoff {
 
     /// Atomically commits this direction's raw-relay form.
     ///
-    /// The peer-state read and the own-state transition happen under the slots
+    /// The peer-state read and the own-state transition happen under the deposit
     /// mutex, so decisions are totally ordered: the second decider always
     /// observes the first decider's committed state. Without this, a
     /// check-then-act pair of separate atomics could split — one direction
@@ -182,7 +170,7 @@ impl DirectHandoff {
     /// Returns [`InvalidTransition`] when this direction's state cannot move
     /// to the chosen form, which means the direction already terminated.
     pub fn decide(&self, direction: Direction) -> Result<RawRelayGrant, InvalidTransition> {
-        let _guard = lock_recover(&self.slots);
+        let _guard = lock_recover(&self.pending);
         let transition = RawRelayTransition::plan(
             direction,
             self.state(direction),
@@ -198,17 +186,17 @@ impl DirectHandoff {
     ///
     /// # Errors
     ///
-    /// Returns an error if a half does not belong to its socket, which would
-    /// indicate descriptor aliasing.
+    /// Returns an error for a duplicate direction or mismatched halves.
     pub fn deposit_uplink(
         &self,
         client_reader: OwnedReadHalf,
         destination_writer: OwnedWriteHalf,
     ) -> io::Result<Option<RecoveredSockets>> {
-        let mut slots = lock_recover(&self.slots);
-        slots.client_reader = Some(client_reader);
-        slots.destination_writer = Some(destination_writer);
-        Self::reunite(slots)
+        self.deposit(
+            Direction::Uplink,
+            PendingSocket::new(client_reader),
+            PendingSocket::new(destination_writer),
+        )
     }
 
     /// Deposits the downlink's halves once the downlink is at the raw boundary.
@@ -217,44 +205,71 @@ impl DirectHandoff {
     ///
     /// # Errors
     ///
-    /// Returns an error if a half does not belong to its socket, which would
-    /// indicate descriptor aliasing.
+    /// Returns an error for a duplicate direction or mismatched halves.
     pub fn deposit_downlink(
         &self,
         destination_reader: OwnedReadHalf,
         client_writer: OwnedWriteHalf,
     ) -> io::Result<Option<RecoveredSockets>> {
-        let mut slots = lock_recover(&self.slots);
-        slots.destination_reader = Some(destination_reader);
-        slots.client_writer = Some(client_writer);
-        Self::reunite(slots)
+        self.deposit(
+            Direction::Downlink,
+            PendingSocket::new(destination_reader),
+            PendingSocket::new(client_writer),
+        )
     }
 
-    fn reunite(mut slots: MutexGuard<'_, HandoffSlots>) -> io::Result<Option<RecoveredSockets>> {
-        if !slots.complete() {
+    pub(super) fn deposit(
+        &self,
+        direction: Direction,
+        reader: PendingSocket<OwnedReadHalf>,
+        writer: PendingSocket<OwnedWriteHalf>,
+    ) -> io::Result<Option<RecoveredSockets>> {
+        let current = Deposit {
+            direction,
+            reader,
+            writer,
+        };
+        let mut pending = lock_recover(&self.pending);
+        let Some(first) = pending.take() else {
+            *pending = Some(current);
             return Ok(None);
+        };
+        if first.direction == direction {
+            *pending = Some(first);
+            return Err(io::Error::other("duplicate Direct deposit"));
         }
-        let (Some(client_reader), Some(client_writer)) =
-            (slots.client_reader.take(), slots.client_writer.take())
-        else {
-            return Ok(None);
+        drop(pending);
+
+        let (up, down) = match direction {
+            Direction::Downlink => (first, current),
+            Direction::Uplink => (current, first),
         };
-        let (Some(destination_reader), Some(destination_writer)) = (
-            slots.destination_reader.take(),
-            slots.destination_writer.take(),
-        ) else {
-            return Ok(None);
-        };
-        let client = client_reader
-            .reunite(client_writer)
-            .map_err(|_| io::Error::other("client socket halves do not belong together"))?;
-        let destination = destination_reader
-            .reunite(destination_writer)
-            .map_err(|_| io::Error::other("destination socket halves do not belong together"))?;
+        // If the second reunion fails, the first socket must still reset.
+        let client = reunite(up.reader, down.writer, "client")?;
+        let destination = reunite(down.reader, up.writer, "destination")?;
         Ok(Some(RecoveredSockets {
-            client,
-            destination,
+            client: client.release(),
+            destination: destination.release(),
         }))
+    }
+}
+
+fn reunite(
+    reader: PendingSocket<OwnedReadHalf>,
+    writer: PendingSocket<OwnedWriteHalf>,
+    side: &str,
+) -> io::Result<PendingSocket<TcpStream>> {
+    match reader.release().reunite(writer.release()) {
+        Ok(socket) => Ok(PendingSocket::new(socket)),
+        Err(mismatch) => {
+            drop((
+                PendingSocket::new(mismatch.0),
+                PendingSocket::new(mismatch.1),
+            ));
+            Err(io::Error::other(format!(
+                "{side} socket halves do not belong together"
+            )))
+        }
     }
 }
 

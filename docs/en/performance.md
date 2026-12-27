@@ -463,6 +463,26 @@ that is the consensus rule working, and relaxing it is a separate decision.
 The before/after binaries were built from the same tree with only
 `src/protocol/reality/tls13/cover_profile.rs` differing.
 
+## TCP download startup
+
+On Linux, the public Vision handler can [briefly pace a backlogged BBR download](../adr/0100-bound-bbr-download-startup.md).
+The sender uses its own acknowledgement and delivery rates. An existing
+pacing limit, a different congestion controller or a relay already
+managing a Handoff landing queue prevents activation. The private hop
+retains its existing queue policy.
+
+In [three local rounds](../../benchmarks/evidence/vision-download-startup.json)
+per server with stock Xray 26.12.22 ingress, a 40 ms RTT and 100 Mbit/s,
+the median busy WSS p95 fell from 117 to 76 ms. The median time to the
+first response body byte for eight short requests during a 64 MiB download
+fell from 243 to 212 ms. Download throughput was about 10.73 MiB/s in
+both builds. Short-request results varied between rounds.
+
+The same pacing experiment on LANDING improved WSS latency at a fixed
+rate but slowed concurrent pages in four of five trials where bandwidth
+rose briefly and fell again. A sudden capacity drop can still leave
+substantial delay in the shared queue.
+
 ## v2.6.0 release evidence
 
 In the [local comparison](benchmarks.md#v260-release-comparison-evidence),
@@ -1199,7 +1219,7 @@ One-line verdicts for the performance decisions that shaped v1.0.0:
 - **D2 — kept.** Aborted transfers made distinguishable from graceful
   completion: the abort path arms `SO_LINGER{on,0}` so the peer observes a
   reset (RST/`ECONNRESET`), never a clean short EOF, while graceful
-  teardown keeps FIN semantics (`DirectionAbortGuard`).
+  teardown keeps FIN semantics (`PendingSocket`).
 - **D3 — kept.** DNS work bounded: lookup pool, permit held for the blocking
   operation, fail-fast, no queue.
 - **D4 — kept.** Kernel liveness backstop: `SO_KEEPALIVE` 30/10/3 on all

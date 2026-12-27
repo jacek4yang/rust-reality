@@ -17,10 +17,11 @@ use crate::protocol::handoff::{
 use crate::protocol::reality::tls13::{TlsApplicationReader, TlsApplicationWriter};
 use crate::server::handoff::{HandoffCarrier, HandoffLineError, TLS_APPLICATION_DATA};
 use crate::server::xudp::XudpSessionError;
+use crate::transport::tcp_relay::pending::PendingSocket;
 use crate::transport::{QuicStream, RelayDirection, RelayOutcome};
 
 use super::VisionHandler;
-use super::abort::{PendingHandoffWriter, QuicTcpPeer, SocketAbortGuard};
+use super::abort::SocketAbortGuard;
 use super::error::VisionSessionError;
 use super::handoff_resume::reunite_handoff_client;
 use super::request::AcceptedVisionRequest;
@@ -69,7 +70,7 @@ impl VisionHandler {
         let (pending, client_read_half, client_records) = client_reader.into_handoff_parts();
         let (client_write_half, server_records, key_update_response_pending) =
             client_writer.into_handoff_parts();
-        let client_writer = PendingHandoffWriter::new(client_write_half);
+        let client_writer = PendingSocket::new(client_write_half);
         let ((transferred, workload), server_sequence) = {
             let (suite, client_traffic_secret, client_sequence) = client_records
                 .into_exported_state()
@@ -219,7 +220,7 @@ impl VisionHandler {
         mut stream: QuicStream,
         first_byte_timeout: Duration,
     ) -> Result<RelayOutcome, HandoffLineError> {
-        let mut client = QuicTcpPeer::new(client);
+        let mut client = PendingSocket::new(client);
         // Quinn has no peek. Take one ordered, bounded chunk and include all
         // of it in the downlink and its ledger, including the type octet.
         let (recv, _) = stream.halves();
@@ -234,7 +235,7 @@ impl VisionHandler {
         };
         let outcome = self
             .relay
-            .relay_quic(&mut client.socket, &mut stream, first, self.io_timeout)
+            .relay_quic(client.get_mut(), &mut stream, first, self.io_timeout)
             .await
             .map_err(HandoffLineError::Relay)?;
         stream.record_downlink(outcome.outbound_to_inbound());
@@ -242,7 +243,7 @@ impl VisionHandler {
             .complete(RelayDirection::Uplink, self.io_timeout)
             .await
             .map_err(HandoffLineError::Relay)?;
-        client.complete();
+        drop(client.release());
         Ok(outcome)
     }
 }

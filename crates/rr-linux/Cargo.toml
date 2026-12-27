@@ -24,7 +24,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "net",
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # SOMAXCONN, glibc heap release (ADR 0072), wildcard UDP packet information
-# (ADR 0074), TCP_NOTSENT_LOWAT (ADR 0091) and TCP_INFO (ADR 0096).
+# (ADR 0074), TCP_NOTSENT_LOWAT (ADR 0091) TCP_INFO (ADR 0096),
+# TCP_CONGESTION and SO_MAX_PACING_RATE (ADR 0100).
 libc = { version = "0.2.180", default-features = false }
 # The GNU libc tcp_info layout lacks delivery rates. Use the Linux UAPI
 # layout on both GNU and musl without pulling in std.

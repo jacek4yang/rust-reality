@@ -116,8 +116,12 @@ for the observation and resource tradeoffs.
 
    Invariants at the boundary (pinned by tests):
    - no unauthenticated or still-framed byte reaches a kernel backend;
-   - readers consume exactly one TLS record per socket read on both sides, so
-     no post-boundary raw byte sits in a userspace buffer;
+   - both directions drain post-boundary read-ahead in wire order before
+     publishing raw readiness.
+   - a pending direction owns its sockets even before its first poll and
+     while parked for reunion. Cancellation suppresses implicit FIN and
+     resets on close. Normal EOF preserves independent half-close.
+     See [ADR 0098](../adr/0098-own-pending-relay-sockets.md).
    - the downlink raw relay starts only after the final framed write
      completed;
    - once a direction moved any raw byte through a backend it can never be
@@ -214,8 +218,11 @@ can affect the decision. See [ADR 0081](../adr/0081-resolve-destinations-at-egre
 Configured static peers — the REALITY cover target and fixed
 SOCKS5/NXR/Handoff endpoints — are cached for `staticTtlSeconds` in **every**
 mode, including system; the operator owns that staleness trade-off, and static
-negative results are never cached. The whole cache is bounded by
-`maxEntries`, counting positive, negative, and in-flight entries.
+negative results are never cached. Positive, negative and in-flight entries
+share the `maxEntries` budget. If every slot is in flight, additional
+lookups can still coalesce under the governor's DNS limit. While the table
+exceeds `maxEntries`, completed lookups serve their waiters and release
+their slots without caching the answer.
 
 Identical concurrent lookups coalesce into one upstream flight whose waiters
 share the result, and every flight holds a `DnsLookup` admission permit from

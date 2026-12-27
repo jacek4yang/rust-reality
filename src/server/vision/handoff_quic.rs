@@ -13,10 +13,11 @@ use tokio::{
     time::Instant,
 };
 
+use crate::transport::tcp_relay::pending::PendingSocket;
 use crate::{
     io_activity::SessionActivity,
     protocol::{
-        reality::tls13::{IdleDeadline, TlsApplicationReader, TlsApplicationWriter},
+        reality::tls13::{TlsApplicationReader, TlsApplicationWriter},
         vless::UserId,
     },
     server::direct::DirectHandoff,
@@ -25,10 +26,7 @@ use crate::{
 
 use super::{
     NestedRecordReader, VisionRelayStats, VisionSessionError,
-    abort::QuicTcpPeer,
-    framing::length_u64,
-    idle_failure,
-    relay::{SessionContext, join_directions, settle},
+    relay::{SessionContext, drain_boundary, join_directions, settle},
     relay_downlink::{DownlinkStep, relay_downlink_framed},
     relay_uplink::{UplinkStep, relay_uplink_framed},
     stats::{DirectionStats, session_stats},
@@ -43,8 +41,8 @@ pub(crate) async fn run_quic_resumed_session(
     relay: &TcpRelay,
     timeout: Duration,
 ) -> Result<VisionRelayStats, VisionSessionError> {
-    let mut peer = QuicTcpPeer::new(destination);
-    let (reader, mut writer) = peer.socket.split();
+    let mut peer = PendingSocket::new(destination);
+    let (reader, mut writer) = peer.get_mut().split();
     let handoff = DirectHandoff::new();
     let activity = Arc::new(SessionActivity::default());
     let context = SessionContext {
@@ -103,7 +101,7 @@ pub(crate) async fn run_quic_resumed_session(
         }
     };
     let (up, down) = join_directions(uplink, downlink, &activity).await?;
-    peer.complete();
+    drop(peer.release());
     Ok(session_stats(up, down))
 }
 
@@ -119,22 +117,7 @@ async fn direct(
 ) -> Result<DirectionStats, VisionSessionError> {
     let started = Instant::now();
     let handoff = context.handoff;
-    handoff
-        .advance(direction, DirectionState::DirectPending)
-        .map_err(VisionSessionError::DirectTransition)?;
-    if !pending.is_empty() {
-        let mut idle = IdleDeadline::new();
-        idle.set_activity(Arc::clone(context.activity));
-        idle.reset(context.timeout).map_err(idle_failure)?;
-        idle.write_all(&mut destination, &pending)
-            .await
-            .map_err(idle_failure)?;
-    }
-    let total = bytes.saturating_add(length_u64(pending.len()));
-    drop(pending);
-    handoff
-        .advance(direction, DirectionState::RawReady)
-        .map_err(VisionSessionError::DirectTransition)?;
+    let total = drain_boundary(context, direction, &mut destination, pending, bytes).await?;
     let transition = RawRelayTransition::plan_directional(direction, handoff.state(direction))
         .map_err(VisionSessionError::DirectTransition)?;
     handoff

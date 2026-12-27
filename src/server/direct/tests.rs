@@ -1,6 +1,10 @@
-use std::net::Ipv4Addr;
+use std::{io, net::Ipv4Addr, time::Duration};
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
 
 use super::{DirectHandoff, Direction, DirectionState, RawDecision};
 
@@ -321,20 +325,78 @@ async fn only_the_last_depositor_receives_both_complete_sockets() {
 #[tokio::test(flavor = "current_thread")]
 async fn mismatched_halves_are_rejected_instead_of_aliasing_descriptors() {
     let handoff = DirectHandoff::new();
-    let (client, _client_peer) = pair().await;
-    let (destination, _destination_peer) = pair().await;
-    let (client_reader, client_writer) = client.into_split();
-    let (destination_reader, destination_writer) = destination.into_split();
+    let (client, _peer) = pair().await;
+    let (wrong, mut wrong_peer) = pair().await;
+    let (destination, mut destination_peer) = pair().await;
+    let (reader, _writer) = client.into_split();
+    let (other_reader, wrong_writer) = wrong.into_split();
+    let (target_reader, target_writer) = destination.into_split();
+    assert!(
+        handoff
+            .deposit_downlink(target_reader, wrong_writer)
+            .unwrap()
+            .is_none()
+    );
+    assert!(handoff.deposit_uplink(reader, target_writer).is_err());
+    assert!(rr_linux::socket::tcp_idle_healthy(&wrong_peer));
+    drop(other_reader);
+    assert_reset(&mut wrong_peer).await;
+    assert_reset(&mut destination_peer).await;
+}
 
-    handoff
-        .deposit_uplink(client_reader, destination_writer)
-        .expect("uplink deposit must succeed");
-    // Swap the halves so neither socket can be reconstructed.
-    let error = handoff
-        .deposit_downlink(destination_reader, client_writer)
-        .map(|recovered| recovered.is_some());
+#[tokio::test]
+async fn abandoned_deposit_does_not_send_fin_in_either_direction() {
+    for direction in [Direction::Uplink, Direction::Downlink] {
+        let handoff = DirectHandoff::new();
+        let (source, _peer) = pair().await;
+        let (destination, mut target) = pair().await;
+        let (reader, _writer) = source.into_split();
+        let (reverse_reader, writer) = destination.into_split();
+        let result = match direction {
+            Direction::Uplink => handoff.deposit_uplink(reader, writer),
+            Direction::Downlink => handoff.deposit_downlink(reader, writer),
+        };
+        assert!(result.unwrap().is_none());
+        drop(handoff);
+        assert!(
+            rr_linux::socket::tcp_idle_healthy(&target),
+            "{direction:?} sent FIN"
+        );
+        drop(reverse_reader);
+        assert_reset(&mut target).await;
+    }
+}
 
-    assert!(error.is_ok(), "matching halves must still reunite");
+#[tokio::test]
+async fn duplicate_deposit_cannot_replace_the_first_direction() {
+    let handoff = DirectHandoff::new();
+    let (source, _peer) = pair().await;
+    let (destination, _target) = pair().await;
+    let (reader, writer) = source.into_split();
+    let (target_reader, target_writer) = destination.into_split();
+    assert!(
+        handoff
+            .deposit_uplink(reader, target_writer)
+            .unwrap()
+            .is_none()
+    );
+    let (other, _peer) = pair().await;
+    let (left, right) = other.into_split();
+    assert!(handoff.deposit_uplink(left, right).is_err());
+    assert!(
+        handoff
+            .deposit_downlink(target_reader, writer)
+            .unwrap()
+            .is_some()
+    );
+}
+
+async fn assert_reset(peer: &mut TcpStream) {
+    let error = timeout(Duration::from_secs(2), peer.read(&mut [0]))
+        .await
+        .expect("socket released")
+        .expect_err("expected reset");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 }
 
 async fn pair() -> (TcpStream, TcpStream) {

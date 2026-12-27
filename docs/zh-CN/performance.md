@@ -360,6 +360,23 @@ failure。顺序 collector 和会重复排队正在收集 class 的 controller �
 ClientHello class 会有意留在 warm-live 路径。这是保守的已验证 class 优化，
 不是对所有 TLS 行为都完全相同的声明。
 
+## TCP 下载启动阶段
+
+Linux 公共 Vision 入口可在 BBR 下载积压时[短暂调节发送速度](../adr/0100-bound-bbr-download-startup.md)。
+发送端依据本连接的确认速率和交付速率作出判断。套接字已有发送速率上限、
+使用其他拥塞控制算法，或中继已管理 Handoff 落地下载队列时，均不启用该策略。
+私有链路沿用原有的队列策略。
+
+[本地对照测试](../../benchmarks/evidence/vision-download-startup.json)使用原版 Xray 26.12.22 客户端、
+40 ms RTT 和 100 Mbit/s 带宽。每个服务端各测三轮。忙时 WSS P95 的中位数从
+117 ms 降到 76 ms。在下载 64 MiB 文件时并发发出八个短请求，首个正文字节的
+中位等待时间从 243 ms 降到 212 ms。两版下载速度均约为 10.73 MiB/s。
+短请求结果在各轮之间有波动。
+
+在 LANDING 上试用同一策略时，固定带宽下的 WSS 延迟有所下降，但带宽短暂上升
+后回落时，五组对照中有四组的并发网页变慢。带宽骤降时，共享队列仍可能带来
+明显延迟。
+
 ## v2.6.0 发布证据
 
 [本地对照测试](benchmarks.md#v260-发布对比证据)使用原版 Xray、TCP Handoff
@@ -890,7 +907,7 @@ BoringSSL 的 C/汇编，静态链接）提供。使用 `--no-default-features` 
   生命周期所有权。
 - **D2——保留。** 让中止的传输可与正常完成区分：abort 路径设置
   `SO_LINGER{on,0}`，使对端观察到复位（RST/`ECONNRESET`）而非干净的短
-  EOF；正常关闭保持 FIN 语义（`DirectionAbortGuard`）。
+  EOF；正常关闭保持 FIN 语义（`PendingSocket`）。
 - **D3——保留。** DNS 工作有界化：查找池、许可持有覆盖阻塞操作、快速失败、无
   队列。
 - **D4——保留。** 内核活性兜底：所有数据 socket 设置 `SO_KEEPALIVE` 30/10/3；
