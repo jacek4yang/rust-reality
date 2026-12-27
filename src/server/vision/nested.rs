@@ -22,6 +22,9 @@ use crate::protocol::reality::tls13::{IdleDeadline, VectoredRead};
 use super::{VisionSessionError, idle_failure};
 
 const NESTED_TLS_HEADER_SIZE: usize = 5;
+// Keep short plaintext replies in one End frame, including room for
+// short padding. Larger bursts retain the small first record.
+const MAX_BUFFERED_END_CONTENT: usize = 1024;
 const MAX_NESTED_TLS_RECORD_SIZE: usize = (1 << 14) + 2_048;
 const MAX_NESTED_SERVER_HELLO_SIZE: usize = 8 * 1024;
 const MAX_CLASSIFICATION_RECORDS: u8 = 8;
@@ -86,14 +89,11 @@ impl<R: AsyncRead + AsRef<TcpStream> + Unpin> NestedRecordReader<R> {
 
     /// Classifies the next nested record out of the buffered range.
     ///
-    /// A prefix that cannot be TLS is returned immediately as `Unframed`, even
-    /// when fewer than five bytes are available. Otherwise EOF before any byte
-    /// is `Eof`; socket EOF with fewer than five buffered bytes
-    /// yields the remaining bytes as `Unframed`; a header that fails
-    /// [`looks_like_tls_record_header`] or declares a body above
-    /// [`MAX_NESTED_TLS_RECORD_SIZE`] yields the five header bytes as
-    /// `Unframed` while any remaining buffered bytes stay owned by the reader;
-    /// EOF inside an otherwise accepted record is
+    /// Return a non-TLS prefix immediately, including an already buffered
+    /// short reply in the same End frame. For a larger burst or a TLS header
+    /// declaring an oversized body, leave everything after the header for the
+    /// outer relay. EOF before a complete header returns the remaining bytes
+    /// as `Unframed`, or `Eof` when empty. EOF inside an accepted record is
     /// [`VisionSessionError::DestinationTruncatedTlsRecord`].
     pub(crate) async fn next(
         &mut self,
@@ -109,25 +109,14 @@ impl<R: AsyncRead + AsRef<TcpStream> + Unpin> NestedRecordReader<R> {
             // an origin can legitimately wait for the next request after a
             // one-byte response, without sending FIN.
             if !could_be_tls_record_header(prefix) {
-                self.buffered_start = self.buffered_end;
-                return Ok(NestedRead::Unframed(
-                    self.socket_buffer
-                        .get(start..self.buffered_end)
-                        .unwrap_or_default(),
-                ));
+                return Ok(self.unframed(self.buffered_end));
             }
             if !self.refill(timeout).await? {
-                let start = self.buffered_start;
-                let remaining = self.buffered_end - start;
-                if remaining == 0 {
-                    return Ok(NestedRead::Eof);
-                }
-                self.buffered_start = self.buffered_end;
-                return Ok(NestedRead::Unframed(
-                    self.socket_buffer
-                        .get(start..self.buffered_end)
-                        .unwrap_or_default(),
-                ));
+                return if self.buffered_start == self.buffered_end {
+                    Ok(NestedRead::Eof)
+                } else {
+                    Ok(self.unframed(self.buffered_end))
+                };
             }
         }
         let header_end = self.buffered_start + NESTED_TLS_HEADER_SIZE;
@@ -137,14 +126,16 @@ impl<R: AsyncRead + AsRef<TcpStream> + Unpin> NestedRecordReader<R> {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(VisionSessionError::DestinationTruncatedTlsRecord)?;
         let body_length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        if !looks_like_tls_record_header(&header) || body_length > MAX_NESTED_TLS_RECORD_SIZE {
-            let start = self.buffered_start;
-            self.buffered_start = header_end;
-            return Ok(NestedRead::Unframed(
-                self.socket_buffer
-                    .get(start..header_end)
-                    .unwrap_or_default(),
-            ));
+        if !could_be_tls_record_header(&header) {
+            let end = if self.buffered_end - self.buffered_start <= MAX_BUFFERED_END_CONTENT {
+                self.buffered_end
+            } else {
+                header_end
+            };
+            return Ok(self.unframed(end));
+        }
+        if body_length > MAX_NESTED_TLS_RECORD_SIZE {
+            return Ok(self.unframed(header_end));
         }
 
         let record_length = NESTED_TLS_HEADER_SIZE + body_length;
@@ -160,6 +151,12 @@ impl<R: AsyncRead + AsRef<TcpStream> + Unpin> NestedRecordReader<R> {
                 .get(start..start + record_length)
                 .unwrap_or_default(),
         ))
+    }
+
+    fn unframed(&mut self, end: usize) -> NestedRead<'_> {
+        let start = self.buffered_start;
+        self.buffered_start = end;
+        NestedRead::Unframed(self.socket_buffer.get(start..end).unwrap_or_default())
     }
 
     /// Moves available socket bytes into the buffer under one idle window.
@@ -303,10 +300,6 @@ fn could_be_tls_record_header(prefix: &[u8]) -> bool {
     prefix.first().is_none_or(|byte| matches!(byte, 20..=23))
         && prefix.get(1).is_none_or(|byte| *byte == 0x03)
         && prefix.get(2).is_none_or(|byte| *byte <= 0x04)
-}
-
-fn looks_like_tls_record_header(header: &[u8; NESTED_TLS_HEADER_SIZE]) -> bool {
-    could_be_tls_record_header(header)
 }
 
 /// Exercises the production nested-header prefix predicate without socket I/O.

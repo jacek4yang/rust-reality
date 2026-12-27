@@ -1466,6 +1466,81 @@ async fn downlink_direct_drains_pipelined_raw_bytes_ahead_of_the_raw_relay() {
 }
 
 #[tokio::test]
+async fn a_short_buffered_http_reply_fits_one_payload_record_before_fin() {
+    let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 216\r\n\r\n".to_vec();
+    response.extend_from_slice(&[b'x'; 216]);
+    assert_buffered_response_records(&response, &[256]).await;
+}
+
+#[tokio::test]
+async fn a_larger_buffered_reply_keeps_the_small_first_record() {
+    assert_buffered_response_records(&[b'x'; 1024], &[1024]).await;
+    assert_buffered_response_records(&[b'x'; 1025], &[5, 1020]).await;
+}
+
+async fn assert_buffered_response_records(response: &[u8], expected: &[usize]) {
+    let (mut client, inbound) = tcp_pair().await;
+    let (mut origin, destination) = tcp_pair().await;
+    let (tls, _, mut records) = tls_states();
+    let (_reader, writer) = TlsApplicationIo::new(inbound, tls).into_owned_split();
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096)).expect("relay");
+    let activity = Arc::new(super::SessionActivity::default());
+    let handoff = DirectHandoff::new();
+    let context = SessionContext {
+        activity: &activity,
+        timeout: TEST_TIMEOUT,
+        handoff: &handoff,
+        relay: &relay,
+    };
+
+    // Make the complete response available before classification. Hold FIN
+    // until the client has decoded the entire body, as on a keep-alive socket.
+    origin.write_all(response).await.expect("origin response");
+    timeout(TEST_TIMEOUT, async {
+        while rr_linux::socket::pending_input(&destination).unwrap() < length_u64(response.len()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued response");
+
+    let (source, _reverse_writer) = destination.into_split();
+    let downlink = super::relay_downlink(source, writer, USER, &[VERSION, 0], &context);
+    let exchange = async {
+        let mut decoder = VisionDecoder::new(USER);
+        let mut decoded = Vec::new();
+        let mut chunks = Vec::new();
+        let mut first = true;
+        while decoded.len() < response.len() {
+            let mut wire = read_tls_record(&mut client, TEST_TIMEOUT)
+                .await
+                .unwrap()
+                .into_wire();
+            let record = records.open_in_place(&mut wire).unwrap();
+            assert_eq!(record.content_type(), ContentType::ApplicationData);
+            let mut payload = record.plaintext();
+            if first {
+                first = false;
+                payload = payload.strip_prefix(&[VERSION, 0]).expect("VLESS header");
+            }
+            let before = decoded.len();
+            decoder.decode_append(payload, &mut decoded).unwrap();
+            if decoded.len() > before {
+                chunks.push(decoded.len() - before);
+            }
+        }
+        assert_eq!(decoded, response);
+        origin.shutdown().await.unwrap();
+        chunks
+    };
+    let (stats, chunks) = timeout(TEST_TIMEOUT, async { tokio::join!(downlink, exchange) })
+        .await
+        .expect("response must not wait for FIN");
+    assert_eq!(stats.unwrap().bytes, length_u64(response.len()));
+    assert_eq!(chunks, expected);
+}
+
+#[tokio::test]
 async fn a_short_outer_prefix_still_leaves_the_next_record_in_the_first_flight() {
     let (mut client, server) = tcp_pair().await;
     let (mut source, destination) = tcp_pair().await;
