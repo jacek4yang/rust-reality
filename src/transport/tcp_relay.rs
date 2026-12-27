@@ -1695,7 +1695,9 @@ async fn splice_pump(
         Some(DownloadPolicy::Landing(budget)) => Some(budget),
         _ => None,
     };
-    let transfer = splice_transfer(
+    // Store the transfer once. Passing it by value through the observer
+    // would enlarge the future even on directions that never opt in.
+    let transfer = std::pin::pin!(splice_transfer(
         source,
         destination,
         pipe,
@@ -1703,7 +1705,7 @@ async fn splice_pump(
         ledger,
         inbound_to_outbound,
         io,
-    );
+    ));
     if matches!(policy, Some(DownloadPolicy::Ingress)) {
         startup::watch(destination, ledger, transfer).await
     } else {

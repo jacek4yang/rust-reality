@@ -3,7 +3,7 @@
 //! The transfer stays pinned while an optional observer checks the same
 //! socket. Source silence, a pending write and cancellation all leave
 //! restoration independent of the next successful splice.
-use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+use std::{future::poll_fn, pin::Pin, task::Poll, time::Duration};
 
 use rr_linux::socket::{self, TcpDelivery};
 use tokio::{
@@ -16,9 +16,8 @@ use super::TransferLedger;
 pub(super) async fn watch<T>(
     socket: &TcpStream,
     ledger: &TransferLedger,
-    transfer: impl Future<Output = T>,
+    mut transfer: Pin<&mut impl Future<Output = T>>,
 ) -> T {
-    let mut transfer = pin!(transfer);
     // The transfer owns its byte and timeout state for this entire operation.
     let completed = poll_fn(|cx| match transfer.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(Some(result)),

@@ -439,6 +439,9 @@ async fn exchange_vision(
         };
         tokio::join!(line, landing, client_io, destination_io)
     };
+    // Keep the four-way join in one place. Moving it through Timeout by
+    // value leaves little stack for instrumented builds of this test.
+    let exchange = std::pin::pin!(exchange);
     let (line, landing, client_result, destination_result) = timeout(TEST_TIMEOUT, exchange)
         .await
         .expect("handoff exchange must not time out");
