@@ -4,6 +4,10 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Keep the measured TCP preference when a slow Handoff QUIC transfer ends
+  under resource pressure. This cannot start a speculative connection or
+  extend idle retention while the pool is under pressure.
+
 ## [2.6.0] - 2026-12-27
 
 - Reduce LANDING queueing during busy TCP downloads. A Linux sender can

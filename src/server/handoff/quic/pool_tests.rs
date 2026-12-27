@@ -69,7 +69,12 @@ async fn bounded_checkout_never_queues_for_credit_and_retirement_preserves_activ
         assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
         pool.relay_completed(&host, &connector, &budget, timeout, 0, DOWNLOAD);
-        assert!(pool.lock().task.is_none());
+        {
+            let mut state = pool.lock();
+            assert!(state.task.is_none());
+            assert!(!state.demand.recent_bulk(Instant::now()));
+            assert!(state.demand.slot(0).is_some());
+        }
         drop(pressure);
         assert!(checkout().await.is_none());
         assert!(pool.lock().task.is_none());
@@ -591,6 +596,50 @@ fn a_slow_matched_download_yields_to_tcp_without_extending_the_hold_on_tcp() {
     assert!(demand.take_preference(1, start + BACKOFF));
     assert!(demand.take_preference(1, start + BACKOFF));
     assert!(!demand.take_preference(1, start + BACKOFF));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_blocks_dialing_without_losing_a_slow_quic_completion() {
+    use crate::runtime::{PressureGauge, ResourcePressure, policy::WarmConnectionPolicy};
+
+    let pressure = PressureGauge::new();
+    let policy = WarmConnectionPolicy::default();
+    let mut pool = Pool::new(443, &[5; 32]).unwrap();
+    pool.set_authority(WarmPoolAuthority::new(&policy, 1, pressure.clone()));
+    let pool = Arc::new(pool);
+    let budget = FdBudget::new(16);
+    let host = Arc::from("127.0.0.1");
+    let timeout = Duration::from_secs(3);
+    let connector = DestinationConnector::new(timeout);
+    let start = Instant::now();
+    {
+        // Two completed TCP downloads qualify the next session for QUIC.
+        let mut state = pool.lock();
+        state
+            .demand
+            .completed(1, DOWNLOAD, start - DOWNLOAD.elapsed);
+        state.demand.completed(1, DOWNLOAD, start);
+        assert!(state.demand.take_preference(1, start));
+    }
+    let slow = Transfer {
+        quic: true,
+        elapsed: Duration::from_secs(2),
+        ..DOWNLOAD
+    };
+    time::advance(slow.elapsed).await;
+    pressure.set(ResourcePressure::Pressure);
+    pool.relay_completed(&host, &connector, &budget, timeout, 1, slow);
+    {
+        let state = pool.lock();
+        assert!(state.task.is_none());
+        assert!(!state.demand.recent_bulk(Instant::now()));
+    }
+    pressure.set(ResourcePressure::Normal);
+
+    let end = Instant::now() + BACKOFF;
+    let mut state = pool.lock();
+    assert!(!state.demand.take_preference(1, end - SAMPLE));
+    assert!(state.demand.take_preference(1, end));
 }
 
 #[test]

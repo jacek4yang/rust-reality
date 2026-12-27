@@ -282,7 +282,9 @@ A faster comparable QUIC completion can end the wait early. After 30
 seconds without a new TCP sample, LINE uses the latest QUIC completion
 as a reference. If the next comparable transfer takes more than twice
 as long and adds over 250 ms, LINE gives TCP another chance. These
-measurements use real sessions and send no extra test payload.
+measurements use real sessions and send no extra test payload. Completions
+under resource pressure still inform path choice. They cannot start a
+background dial or extend the bulk retention interval.
 
 When a healthy TCP pool temporarily runs out and can grow, new short
 requests still count towards TCP demand. Without a usable reserve or
