@@ -1199,7 +1199,7 @@ One-line verdicts for the performance decisions that shaped v1.0.0:
 - **D2 — kept.** Aborted transfers made distinguishable from graceful
   completion: the abort path arms `SO_LINGER{on,0}` so the peer observes a
   reset (RST/`ECONNRESET`), never a clean short EOF, while graceful
-  teardown keeps FIN semantics (`DirectionAbortGuard`).
+  teardown keeps FIN semantics (`PendingSocket`).
 - **D3 — kept.** DNS work bounded: lookup pool, permit held for the blocking
   operation, fail-fast, no queue.
 - **D4 — kept.** Kernel liveness backstop: `SO_KEEPALIVE` 30/10/3 on all

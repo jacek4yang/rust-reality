@@ -4,6 +4,9 @@ All notable user-facing changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Reset interrupted Vision transfers even during framed reads, Direct
+  handoff and cancellation before the first poll. Preserve graceful
+  half-close on a normal end of stream.
 - Keep the measured TCP preference when a slow Handoff QUIC transfer ends
   under resource pressure. This cannot start a speculative connection or
   extend idle retention while the pool is under pressure.

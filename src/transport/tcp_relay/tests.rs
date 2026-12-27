@@ -14,6 +14,46 @@ use crate::transport::{
     BackendRequest, DirectionalRelayOutcome, RelayBackend, RelayContext, RelayDirection,
 };
 
+#[tokio::test]
+async fn unpolled_owned_relay_does_not_send_fin() {
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(64)).unwrap();
+    let (client, inbound) = tcp_pair().await;
+    let (outbound, target) = tcp_pair().await;
+    drop(relay.relay_owned(inbound, outbound, RelayContext::owned()));
+    for mut peer in [client, target] {
+        let error = time::timeout(Duration::from_secs(2), peer.read(&mut [0]))
+            .await
+            .expect("socket released")
+            .expect_err("expected reset");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+}
+
+#[tokio::test]
+async fn unpolled_direction_does_not_send_fin() {
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(64)).unwrap();
+    let (_client, inbound) = tcp_pair().await;
+    let (outbound, mut target) = tcp_pair().await;
+    let (reader, _writer) = inbound.into_split();
+    let (reverse_reader, writer) = outbound.into_split();
+    drop(relay.relay_direction(
+        reader,
+        writer,
+        RelayDirection::Uplink,
+        DirectionalRelayContext::owned_direction(),
+    ));
+    assert!(
+        rr_linux::socket::tcp_idle_healthy(&target),
+        "unexpected FIN"
+    );
+    drop(reverse_reader);
+    let error = time::timeout(Duration::from_secs(2), target.read(&mut [0]))
+        .await
+        .expect("socket released")
+        .expect_err("expected reset");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}
+
 async fn assert_cancelled_owned_relay_resets_drained_peers(splice: bool) {
     let budget = FdBudget::new(64);
     let relay = TcpRelay::new(

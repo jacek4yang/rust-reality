@@ -9,7 +9,6 @@ use std::{ops::Range, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
-    time::Instant,
 };
 
 use crate::protocol::{
@@ -18,60 +17,53 @@ use crate::protocol::{
     },
     vless::{UserId, VisionDecoder, VisionMode, VisionPayload},
 };
-use crate::server::direct::{Direction, DirectionState, RawDecision};
+use crate::server::direct::{Direction, DirectionState};
 
-use super::abort::{AbortableSocket as _, DirectionAbortGuard};
 use super::error::{VisionSessionError, idle_failure};
 use super::framing::length_u64;
-use super::relay::{SessionContext, decide_raw_relay, run_directional, run_handoff, settle};
-use super::stats::{BoundaryBytes, DirectionStats};
+use super::relay::{SessionContext, finish_direct, settle};
+use super::stats::DirectionStats;
+use crate::transport::tcp_relay::pending::PendingSocket;
 
-/// Owns the uplink sockets so the abort guard can only ever borrow live ones.
-///
-/// The framed loop borrows them; on error or cancellation the guard drops
-/// first — the borrow checker guarantees it cannot outlive what it borrows —
-/// and resets sockets that are still open. Only when the framed phase asks for
-/// the Direct transition does ownership leave this frame, and by then the
-/// guard is gone and the raw relay owns abort semantics.
-pub(super) async fn relay_uplink(
+/// Take ownership before the first poll. The other direction can fail
+/// synchronously and short-circuit the join before it ever polls this one.
+pub(super) fn relay_uplink(
     mut client: TlsApplicationReader<OwnedReadHalf>,
-    mut destination: OwnedWriteHalf,
+    destination: OwnedWriteHalf,
     user_id: UserId,
     request_buffer: Vec<u8>,
     prefetched: Range<usize>,
     context: &SessionContext<'_>,
-) -> Result<DirectionStats, VisionSessionError> {
+) -> impl Future<Output = Result<DirectionStats, VisionSessionError>> {
     client.set_activity(Arc::clone(context.activity));
-    let step = {
-        let mut guard = DirectionAbortGuard::new(&mut client, &mut destination);
-        let (client, destination) = guard.parts_mut();
+    let mut source = PendingSocket::new(client);
+    let mut target = PendingSocket::new(destination);
+    async move {
         let step = relay_uplink_framed(
-            client,
-            destination,
+            source.get_mut(),
+            target.get_mut(),
             user_id,
             request_buffer,
             prefetched,
             context,
         )
-        .await;
-        if step.is_ok() {
-            guard.disarm();
-        }
-        step
-    };
-    match step {
-        Ok(UplinkStep::Framed(stats)) => Ok(stats),
-        Ok(UplinkStep::Direct { bytes }) => {
-            finish_uplink_direct(client, destination, bytes, context).await
-        }
-        Err(error) => {
-            // The guard reset both sockets while they were provably live.
-            // Release them without tokio's shutdown-on-drop so the abortive
-            // close is not preceded by a FIN the peer would read as a clean
-            // end of stream.
-            client.release_aborted();
-            destination.release_aborted();
-            Err(error)
+        .await?;
+        let client = source.release();
+        let destination = target.release();
+        match step {
+            UplinkStep::Framed(stats) => Ok(stats),
+            UplinkStep::Direct { bytes } => {
+                let (pending, reader) = client.into_inner_with_pending();
+                finish_direct(
+                    context,
+                    Direction::Uplink,
+                    reader,
+                    destination,
+                    pending,
+                    bytes,
+                )
+                .await
+            }
         }
     }
 }
@@ -178,7 +170,7 @@ pub(super) async fn relay_uplink_framed(
             stage.extend_from_slice(content);
         }
         if mode == VisionMode::Direct {
-            // The decoded bytes precede every raw byte finish_uplink_direct
+            // The decoded bytes precede every raw byte finish_direct
             // drains, so the staging buffer is flushed first; see the
             // prefetched branch above for the ownership handoff.
             flush_uplink(&mut stage, destination, &mut idle, timeout, &mut bytes).await?;
@@ -224,88 +216,6 @@ async fn flush_uplink(
     *bytes = bytes.saturating_add(length_u64(stage.len()));
     stage.clear();
     Ok(())
-}
-
-/// Relays the raw uplink after an authenticated Direct boundary.
-///
-/// Every decoded plaintext byte was already written to the destination in order
-/// by the caller, so this direction is at the exact raw boundary. The buffered
-/// reader behind `client` may already hold post-boundary raw bytes the client
-/// pipelined after its boundary record; this is the re-derived equivalent of
-/// Xray's input/rawInput drain: those pending bytes are written to the
-/// destination first, so they arrive ahead of every byte any raw relay moves.
-///
-/// The direction then decides exactly once, after the bounded pair window
-/// [`decide_raw_relay`]: when the peer is at its own raw boundary or already
-/// committed to the pair, this direction deposits its halves for the bilateral
-/// relay; otherwise it relays the direction independently. Neither branch ever
-/// waits for the peer.
-async fn finish_uplink_direct(
-    client: TlsApplicationReader<OwnedReadHalf>,
-    mut destination: OwnedWriteHalf,
-    bytes: u64,
-    context: &SessionContext<'_>,
-) -> Result<DirectionStats, VisionSessionError> {
-    let SessionContext {
-        timeout, handoff, ..
-    } = *context;
-    let handoff_started = Instant::now();
-    handoff
-        .advance(Direction::Uplink, DirectionState::DirectPending)
-        .map_err(VisionSessionError::DirectTransition)?;
-
-    // Drain first, then declare the raw boundary: the pending bytes precede
-    // every byte the pair or directional relay will move.
-    let (pending, raw_client) = client.into_inner_with_pending();
-    if !pending.is_empty() {
-        let mut idle = IdleDeadline::new();
-        idle.set_activity(Arc::clone(context.activity));
-        idle.reset(timeout).map_err(idle_failure)?;
-        idle.write_all(&mut destination, &pending)
-            .await
-            .map_err(idle_failure)?;
-    }
-    let total = bytes.saturating_add(length_u64(pending.len()));
-    handoff
-        .advance(Direction::Uplink, DirectionState::RawReady)
-        .map_err(VisionSessionError::DirectTransition)?;
-
-    match decide_raw_relay(handoff, Direction::Uplink)
-        .await
-        .map_err(VisionSessionError::DirectTransition)?
-        .into_decision()
-    {
-        RawDecision::Pair => {
-            let recovered = handoff
-                .deposit_uplink(raw_client, destination)
-                .map_err(VisionSessionError::Handoff)?;
-            run_handoff(
-                context,
-                Direction::Uplink,
-                recovered,
-                BoundaryBytes {
-                    total,
-                    direct_at: bytes,
-                },
-                handoff_started,
-            )
-            .await
-        }
-        RawDecision::Directional => {
-            run_directional(
-                context,
-                Direction::Uplink,
-                raw_client,
-                destination,
-                BoundaryBytes {
-                    total,
-                    direct_at: bytes,
-                },
-                handoff_started,
-            )
-            .await
-        }
-    }
 }
 
 #[cfg(test)]

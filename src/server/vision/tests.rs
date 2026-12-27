@@ -3,6 +3,7 @@
 //! Kept in a dedicated file so production orchestration stays readable.
 
 use crate::runtime::policy::{DirectBarrierPolicy, ResourceGovernorPolicy};
+use crate::transport::tcp_relay::pending::PendingSocket;
 use std::{collections::BTreeMap, io, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use tokio::{
@@ -46,10 +47,97 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const USER: UserId = UserId::new([0x33; 16]);
 
 #[tokio::test]
+async fn cancelled_framed_uplink_does_not_send_fin() {
+    assert_cancelled_uplink_resets(VisionCommand::Continue, rr_session::DirectionState::Framed)
+        .await;
+}
+
+#[tokio::test]
+async fn cancelled_direct_rendezvous_does_not_send_fin() {
+    assert_cancelled_uplink_resets(VisionCommand::Direct, rr_session::DirectionState::RawReady)
+        .await;
+}
+
+async fn assert_cancelled_uplink_resets(
+    command: VisionCommand,
+    expected: rr_session::DirectionState,
+) {
+    use futures_util::FutureExt;
+
+    let (_client, inbound) = tcp_pair().await;
+    let (destination, target) = tcp_pair().await;
+    let (reader, _writer) = TlsApplicationIo::new(inbound, tls_states().0).into_owned_split();
+    let (reverse_reader, writer) = destination.into_split();
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096)).expect("relay");
+    let activity = Arc::new(super::SessionActivity::default());
+    let handoff = DirectHandoff::new();
+    let context = SessionContext {
+        activity: &activity,
+        timeout: TEST_TIMEOUT,
+        handoff: &handoff,
+        relay: &relay,
+    };
+
+    // No payload to flush. The first poll parks on a framed read or the
+    // first rendezvous yield, and now_or_never drops the pending direction.
+    let mut frame = Vec::new();
+    VisionEncoder::with_padding_seed(USER, &[0x5a; 44])
+        .encode(&[], command, false, &mut frame)
+        .expect("empty frame");
+    let prefetched = 0..frame.len();
+    let uplink = super::relay_uplink(reader, writer, USER, frame, prefetched, &context);
+    assert!(uplink.now_or_never().is_none());
+    assert_eq!(handoff.state(Direction::Uplink), expected);
+
+    assert_cancelled_writer_resets(reverse_reader, target).await;
+}
+
+#[tokio::test]
+async fn unpolled_downlink_does_not_send_fin() {
+    let (client, inbound) = tcp_pair().await;
+    let (destination, _peer) = tcp_pair().await;
+    let (reader, writer) = TlsApplicationIo::new(inbound, tls_states().0).into_owned_split();
+    let (source, _reverse_writer) = destination.into_split();
+    let relay = TcpRelay::new(TcpRelayConfig::for_test(), FdBudget::new(4_096)).expect("relay");
+    let activity = Arc::new(super::SessionActivity::default());
+    let handoff = DirectHandoff::new();
+    let context = SessionContext {
+        activity: &activity,
+        timeout: TEST_TIMEOUT,
+        handoff: &handoff,
+        relay: &relay,
+    };
+    // An immediately failing uplink can short-circuit try_join on its first poll.
+    let result = super::relay::join_directions(
+        std::future::ready(Err(VisionSessionError::Timeout)),
+        super::relay_downlink(source, writer, USER, &[], &context),
+        &activity,
+    )
+    .await;
+    assert!(matches!(result, Err(VisionSessionError::Timeout)));
+    assert_cancelled_writer_resets(reader, client).await;
+}
+
+async fn assert_cancelled_writer_resets(reverse_reader: impl Sized, mut target: TcpStream) {
+    // Keeping the read half alive separates an implicit writer FIN from
+    // the reset that must arrive when the last socket owner is dropped.
+    assert!(
+        rr_linux::socket::tcp_idle_healthy(&target),
+        "unexpected FIN"
+    );
+    drop(reverse_reader);
+    let error = timeout(TEST_TIMEOUT, target.read(&mut [0]))
+        .await
+        .expect("last owner must release the socket")
+        .expect_err("the cancelled writer must reset its peer");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
 async fn abandoned_handoff_before_carrier_commit_resets_the_client() {
     let (mut client, inbound) = tcp_pair().await;
     let (reader, writer) = inbound.into_split();
-    drop(super::abort::PendingHandoffWriter::new(writer));
+    drop(PendingSocket::new(writer));
     drop(reader);
     let error = timeout(TEST_TIMEOUT, client.read(&mut [0]))
         .await

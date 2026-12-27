@@ -10,58 +10,60 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
-    time::Instant,
 };
 
 use crate::protocol::{
-    reality::tls13::{IdleDeadline, TlsApplicationWriter},
+    reality::tls13::TlsApplicationWriter,
     vless::{UserId, VisionCommand, VisionEncoder},
 };
-use crate::server::direct::{Direction, DirectionState, RawDecision};
+use crate::server::direct::{Direction, DirectionState};
 
-use super::abort::{AbortableSocket as _, DirectionAbortGuard};
-use super::error::{VisionSessionError, idle_failure};
+use super::error::VisionSessionError;
 use super::framing::{length_u64, relay_outer_downlink, write_vision_content};
-use super::relay::{SessionContext, decide_raw_relay, run_directional, run_handoff, settle};
-use super::stats::{BoundaryBytes, DirectionStats};
+use super::relay::{SessionContext, finish_direct, settle};
+use super::stats::DirectionStats;
 use super::{NestedRead, NestedRecordReader, NestedTlsDetector, PaddingDecision};
+use crate::transport::tcp_relay::pending::PendingSocket;
 
-/// Owns the downlink sockets so the abort guard can only ever borrow live ones.
-///
-/// The mirror of [`relay_uplink`]: the framed phase borrows, the guard cannot
-/// outlive what it borrows, and ownership leaves this frame only for the
-/// Direct transition, after the guard is gone.
-pub(super) async fn relay_downlink(
+/// Take ownership before the first poll. The other direction can fail
+/// synchronously and short-circuit the join before it ever polls this one.
+pub(super) fn relay_downlink(
     destination: OwnedReadHalf,
     mut client: TlsApplicationWriter<OwnedWriteHalf>,
     user_id: UserId,
     response_header: &[u8],
     context: &SessionContext<'_>,
-) -> Result<DirectionStats, VisionSessionError> {
+) -> impl Future<Output = Result<DirectionStats, VisionSessionError>> {
     client.set_activity(Arc::clone(context.activity));
     let mut nested = NestedRecordReader::new(destination);
     nested.idle.set_activity(Arc::clone(context.activity));
-    let step = {
-        let mut guard = DirectionAbortGuard::new(&mut client, &mut nested);
-        let (client, destination) = guard.parts_mut();
-        let step =
-            relay_downlink_framed(destination, client, user_id, response_header, context).await;
-        if step.is_ok() {
-            guard.disarm();
-        }
-        step
-    };
-    match step {
-        Ok(DownlinkStep::Framed(stats)) => Ok(stats),
-        Ok(DownlinkStep::Direct { bytes }) => {
-            finish_downlink_direct(nested, client, bytes, context).await
-        }
-        Err(error) => {
-            // See `relay_uplink`: the reset is already armed, and this is what
-            // keeps a FIN from reaching the peer ahead of it.
-            client.release_aborted();
-            nested.release_aborted();
-            Err(error)
+    let mut source = PendingSocket::new(nested);
+    let mut target = PendingSocket::new(client);
+    async move {
+        let step = relay_downlink_framed(
+            source.get_mut(),
+            target.get_mut(),
+            user_id,
+            response_header,
+            context,
+        )
+        .await?;
+        let nested = source.release();
+        let client = target.release();
+        match step {
+            DownlinkStep::Framed(stats) => Ok(stats),
+            DownlinkStep::Direct { bytes } => {
+                let (pending, reader) = nested.into_inner_with_pending();
+                finish_direct(
+                    context,
+                    Direction::Downlink,
+                    reader,
+                    client.into_inner(),
+                    pending,
+                    bytes,
+                )
+                .await
+            }
         }
     }
 }
@@ -170,92 +172,6 @@ pub(super) async fn relay_downlink_framed(
                     }
                 }
             }
-        }
-    }
-}
-
-/// Relays the raw downlink after an authenticated Direct boundary.
-///
-/// The Direct-carrying Vision frame has already been sealed and written to the
-/// client, so this direction is at its exact raw boundary. Starting the raw
-/// relay only after that final framed write has fully completed is the ordering
-/// Xray commit f926ee4a protects: a splice that raced the frame would
-/// interleave raw bytes with framed ciphertext. The buffered nested reader may
-/// already hold post-boundary raw bytes the destination pipelined after its
-/// boundary record; like the uplink drain (the re-derived equivalent of Xray's
-/// input/rawInput handling) those pending bytes are written to the client
-/// first, ahead of every byte any raw relay moves.
-///
-/// The direction then decides exactly once, after the bounded pair window
-/// [`decide_raw_relay`]: when the peer is at its own raw boundary or already
-/// committed to the pair, this direction deposits its halves for the bilateral
-/// relay; otherwise it relays the direction independently. Neither branch ever
-/// waits for the peer.
-async fn finish_downlink_direct(
-    destination: NestedRecordReader,
-    client: TlsApplicationWriter<OwnedWriteHalf>,
-    bytes: u64,
-    context: &SessionContext<'_>,
-) -> Result<DirectionStats, VisionSessionError> {
-    let SessionContext {
-        timeout, handoff, ..
-    } = *context;
-    let handoff_started = Instant::now();
-    handoff
-        .advance(Direction::Downlink, DirectionState::DirectPending)
-        .map_err(VisionSessionError::DirectTransition)?;
-
-    // Drain first, then declare the raw boundary: the pending bytes precede
-    // every byte the pair or directional relay will move.
-    let (pending, raw_destination) = destination.into_inner_with_pending();
-    let mut raw_client = client.into_inner();
-    if !pending.is_empty() {
-        let mut idle = IdleDeadline::new();
-        idle.set_activity(Arc::clone(context.activity));
-        idle.reset(timeout).map_err(idle_failure)?;
-        idle.write_all(&mut raw_client, &pending)
-            .await
-            .map_err(idle_failure)?;
-    }
-    let total = bytes.saturating_add(length_u64(pending.len()));
-    handoff
-        .advance(Direction::Downlink, DirectionState::RawReady)
-        .map_err(VisionSessionError::DirectTransition)?;
-
-    match decide_raw_relay(handoff, Direction::Downlink)
-        .await
-        .map_err(VisionSessionError::DirectTransition)?
-        .into_decision()
-    {
-        RawDecision::Pair => {
-            let recovered = handoff
-                .deposit_downlink(raw_destination, raw_client)
-                .map_err(VisionSessionError::Handoff)?;
-            run_handoff(
-                context,
-                Direction::Downlink,
-                recovered,
-                BoundaryBytes {
-                    total,
-                    direct_at: bytes,
-                },
-                handoff_started,
-            )
-            .await
-        }
-        RawDecision::Directional => {
-            run_directional(
-                context,
-                Direction::Downlink,
-                raw_destination,
-                raw_client,
-                BoundaryBytes {
-                    total,
-                    direct_at: bytes,
-                },
-                handoff_started,
-            )
-            .await
         }
     }
 }

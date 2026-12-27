@@ -99,41 +99,8 @@ struct RelayIo {
     batch_downlink: bool,
 }
 
-/// Owns the sockets until the relay future settles. Cancellation must never
-/// manufacture a clean short EOF; Drop runs before either descriptor closes.
-/// Owning the streams (rather than caching raw descriptor numbers) also makes
-/// recycled-descriptor resets impossible.
-struct OwnedRelaySockets {
-    inbound: TcpStream,
-    outbound: TcpStream,
-    completed: bool,
-}
-
-impl Drop for OwnedRelaySockets {
-    fn drop(&mut self) {
-        if !self.completed {
-            let _ignored = rr_linux::socket::abort_linger(&self.inbound);
-            let _ignored = rr_linux::socket::abort_linger(&self.outbound);
-        }
-    }
-}
-
-// Keep the write half armed while an asynchronous attempt can be
-// cancelled. A normal OwnedWriteHalf drop would send FIN ahead of RST.
-struct PendingDirection {
-    source: OwnedReadHalf,
-    destination: Option<OwnedWriteHalf>,
-}
-
-impl Drop for PendingDirection {
-    fn drop(&mut self) {
-        if let Some(destination) = self.destination.take() {
-            let _ = rr_linux::socket::abort_linger(self.source.as_ref());
-            let _ = rr_linux::socket::abort_linger(destination.as_ref());
-            destination.forget();
-        }
-    }
-}
+pub(crate) mod pending;
+use pending::PendingSocket;
 
 impl TcpRelay {
     /// Compiles immutable relay settings and pre-reserves all pool metadata.
@@ -239,30 +206,23 @@ impl TcpRelay {
         self.relay_sockets(inbound, outbound, context, true)
     }
 
-    async fn relay_sockets(
+    fn relay_sockets(
         &self,
         inbound: TcpStream,
         outbound: TcpStream,
         context: RelayContext,
         handoff_line: bool,
-    ) -> io::Result<RelayOutcome> {
-        let mut sockets = OwnedRelaySockets {
-            inbound,
-            outbound,
-            completed: false,
-        };
-        let outcome = self
-            .run(
-                &mut sockets.inbound,
-                &mut sockets.outbound,
-                context,
-                handoff_line,
-            )
-            .await;
-        // `run` owns normal EOF and returned-error semantics. Only a dropped
-        // pending future needs the cancellation backstop below.
-        sockets.completed = true;
-        outcome
+    ) -> impl Future<Output = io::Result<RelayOutcome>> + '_ {
+        let mut inbound = PendingSocket::new(inbound);
+        let mut outbound = PendingSocket::new(outbound);
+        async move {
+            let outcome = self
+                .run(inbound.get_mut(), outbound.get_mut(), context, handoff_line)
+                .await;
+            // The backend owns normal EOF and returned-error semantics.
+            drop((inbound.release(), outbound.release()));
+            outcome
+        }
     }
 
     /// LINE has consumed a bounded first chunk to verify LANDING's response.
@@ -348,10 +308,25 @@ impl TcpRelay {
     /// after transfer starts terminates the relay and is never replayed through
     /// another backend. With `write_stall` set, a timeout waiting for a buffer
     /// or writing pending bytes aborts the relay. Quiet reads have no deadline.
-    pub async fn relay_direction(
+    pub fn relay_direction(
         &self,
         source: OwnedReadHalf,
         destination: OwnedWriteHalf,
+        direction: RelayDirection,
+        context: DirectionalRelayContext,
+    ) -> impl Future<Output = io::Result<DirectionalRelayOutcome>> + '_ {
+        self.relay_pending(
+            PendingSocket::new(source),
+            PendingSocket::new(destination),
+            direction,
+            context,
+        )
+    }
+
+    async fn relay_pending(
+        &self,
+        mut source: PendingSocket<OwnedReadHalf>,
+        mut destination: PendingSocket<OwnedWriteHalf>,
         direction: RelayDirection,
         context: DirectionalRelayContext,
     ) -> io::Result<DirectionalRelayOutcome> {
@@ -360,10 +335,6 @@ impl TcpRelay {
             write_stall,
             activity,
         } = context;
-        let mut sockets = PendingDirection {
-            source,
-            destination: Some(destination),
-        };
         let order = selection_order(request);
         let mut last_decline = BackendDeclineReason::Disabled;
         for backend in order {
@@ -374,12 +345,8 @@ impl TcpRelay {
                 ledger: &ledger,
                 started: Instant::now(),
             };
-            let writer = sockets
-                .destination
-                .as_mut()
-                .ok_or_else(|| io::Error::other("relay direction already completed"))?;
             let result = self
-                .run_direction_backend(*backend, &mut sockets.source, writer, &attempt)
+                .run_direction_backend(*backend, source.get_mut(), destination.get_mut(), &attempt)
                 .await;
             match result {
                 Err(error) if must_abort(&ledger, &error) => {
@@ -393,11 +360,11 @@ impl TcpRelay {
                     });
                 }
                 Err(error) => {
-                    drop(sockets.destination.take());
+                    drop((source.release(), destination.release()));
                     return Err(error);
                 }
                 Ok(BackendRun::Completed(outcome)) => {
-                    drop(sockets.destination.take());
+                    drop((source.release(), destination.release()));
                     let bytes = if direction.is_inbound_to_outbound() {
                         outcome.inbound_to_outbound()
                     } else {

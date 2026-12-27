@@ -890,7 +890,7 @@ BoringSSL 的 C/汇编，静态链接）提供。使用 `--no-default-features` 
   生命周期所有权。
 - **D2——保留。** 让中止的传输可与正常完成区分：abort 路径设置
   `SO_LINGER{on,0}`，使对端观察到复位（RST/`ECONNRESET`）而非干净的短
-  EOF；正常关闭保持 FIN 语义（`DirectionAbortGuard`）。
+  EOF；正常关闭保持 FIN 语义（`PendingSocket`）。
 - **D3——保留。** DNS 工作有界化：查找池、许可持有覆盖阻塞操作、快速失败、无
   队列。
 - **D4——保留。** 内核活性兜底：所有数据 socket 设置 `SO_KEEPALIVE` 30/10/3；

@@ -116,8 +116,12 @@ for the observation and resource tradeoffs.
 
    Invariants at the boundary (pinned by tests):
    - no unauthenticated or still-framed byte reaches a kernel backend;
-   - readers consume exactly one TLS record per socket read on both sides, so
-     no post-boundary raw byte sits in a userspace buffer;
+   - both directions drain post-boundary read-ahead in wire order before
+     publishing raw readiness.
+   - a pending direction owns its sockets even before its first poll and
+     while parked for reunion. Cancellation suppresses implicit FIN and
+     resets on close. Normal EOF preserves independent half-close.
+     See [ADR 0098](../adr/0098-own-pending-relay-sockets.md).
    - the downlink raw relay starts only after the final framed write
      completed;
    - once a direction moved any raw byte through a backend it can never be

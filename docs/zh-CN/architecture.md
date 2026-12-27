@@ -91,8 +91,10 @@ STANDALONE.json 保持有效。`fallbackTimeoutMs` 仍控制 fallback 生命周�
 
    边界不变量（由测试固定）：
    - 未认证或仍在 framed 的字节永远不会到达内核后端；
-   - 两侧的读取者每次 socket 读取恰好消费一条 TLS 记录，因此边界之后不会有
-     raw 字节滞留在用户态缓冲区；
+   - 两个方向都要按线上的字节顺序写完边界之后预读的数据，才能声明 raw 就绪。
+   - 在首次轮询前和等待两端套接字重新合并时，各方向仍持有套接字。
+     取消时抑制隐式 FIN，关闭时发送复位。正常 EOF 仍允许单向半关闭。
+     详见 [ADR 0098](../adr/0098-own-pending-relay-sockets.md)。
    - 下行 raw relay 只在最后一次 framed 写入完成后启动；
    - 一旦某方向通过某后端移动过任何 raw 字节，就绝不会再经另一个后端重放
      （`TransferLedger`）。
