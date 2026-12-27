@@ -145,7 +145,7 @@ distribute the new public key, and reload. Every client must be updated. If
 that is too disruptive, the thing you probably want is to rotate *users*
 instead, which can be done one at a time.
 
-## Rotating a landing's keys without dropping traffic
+## Rotating a landing's keys
 
 Landing credentials *do* have an overlap window, because the two nodes are
 under your control and can be updated one at a time.
@@ -165,10 +165,12 @@ ones:
 }
 ```
 
-The sequence:
+When `landing.quicPort` is enabled, changing `landing.psk` requires draining
+and restarting LANDING in step 1. The QUIC handshake uses only the active
+PSK. See [Rotating Handoff keys](handoff.md#rotating-handoff-keys).
 
 1. On the **landing**, make the new pair active and list the old one in
-   `previousPsks` / `previousPrivateKeys`. Reload. It now accepts both.
+   `previousPsks` / `previousPrivateKeys`. Reload or restart as required.
 2. On the **entry**, switch the outbound to the new `psk` and
    `landingPublicKey`. Reload. It now sends only the new one.
 3. On the **landing**, remove the retired entries. Reload. The window closes.

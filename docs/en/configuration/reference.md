@@ -164,11 +164,16 @@ other key in the file.
 | `firstByteTimeoutMs` | integer | no | `15000` |
 | `warmTcp` | boolean | no | enabled |
 | `udpPort` | integer | no | `port` |
+| `quicPort` | integer | no | QUIC disabled |
 | `udpMtu` | integer | no | automatic path MTU discovery |
 
 `landingPublicKey` is public material, not a secret: it is the public half of
 the landing's `privateKey`. `firstByteTimeoutMs` is how this node detects a
 silent rejection.
+
+`quicPort` selects the UDP port for [QUIC streams carrying TCP sessions](handoff.md#optional-quic-streams-for-tcp).
+Set it to the same value as `landing.quicPort`, in 1–65535 and distinct
+from the effective `udpPort`. TCP `port` remains required.
 
 `udpPort` and `udpMtu` configure the native UDP channel that carries Handoff
 XUDP ([ADR 0069](../../adr/0069-native-udp-channel-for-handoff-xudp.md)):
@@ -241,7 +246,7 @@ must all match.
 
 ## Landing
 
-Hot, including key rotation. Landing nodes only. Tagged by `protocol`.
+Landing nodes only. Tagged by `protocol`. See the [reload summary](#reload-summary).
 
 ### `protocol: "nxr"`
 
@@ -269,14 +274,21 @@ Hot, including key rotation. Landing nodes only. Tagged by `protocol`.
 | `maxTimeDifferenceSeconds` | integer | no | `30` |
 | `nonceRetentionSeconds` | integer | no | twice `maxTimeDifferenceSeconds` plus one second |
 | `udpPort` | integer | no | each listener's port |
+| `quicPort` | integer | no | QUIC disabled |
 | `udpMtu` | integer | no | automatic path MTU discovery |
+
+`quicPort` binds a dedicated UDP port (1–65535) on each distinct listening
+IP. It must differ from every effective XUDP port. Adding, removing, or
+changing this port requires a restart, as does changing the active `psk`
+while QUIC is enabled. Changing the effective XUDP port also requires a
+restart, even with QUIC disabled.
 
 Replay retention is cold: changing its effective value requires a restart. It must cover twice the accepted clock skew plus one second and may not exceed 86400 seconds. The replay cache remains bounded to 65536 entries.
 
 At most two retired keys per list, each distinct from the active one. Senders
 always seal with the active key; the retired ones exist so a rotation can be
 performed one node at a time. Drop them promptly — see
-[Handoff](handoff.md#rotating-without-dropping-traffic).
+[Handoff](handoff.md#rotating-handoff-keys).
 
 ## Assets
 
@@ -414,7 +426,7 @@ are implementation detail derived from the machine. See
 | `users` | ✓ | |
 | `outbounds` | ✓ | |
 | `routing` | ✓ | |
-| `landing` | ✓ | |
+| `landing` | other fields, including retired keys | protocol, replay retention, effective `udpPort`, `quicPort`, active `psk` with QUIC |
 | `egress` | ✓ | |
 | `assets` | ✓ | |
 | `log` | ✓ | |

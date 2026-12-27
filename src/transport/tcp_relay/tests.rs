@@ -1185,13 +1185,9 @@ async fn a_destination_accepting_zero_bytes_ends_the_direction_instead_of_spinni
     };
     let error = time::timeout(
         Duration::from_secs(2),
-        super::copy_direction(
+        super::BufferedSink::new(writer, &ledger, true, None).copy_from(
             &b"payload"[..],
-            writer,
             &mut buffer,
-            &ledger,
-            true,
-            None,
             false,
         ),
     )
@@ -1216,16 +1212,9 @@ async fn a_failed_closing_shutdown_is_tolerated_only_with_reset_as_eof() {
             accepts: true,
             shutdown_error: Some(kind),
         };
-        let result = super::copy_direction(
-            &b"payload"[..],
-            writer,
-            &mut buffer,
-            &ledger,
-            true,
-            None,
-            source_reset_is_eof,
-        )
-        .await;
+        let result = super::BufferedSink::new(writer, &ledger, true, None)
+            .copy_from(&b"payload"[..], &mut buffer, source_reset_is_eof)
+            .await;
         assert_eq!(
             result.is_ok(),
             tolerated,
@@ -1281,4 +1270,588 @@ async fn a_slow_destination_receives_every_spliced_byte() {
     drop(target);
     drop(sending.await.expect("sender"));
     let _ = relaying.await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn download_probe_skips_short_transfers_and_rechecks_a_growing_buffer_only_once() {
+    use super::{DownloadBudget, DownloadProbe, TransferLedger};
+    use std::sync::Arc;
+
+    let (_peer, stream) = tcp_pair().await;
+    rr_linux::socket::request_send_buffer(&stream, 4096).unwrap();
+    let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        available: Arc::new(|| true),
+    };
+    let ledger = TransferLedger::with_activity(Some(Arc::default()));
+    let mut probe = DownloadProbe::new(&budget);
+    probe.window = super::DownloadWindow::Automatic {
+        started: std::time::Instant::now() - Duration::from_secs(1),
+    };
+    ledger.add_inbound_to_outbound(u64::MAX).unwrap();
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST - 1)
+        .unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, DownloadProbe::FIRST);
+    ledger.add_outbound_to_inbound(1).unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 2 * DownloadProbe::FIRST);
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 2 * DownloadProbe::FIRST);
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST)
+        .unwrap();
+    assert!(!probe.blocked(&ledger, &stream));
+    assert_eq!(probe.next, 0);
+    assert_eq!(budget.slots.available_permits(), 1);
+    assert_eq!(
+        rr_linux::socket::send_buffer_bytes(&stream).unwrap(),
+        before
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pressure_or_exhausted_download_budget_stops_speculation_without_waiting() {
+    use super::{DownloadBudget, DownloadProbe, TransferLedger};
+    use std::sync::Arc;
+
+    let (_peer, stream) = tcp_pair().await;
+    let before = rr_linux::socket::send_buffer_bytes(&stream).unwrap();
+    let ledger = TransferLedger::with_activity(Some(Arc::default()));
+    ledger
+        .add_outbound_to_inbound(DownloadProbe::FIRST)
+        .unwrap();
+    for (normal, slots) in [(true, 0), (false, 1)] {
+        let budget = DownloadBudget {
+            limit_unsent: true,
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            available: Arc::new(move || normal),
+        };
+        let mut probe = DownloadProbe::new(&budget);
+        probe.window = super::DownloadWindow::Automatic {
+            started: std::time::Instant::now() - Duration::from_secs(1),
+        };
+        assert!(!probe.blocked(&ledger, &stream));
+        assert_eq!(probe.next, 0);
+        assert_eq!(budget.slots.available_permits(), slots);
+        assert_eq!(
+            rr_linux::socket::send_buffer_bytes(&stream).unwrap(),
+            before
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn download_capacity_outlives_a_direction_and_returns_on_session_cancellation() {
+    use super::TransferLedger;
+    use crate::io_activity::SessionActivity;
+    use std::sync::Arc;
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let session = Arc::new(SessionActivity::default());
+    let down = TransferLedger::with_activity(Some(Arc::clone(&session)));
+    let up = TransferLedger::with_activity(Some(session));
+    let permit = Arc::clone(&slots).try_acquire_owned().unwrap();
+    down.activity().unwrap().retain_send_capacity(permit);
+    drop(down);
+    assert_eq!(slots.available_permits(), 0);
+    let task = tokio::spawn(async move {
+        let _up = up;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(slots.available_permits(), 0);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_handoff_downlink_with_a_large_enough_pipe_can_batch() {
+    use super::{DownloadBatch, RelayIo};
+    let mut io = RelayIo {
+        write_stall: Some(Duration::from_secs(5)),
+        source_reset_is_eof: true,
+        batch_downlink: true,
+    };
+    assert!(DownloadBatch::for_pipe(io, false, Some(64 * 1024)).is_some());
+    for capacity in [None, Some(8192), Some(16 * 1024), Some(32 * 1024)] {
+        assert!(DownloadBatch::for_pipe(io, false, capacity).is_none());
+    }
+    assert!(DownloadBatch::for_pipe(io, true, Some(512 * 1024)).is_none());
+    io.batch_downlink = false;
+    assert!(DownloadBatch::for_pipe(io, false, Some(512 * 1024)).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_batch_requires_slow_delivery_and_consecutive_short_reads() {
+    use super::DownloadBatch;
+    let mut batch = DownloadBatch::default();
+    let t = std::time::Instant::now();
+    let window = DownloadBatch::WINDOW;
+    let no_clock = || panic!("no clock on a fast or unmeasured chunk");
+    assert!(!batch.after_write(1448, window - 1, no_clock));
+    assert!(!batch.after_write(1448, window, || t));
+    assert!(!batch.after_write(1448, 2 * window - 1, no_clock));
+    let start = t + Duration::from_millis(128);
+    assert!(!batch.after_write(1448, 2 * window, || start));
+    let next = start + Duration::from_millis(4);
+    assert!(batch.after_write(1448, 2 * window + 1448, || next));
+    let after_idle = next + Duration::from_secs(1);
+    assert!(!batch.after_write(1448, 2 * window + 2896, || after_idle));
+    for boundary in [1, 1023, 32 * 1024, 64 * 1024] {
+        assert!(!batch.after_write(boundary, 2 * window + 8192, no_clock));
+        assert!(!batch.after_write(1024, 2 * window + 9216, || after_idle));
+        assert!(batch.after_write(32 * 1024 - 1, 2 * window + 65536, || after_idle));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_batch_withdraws_after_the_next_fast_window() {
+    use super::DownloadBatch;
+    let mut batch = DownloadBatch::default();
+    let start = std::time::Instant::now();
+    let window = DownloadBatch::WINDOW;
+    assert!(!batch.after_write(1448, window, || start));
+    let slow = start + Duration::from_millis(200);
+    assert!(!batch.after_write(1448, 2 * window, || slow));
+    assert!(batch.after_write(1448, 2 * window + 1448, || slow));
+    let fast = slow + Duration::from_millis(127);
+    assert!(!batch.after_write(1448, 3 * window, || fast));
+    assert!(!batch.after_write(1448, 3 * window + 1448, || panic!(
+        "no clock before next sample"
+    )));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn handoff_line_splice_keeps_the_tail_and_reverse_direction_after_a_bulk_burst() {
+    let payload: Vec<u8> = (0..4 * 1024 * 1024 + 4096)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    for pooled in [true, false] {
+        let budget = FdBudget::new(64);
+        let relay = TcpRelay::new(
+            TcpRelayConfig {
+                pipe_pool: pooled,
+                max_pooled_pipes: 2,
+                ..splice_policy()
+            },
+            budget.clone(),
+        )
+        .unwrap();
+        let (mut client, inbound) = tcp_pair().await;
+        let (outbound, mut peer) = tcp_pair().await;
+        let traffic = async {
+            let mut actual = vec![0; payload.len()];
+            let (write, read) =
+                tokio::join!(peer.write_all(&payload), client.read_exact(&mut actual));
+            write.unwrap();
+            read.unwrap();
+            assert!(actual == payload);
+            // Each small write must be delivered even when no more data
+            // or FIN is available to wake the receive side.
+            for byte in 0..4 {
+                let chunk = [byte; 1448];
+                peer.write_all(&chunk).await.unwrap();
+                let mut received = [0; 1448];
+                client.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, chunk);
+            }
+            client.write_all(b"pong").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut reverse = Vec::new();
+            peer.read_to_end(&mut reverse).await.unwrap();
+            assert_eq!(reverse, b"pong");
+            peer.write_all(b"x").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, b"x");
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                relay.relay_handoff_line(inbound, outbound, Duration::from_secs(5)),
+                traffic
+            )
+        })
+        .await
+        .unwrap();
+        let stats = result.unwrap();
+        assert_eq!(stats.backend(), RelayBackend::Splice);
+        assert_eq!(stats.inbound_to_outbound(), 4);
+        assert_eq!(
+            stats.outbound_to_inbound(),
+            payload.len() as u64 + 4 * 1448 + 1
+        );
+        drop(relay);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn earlier_download_feedback_is_limited_to_the_original_window() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| true),
+    };
+    // At exactly 2.4 MiB of estimated BDP, five thirds fits 4 MiB.
+    let last_small = DownloadProbe::FIRST * 3 / 5;
+    for (bdp, delay, reduce) in [
+        (last_small, 102_083, false),
+        (last_small, 102_084, true),
+        (last_small + 1, 102_084, false),
+        (last_small + 1, 108_333, false),
+        (last_small + 1, 108_334, true),
+    ] {
+        let mut probe = DownloadProbe::new(&budget);
+        probe.window = DownloadWindow::Expanded;
+        let sample = TcpDelivery {
+            min_rtt_us: 100_000,
+            rtt_us: delay,
+            bytes_per_second: bdp * 10,
+            pacing_bytes_per_second: bdp * 30,
+        };
+        let mut resized = false;
+        let written = DownloadProbe::FIRST + DownloadProbe::SAMPLE_STEP;
+        assert!(!probe.review(written, sample, |_| {
+            resized = true;
+            true
+        }));
+        assert_eq!(resized, reduce);
+        assert_eq!(probe.next, written + DownloadProbe::SAMPLE_STEP);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_review_reduces_once_then_reopens_only_after_delivery_recovers() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| true),
+    };
+    let mut probe = DownloadProbe::new(&budget);
+    probe.window = DownloadWindow::Expanded;
+    let sample = TcpDelivery {
+        min_rtt_us: 100_000,
+        rtt_us: 120_000,
+        bytes_per_second: 24_000_000,
+        pacing_bytes_per_second: 67_000_000,
+    };
+    let mib = DownloadProbe::SAMPLE_STEP;
+    let mut review = |n, sample, expected| {
+        probe.next = 0;
+        let mut request = None;
+        let retry = probe.review(n * mib, sample, |bytes| {
+            request = Some(bytes);
+            true
+        });
+        assert_eq!(request, expected);
+        (retry, probe.next, probe.window)
+    };
+    let reduced = DownloadWindow::Reduced {
+        baseline_bytes: 2_400_000,
+    };
+    assert_eq!(
+        review(12, sample, Some(2 * 1024 * 1024)),
+        (false, 13 * mib, reduced)
+    );
+    assert_eq!(review(13, sample, None), (false, 14 * mib, reduced));
+    let drained = TcpDelivery {
+        rtt_us: 102_000,
+        ..sample
+    };
+    assert_eq!(review(25, drained, None), (false, 26 * mib, reduced));
+    let faster = TcpDelivery {
+        bytes_per_second: 36_000_000,
+        ..sample
+    };
+    assert_eq!(review(30, faster, None), (false, 31 * mib, reduced));
+    // Rising delivery crosses the size boundary, but does not loosen
+    // the delay threshold selected when this socket was reduced.
+    let still_queued = TcpDelivery {
+        rtt_us: 103_000,
+        ..faster
+    };
+    assert_eq!(review(31, still_queued, None), (false, 32 * mib, reduced));
+    let recovered = TcpDelivery {
+        rtt_us: 102_000,
+        ..faster
+    };
+    assert_eq!(
+        review(32, recovered, Some(4 * 1024 * 1024)),
+        (true, 0, reduced)
+    );
+    assert_eq!(budget.slots.available_permits(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_review_preserves_headroom_and_stops_after_a_failed_resize() {
+    use super::{DownloadBudget, DownloadProbe, DownloadWindow};
+    use rr_linux::socket::TcpDelivery;
+    use std::sync::Arc;
+
+    let budget = DownloadBudget {
+        limit_unsent: true,
+        slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        available: Arc::new(|| false),
+    };
+    let mut probe = DownloadProbe::new(&budget);
+    probe.window = DownloadWindow::Expanded;
+    let sample = TcpDelivery {
+        min_rtt_us: 100_000,
+        rtt_us: 135_000,
+        bytes_per_second: 36_000_000,
+        pacing_bytes_per_second: 100_000_000,
+    };
+    for observation in [
+        TcpDelivery {
+            min_rtt_us: 0,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: u64::MAX,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: 12_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            bytes_per_second: 44_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            pacing_bytes_per_second: u64::MAX,
+            ..sample
+        },
+        TcpDelivery {
+            pacing_bytes_per_second: 60_000_000,
+            ..sample
+        },
+        TcpDelivery {
+            rtt_us: 105_000,
+            ..sample
+        },
+    ] {
+        probe.next = 0;
+        assert!(
+            !probe.review(DownloadProbe::STARTUP_END, observation, |_| panic!(
+                "unexpected resize"
+            ))
+        );
+        assert_eq!(probe.next, 0);
+    }
+    for (rate, expected) in [
+        (15_728_640, 1_572_864), // Inclusive lower bound, 1.5 MiB of BDP.
+        (18_000_000, 1_800_000),
+        (20_971_520, 2_097_152), // Back to the original 4 MiB effective floor.
+        (24_000_000, 2_097_152),
+    ] {
+        let mut smaller = DownloadProbe::new(&budget);
+        smaller.window = DownloadWindow::Expanded;
+        let mut actual = None;
+        let observation = TcpDelivery {
+            bytes_per_second: rate,
+            ..sample
+        };
+        assert!(
+            !smaller.review(DownloadProbe::STARTUP_END, observation, |n| {
+                actual = Some(n);
+                true
+            })
+        );
+        assert_eq!(actual, Some(expected));
+    }
+    let mut request = None;
+    assert!(!probe.review(DownloadProbe::STARTUP_END, sample, |n| {
+        request = Some(n);
+        false
+    }));
+    assert_eq!(request, Some(3_000_000));
+    assert_eq!(probe.next, 0);
+    assert_eq!(probe.window, DownloadWindow::Expanded);
+    probe.window = DownloadWindow::Reduced {
+        baseline_bytes: 2_400_000,
+    };
+    let recovered = TcpDelivery {
+        rtt_us: 100_000,
+        ..sample
+    };
+    assert!(
+        !probe.review(DownloadProbe::STARTUP_END, recovered, |_| panic!(
+            "resource pressure"
+        ))
+    );
+    assert_eq!(probe.next, 0);
+}
+
+fn two_buffer_relay() -> TcpRelay {
+    TcpRelay::new(
+        TcpRelayConfig {
+            splice: false,
+            max_pooled_buffers: 2,
+            ..TcpRelayConfig::for_test()
+        },
+        FdBudget::new(4096),
+    )
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_admission_returns_a_partially_reserved_pair_without_reading() {
+    let relay = two_buffer_relay();
+    let permits = &relay.buffers.inner.permits;
+    let held = permits.acquire().await.unwrap();
+    let (mut client, inbound) = tcp_pair().await;
+    let (outbound, _server) = tcp_pair().await;
+    let window = Duration::from_secs(2);
+    let pending = relay.relay_owned(
+        inbound,
+        outbound,
+        RelayContext::owned().with_write_stall(window),
+    );
+    let failure = time::timeout(window * 2, pending)
+        .await
+        .expect("buffer admission must end")
+        .expect_err("pair is unavailable");
+    assert_timeout_abort(&failure);
+    assert_eq!(permits.available_permits(), 1);
+    drop(held);
+    assert_eq!(permits.available_permits(), 2);
+    assert_eq!(
+        client.read(&mut [0]).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_admission_in_one_direction_aborts_instead_of_sending_fin() {
+    assert_directional_wait_resets(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_directional_buffer_wait_does_not_send_a_clean_fin() {
+    assert_directional_wait_resets(true).await;
+}
+
+async fn assert_directional_wait_resets(cancel: bool) {
+    let relay = two_buffer_relay();
+    let permits = &relay.buffers.inner.permits;
+    let held = permits.acquire_many(2).await.unwrap();
+    let (_sender, source) = tcp_pair().await;
+    let (destination, mut receiver) = tcp_pair().await;
+    let (read, _write) = source.into_split();
+    let (other, write) = destination.into_split();
+    let window = Duration::from_secs(2);
+    let pending = relay.relay_direction(
+        read,
+        write,
+        RelayDirection::Uplink,
+        DirectionalRelayContext::owned_direction().with_write_stall(window),
+    );
+    if cancel {
+        // The outer deadline drops the in-flight direction before admission.
+        assert!(time::timeout(window / 2, pending).await.is_err());
+    } else {
+        let failure = time::timeout(window * 2, pending)
+            .await
+            .expect("buffer admission must end")
+            .expect_err("buffer is unavailable");
+        assert_timeout_abort(&failure);
+    }
+    assert_eq!(permits.available_permits(), 0);
+    drop(held);
+    drop(other);
+    assert_eq!(permits.available_permits(), 2);
+    assert_eq!(
+        receiver.read(&mut [0]).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_first_write_is_an_abort_even_with_an_empty_ledger() {
+    let ledger = super::TransferLedger::new();
+    let (mut writer, _receiver) = tokio::io::duplex(1);
+    writer.write_all(b"x").await.unwrap();
+    let failure = super::BufferedSink::new(writer, &ledger, true, Some(Duration::from_secs(1)))
+        .copy_from(&b"y"[..], &mut [0; 1], false)
+        .await
+        .unwrap_err();
+    assert!(ledger.is_untouched());
+    assert_timeout_abort(&failure);
+}
+
+#[test]
+fn unobserved_raw_transfer_allocates_no_activity_record() {
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..128 {
+            let ledger = super::TransferLedger::with_activity(None);
+            ledger.progress(1);
+            std::hint::black_box(ledger);
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffer_admission_recovers_when_capacity_returns_and_respects_external_deadlines() {
+    let relay = two_buffer_relay();
+    for limit in [None, Some(Duration::from_secs(10))] {
+        let permits = &relay.buffers.inner.permits;
+        let held = permits.acquire().await.unwrap();
+        let pending = relay.buffers.acquire_pair(limit);
+        tokio::pin!(pending);
+        let wait = Duration::from_secs(if limit.is_none() { 300 } else { 1 });
+        assert!(time::timeout(wait, &mut pending).await.is_err());
+        assert_eq!(permits.available_permits(), 0);
+        drop(held);
+        let pair = pending.await.expect("capacity returned");
+        assert_eq!(permits.available_permits(), 0);
+        drop(pair);
+        assert_eq!(permits.available_permits(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_quic_chunk_renews_its_deadline_after_every_partial_write() {
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    writer.write_all(b"a").await.unwrap();
+    let ledger = super::TransferLedger::new();
+    let window = Duration::from_millis(100);
+    let mut sink = super::BufferedSink::new(writer, &ledger, false, Some(window));
+    let forward = sink.write_payload(b"bc");
+    let drain = async {
+        for byte in b"ab" {
+            time::sleep(Duration::from_millis(75)).await;
+            assert_eq!(reader.read_u8().await.unwrap(), *byte);
+        }
+    };
+    let (result, ()) = tokio::join!(forward, drain);
+    result.expect("each write progressed within its own window");
+    assert_eq!(reader.read_u8().await.unwrap(), b'c');
+    assert_eq!(ledger.outbound_to_inbound(), 2);
 }

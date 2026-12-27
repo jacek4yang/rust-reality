@@ -165,6 +165,17 @@ After a complete write, LANDING may already have reserved replay state,
 resolved or connected a destination, or resumed a session, so the logical flow
 is never repeated because of a late close or response failure.
 
+### Handoff TCP over QUIC
+
+Restrict the separate UDP listener to the authorized LINE nodes. QUIC can
+exchange transport packets before authentication. Its TLS identities derive
+from the active pair PSK, so use a unique high-entropy key for each trust
+boundary. Anyone holding that key can derive both identities. Early data
+is disabled. All streams share the TCP listener's HND1 replay cache and
+still require individual authentication before any destination work.
+A transport outage can affect all active streams on the connection.
+See [ADR 0084](../adr/0084-handoff-over-quic-streams.md).
+
 ### Handoff UDP channel
 
 Handoff XUDP does not transfer TLS. The line node keeps the client session and

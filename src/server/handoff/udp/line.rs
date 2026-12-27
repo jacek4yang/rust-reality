@@ -60,6 +60,13 @@ enum State {
 }
 
 impl State {
+    fn check_open_deadline(&self, now: Instant) -> Result<(), XudpSessionError> {
+        if matches!(self, Self::Opening { deadline, .. } if now >= *deadline) {
+            return Err(XudpSessionError::HandoffUdpOpenTimeout);
+        }
+        Ok(())
+    }
+
     fn authenticated(&mut self) {
         if !matches!(self, Self::Active { check: None, .. }) {
             *self = Self::Active {
@@ -283,27 +290,24 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 .await;
             (self.endpoint, self.state) = self.config.start(&self.socket, now)?;
         }
+        self.state.check_open_deadline(now)?;
         if let State::Opening {
             open,
             first,
-            deadline,
             retry,
             backoff,
+            ..
         } = &mut self.state
+            && now >= *retry
         {
-            if now >= *deadline {
-                return Err(XudpSessionError::HandoffUdpOpenTimeout);
-            }
-            if now >= *retry {
-                *retry = now + *backoff;
-                *backoff = (*backoff * 2).min(MAX_OPEN_BACKOFF);
-                sent(self.socket.send(open).await)?;
-                if let Some(first) = first {
-                    self.endpoint
-                        .retry_first(&self.socket, first)
-                        .await
-                        .map_err(XudpSessionError::Io)?;
-                }
+            *retry = now + *backoff;
+            *backoff = (*backoff * 2).min(MAX_OPEN_BACKOFF);
+            sent(self.socket.send(open).await)?;
+            if let Some(first) = first {
+                self.endpoint
+                    .retry_first(&self.socket, first)
+                    .await
+                    .map_err(XudpSessionError::Io)?;
             }
         }
         Ok(())
@@ -320,10 +324,8 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
     ) -> Result<(), XudpSessionError> {
         // The batch timestamp can precede asynchronous route authorization.
         // A busy uplink must respect the same bound as the receive timer.
-        if let State::Opening { deadline, .. } = self.state
-            && now.max(Instant::now()) >= deadline
-        {
-            return Err(XudpSessionError::HandoffUdpOpenTimeout);
+        if !self.confirmed() {
+            self.state.check_open_deadline(now.max(Instant::now()))?;
         }
         match packet.status {
             XudpSessionStatus::End | XudpSessionStatus::KeepAlive => {
@@ -469,6 +471,9 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
                 Err(error) if transient(&error) => continue,
                 Err(error) => return Err(XudpSessionError::Io(error)),
             };
+            // A ready datagram can win the select even when the OPEN timer
+            // is due. Never let a late reply confirm the channel.
+            self.state.check_open_deadline(now)?;
             match self
                 .endpoint
                 .receive(&self.recv_buf[..length], now, &mut self.plain)
@@ -528,6 +533,41 @@ impl<'a> XudpHandoffUdpAssociation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_data_cannot_confirm_an_expired_open() {
+        use crate::protocol::handoff::udp::encode_data_plaintext;
+
+        let globals = XudpGlobalMap::new();
+        let (mut assoc, socket, peer, mut channel) =
+            super::super::tests::manual_landing(&globals).await;
+
+        let mut plain = Vec::new();
+        let mut wire = Vec::new();
+        encode_data_plaintext(socket.local_addr().unwrap(), b"late", &mut plain).unwrap();
+        channel.seal(PacketType::Data, &plain, &mut wire).unwrap();
+
+        // Queue a genuine reply and hold the Tokio timer back so the
+        // receive branch wins even though the OPEN deadline has passed.
+        socket.send_to(&wire, peer).await.unwrap();
+        assoc.socket.readable().await.unwrap();
+        time::pause();
+        let State::Opening {
+            deadline, retry, ..
+        } = &mut assoc.state
+        else {
+            panic!("no response yet");
+        };
+        *deadline = Instant::now();
+        *retry = *deadline;
+        let mut out = Vec::new();
+        assert!(matches!(
+            assoc.recv_downlink_batch(&mut out).await,
+            Err(XudpSessionError::HandoffUdpOpenTimeout)
+        ));
+        assert!(!assoc.confirmed());
+        assert!(out.is_empty());
+    }
 
     #[tokio::test]
     async fn local_connect_failure_can_try_the_next_resolved_peer_before_open() {

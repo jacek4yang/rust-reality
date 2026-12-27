@@ -703,21 +703,12 @@ pub fn xray_config(legs: &[Leg]) -> Json {
                             ("protocol", Json::string("vless")),
                             (
                                 "settings",
-                                Json::object([(
-                                    "vnext",
-                                    Json::Array(vec![Json::object([
-                                        ("address", Json::string(&leg.server_address)),
-                                        ("port", Json::Int(i64::from(leg.server_port))),
-                                        (
-                                            "users",
-                                            Json::Array(vec![Json::object([
-                                                ("id", Json::string(&leg.uuid)),
-                                                ("encryption", Json::string("none")),
-                                                ("flow", Json::string("xtls-rprx-vision")),
-                                            ])]),
-                                        ),
-                                    ])]),
-                                )]),
+                                crate::bench::config::xray_vless_settings(
+                                    &leg.server_address,
+                                    leg.server_port,
+                                    &leg.uuid,
+                                    "none",
+                                ),
                             ),
                             (
                                 "streamSettings",
@@ -729,7 +720,7 @@ pub fn xray_config(legs: &[Leg]) -> Json {
                                         Json::object([
                                             ("fingerprint", Json::string("chrome")),
                                             ("serverName", Json::string(COVER_SNI)),
-                                            ("publicKey", Json::string(&leg.public_key)),
+                                            ("password", Json::string(&leg.public_key)),
                                             ("shortId", Json::string(&leg.short_id)),
                                             ("spiderX", Json::string("/")),
                                         ]),

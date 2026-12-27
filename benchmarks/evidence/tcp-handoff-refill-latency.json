@@ -1,0 +1,114 @@
+{
+  "parent": "3883de0ef78bbb26a3ccb687f65d0ed35f335b36",
+  "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "host": "Linux 7.0.0-34-generic x86_64 GNU/Linux",
+  "xray": "26.10.31",
+  "xraySha256": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+  "originSha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c",
+  "hypothesis": "At 250 fresh TCP sessions/s, 100 ms dials need 25 concurrent slots. Test a ceiling of 32 without increasing READY capacity, the batch size or the idle reserve. Limit overlap before descriptor pressure.",
+  "condition": "Private Linux loopback, MTU 1500, stock Xray Vision ingress, TCP-only Handoff, one CPU each for LINE and LANDING, 256-byte GET per fresh session. Only the Handoff leg is shaped. Concurrent studies on separate logical CPUs can affect timing, especially CPU and burst tails. Development evidence only.",
+  "buildColumns": ["strippedSha256", "textSha256", "patchSha256"],
+  "builds": {
+    "base": ["a9a15e2b26dfeac904f356a90a85bcfc669efb46d02c49351c098098fcc44c75", "218f185eb2a5c0c9be119e1cfd819994de660bd9ba27014cba481e0dc9c71884", null],
+    "ceil": ["89c840cc3604842f9e9866fbbca5a44515a10cbafb90cc523cad6f66f9441064", "b681af2c2bad6bd985337f0885020158849e03ab3cf1a6b75dff9f6f7f2aa2e4", "20acb18edecc34a3cd5c4fcaa1e5363bc1aaba72aa9df9f82b5c949f968ff7ff"],
+    "overlap": ["cc42ef769d30441a08822db5336dac7ce59935dd9e84823ff77b8754f14ffd69", "0dd3eb1d24d35a8ec558d7d78f378903998594127443c8dc0ea0cfe5bd6eae12", "0f1ba6ee3289b344a7d933a5f53db5c5a3a9514a1a7b81f922eb71e4442260f2"],
+    "reorder": ["7b9c45f365111eacd2f2ef5df8c226d478c6839df16a41b7c2c8e05bf122fdb4", "a18428d5d0a58b2bb4e59d4d0d48ebd962f3110ac8c4e3c1619be6c950e60d69", "008a1ca35910992c0c3767ef3cd5dd4774e8727ebf99079d0059935c93386048"]
+  },
+  "variants": "base is the parent, ceil raises the derived dial ceiling alone, overlap adds the headroom check. reorder is an independent QUIC-only experiment. Trial version strings use patch hash prefixes. Build with cargo rustc --locked --release --bin rust-reality -- -C strip=none, then strip --strip-all.",
+  "code": "nm -S -C and objdump -Cd on x86-64. Reconcile 2488 to 2490 bytes with 10 static calls and eight lock prefixes in both. No new direct allocator symbol. Checkout still 1826 bytes. Checked the text hash against each stripped image.",
+  "cases": "100 ms RTT. fast 125/s, mid 200/s, hot 250/s, over approximately 333/s. Every 500 ms burst sends 32 and s64 sends 64. low and long run 125/s at 20 ms and 200 ms respectively. Sustained run repeats hot for 16 s and slower repeats long for 16 s.",
+  "order": "series is one diagnostic sweep. check is four alternating runs (AB, BA, BA, AB). sustained is AB then BA. LINE, LANDING, client and driver pinned to CPUs 0/2/4/6 or 13/14/15/15 (sustained). Traces excluded from timings.",
+  "units": "Nearest-rank ms from client start through complete response. CPU from both processes, IP bytes in both directions including drain, FD sampled every 40 ms. Stages split on scheduled first second. Slow means >150 ms at 100 ms RTT or >300 ms at 200 ms RTT. Raw tree hashes cover sorted relative SHA256SUMS lines.",
+  "resultColumns": ["case", "build", "n", "cold", "p50", "p95", "p99", "mean", "cpuMs", "ipBytes", "linePeakFd", "landingPeakFd"],
+  "traceColumns": ["lineConnect", "lineSocket", "lineSetsockopt", "lineSyscalls", "cold", "refill"],
+  "stageColumns": ["case", "build", "stage", "n", "p50", "p95", "p99", "slow"],
+  "supplementalArchiveSha256": {
+    "tcp-overlap-multicpu.tar.gz": "e8abac38ca92383edbece20f8bdba7085cdb91f487fcbd5c7f4caa78c9b38882",
+    "handoff-3883de0e.tar.gz": "588be215bec6a2ffc7ba7daed931366a47e903081a529dfa0a97310188d4b5b2",
+    "handoff-reorder-2048.tar.gz": "7fde468be5f2c68c54bdeba08379b3d14060211f19578a4599ad28b81f940834",
+    "bulk-final.tgz": "cd880499f5bd2a8354961c2aae973e9d5cc8677bccebaa78b284e6a21ae00fe3"
+  },
+  "multiCpuColumns": ["load", "cpus", "arm", "n", "cold", "completeMs95", "completeMs99", "cpuUsPerRequest", "ipBytesTotal", "linePeakFdMax", "landingPeakFdMax"],
+  "multiCpu": [
+    ["hot", 2, "base", 4000, 1432, 203.216, 204.363, 705.0702, 12987245, 125, 82],
+    ["hot", 2, "overlap", 4000, 89, 104.173, 203.056, 690.3, 12994514, 164, 98],
+    ["hot", 4, "base", 4000, 86, 103.411, 202.675, 656.0389, 13139720, 161, 98],
+    ["hot", 4, "overlap", 4000, 88, 104.623, 202.793, 689.0169, 13149503, 153, 100],
+    ["s64", 2, "base", 1024, 164, 312.991, 320.897, 590.0899, 3340211, 360, 140],
+    ["s64", 2, "overlap", 1024, 164, 320.106, 326.351, 745.7346, 3341969, 411, 168]
+  ],
+  "series": {
+    "driverSha256": "6f85a237178d93b8df8f941f7a90c89d7fa587c3e6966463480f181d8993efbb",
+    "rawTreeSha256": "8f88335e7e306ad010c31e84a9ed891c62be708f150ebf2ca63769da4c05d93c",
+    "verifiedIncludingTraces": 13112,
+    "results": [
+      ["burst", "base", 320, 34, 137.406, 246.096, 248.619, 147.157, 157.774, 1032666, 178, 76],
+      ["burst", "ceil", 320, 34, 135.576, 275.219, 275.893, 147.169, 148.445, 1035808, 211, 76],
+      ["fast", "base", 512, 8, 102.616, 103.567, 202.428, 104.257, 407.834, 1652593, 75, 54],
+      ["fast", "ceil", 512, 8, 102.546, 103.367, 202.479, 104.188, 402.786, 1652715, 79, 55],
+      ["hot", "base", 1000, 368, 102.234, 202.348, 204.713, 139.066, 582.24, 3294347, 142, 79],
+      ["hot", "ceil", 1000, 38, 102.323, 105.375, 202.968, 106.31, 624.436, 3276719, 133, 88],
+      ["long", "base", 600, 223, 202.972, 403.104, 403.834, 277.272, 477.948, 1933997, 125, 88],
+      ["long", "ceil", 600, 26, 202.498, 205.63, 402.82, 211.358, 410.383, 1965325, 137, 101],
+      ["low", "base", 512, 0, 22.888, 23.388, 24.81, 22.915, 462.906, 1653108, 29, 22],
+      ["low", "ceil", 512, 0, 22.638, 23.952, 25.533, 22.812, 410.767, 1655159, 28, 22],
+      ["mid", "base", 800, 172, 102.347, 202.429, 203.719, 123.906, 495.857, 2625435, 105, 67],
+      ["mid", "ceil", 800, 24, 102.275, 104.189, 203.262, 105.474, 493.321, 2626163, 113, 77],
+      ["over", "base", 1300, 684, 202.069, 202.902, 206.072, 155.208, 778.973, 4285481, 190, 107],
+      ["over", "ceil", 1300, 138, 102.554, 202.452, 209.967, 113.287, 807.535, 4252741, 191, 107],
+      ["s64", "base", 512, 280, 271.57, 299.25, 300.125, 231.218, 245.779, 1659075, 363, 144],
+      ["s64", "ceil", 512, 280, 266.162, 293.304, 296.676, 228.172, 230.657, 1655081, 271, 128]
+    ],
+    "trace": {
+      "base": [2038, 2040, 15161, 81170, 368, 664],
+      "ceil": [2038, 2040, 15161, 82113, 41, 991]
+    }
+  },
+  "sustained": {
+    "driverSha256": "498bfc2c68d8686687a4e82b3c94b3bc7f86836ff86def35f93b1ffb92ae0242",
+    "rawTreeSha256": "56613a1eb7df76bac1713f2d5a73961f988147d57ed9a743989c8e6c27cf4f60",
+    "verifiedIncludingTraces": 24000,
+    "results": [
+      ["run", "base", 8000, 2896, 108.291, 210.387, 215.481, 143.28, 8063.4, 26374844, 170, 89],
+      ["run", "overlap", 8000, 80, 106.236, 113.384, 131.324, 107.853, 8152.087, 26390808, 151, 96],
+      ["slower", "base", 4000, 1456, 204.609, 405.34, 406.592, 276.973, 4335.512, 13097071, 129, 89],
+      ["slower", "overlap", 4000, 52, 203.825, 205.88, 404.017, 206.703, 4433.33, 13090460, 139, 97]
+    ],
+    "stages": [
+      ["run", "base", "first", 500, 110.414, 210.67, 217.938, 196],
+      ["run", "base", "rest", 7500, 108.257, 210.355, 215.392, 2700],
+      ["slower", "base", "first", 250, 205.615, 405.726, 411.753, 104],
+      ["slower", "base", "rest", 3750, 204.528, 405.265, 406.517, 1352],
+      ["run", "overlap", "first", 500, 106.297, 212.996, 221.204, 80],
+      ["run", "overlap", "rest", 7500, 106.232, 112.615, 118.186, 0],
+      ["slower", "overlap", "first", 250, 204.15, 405.929, 411.643, 52],
+      ["slower", "overlap", "rest", 3750, 203.818, 205.659, 206.888, 0]
+    ]
+  },
+  "check": {
+    "driverSha256": "6f85a237178d93b8df8f941f7a90c89d7fa587c3e6966463480f181d8993efbb",
+    "rawTreeSha256": "5fd352a9a60944a752ba1e8035547457ae321ed47f01cfeab8ab43d48209d76e",
+    "verifiedIncludingTraces": 45448,
+    "results": [
+      ["burst", "base", 1280, 136, 144.748, 252.225, 277.033, 155.635, 720.962, 4170193, 211, 81],
+      ["burst", "overlap", 1280, 136, 142.315, 250.105, 261.722, 153.249, 718.672, 4157575, 215, 76],
+      ["fast", "base", 2048, 32, 102.75, 104.034, 202.624, 104.451, 1723.77, 6612659, 74, 54],
+      ["fast", "overlap", 2048, 32, 102.86, 104.196, 202.845, 104.513, 1810.773, 6582051, 79, 56],
+      ["hot", "base", 4000, 1473, 102.853, 203.031, 205.377, 139.61, 2552.98, 13108076, 159, 85],
+      ["hot", "overlap", 4000, 159, 102.665, 106.393, 204.111, 106.82, 2721.354, 13072815, 145, 91],
+      ["long", "base", 2400, 892, 203.235, 403.499, 405.105, 277.327, 1881.08, 7830288, 130, 91],
+      ["long", "overlap", 2400, 103, 202.754, 206.705, 404.621, 211.629, 1916.812, 7828538, 138, 100],
+      ["low", "base", 2048, 0, 22.648, 23.629, 24.892, 22.767, 1695.194, 6606220, 32, 22],
+      ["low", "overlap", 2048, 0, 22.695, 23.842, 25.582, 22.832, 1666.893, 6600751, 29, 22],
+      ["mid", "base", 3200, 688, 102.657, 202.887, 205.108, 124.198, 2136.802, 10474555, 111, 69],
+      ["mid", "overlap", 3200, 97, 102.646, 104.839, 203.515, 105.833, 2234.919, 10482557, 113, 80],
+      ["over", "base", 5200, 2736, 202.197, 203.854, 209.085, 155.77, 3365.125, 16984752, 186, 105],
+      ["over", "overlap", 5200, 585, 102.703, 202.696, 206.68, 114.226, 3355.09, 17023485, 202, 111],
+      ["s64", "base", 2048, 1121, 271.831, 306.98, 323.187, 235.834, 1027.093, 6646102, 373, 142],
+      ["s64", "overlap", 2048, 1120, 267.544, 304.874, 318.365, 234.787, 1030.251, 6650098, 367, 130]
+    ],
+    "trace": {
+      "overlap": [2038, 2040, 15161, 82019, 41, 991]
+    }
+  }
+}

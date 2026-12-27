@@ -1,0 +1,165 @@
+{
+  "baseline": "992ed764e9db7963b34e7f9498b1f0667e42e469",
+  "operatorReference": "9dd1cb91184724d82dc023ef53bc2b206168c89e",
+  "operatorReferenceSha256": "6811ff1828a7e5eb37e0e3b80d0f632525f71e14becba83b975b59e81cf68acf",
+  "client": "stock Xray 26.10.31",
+  "xraySha256": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+  "originSha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c",
+  "host": "Linux 7.0.0-34-generic x86_64 GNU/Linux",
+  "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "environment": "Isolated loopback, MTU 1500. Vision via stock Xray on a fresh SOCKS connection per HTTP/1.0 GET. One effective CPU each for LINE and LANDING. Only Handoff shaped at 50 ms each way. TCP only. Each run checks body hashes, origin request multiplicity, completed sessions, pool accounting and absence of QUIC packets. 2.4.2 predates carrier labels. Concurrent activity on the host affects CPU and tails.",
+  "hypothesis": "Eight 100 ms dials replenish about 80 TCP sessions per second. Overlap batches and refill the observed startup deficit early. Expect fewer cold sessions at 125/s, little change at 50/s and residual misses at 250/s.",
+  "buildColumns": ["strippedSha256", "textSha256", "patchSha256"],
+  "builds": {
+    "base": ["11fedd1eb59849ed5b506362fb26da5eca7b085f1b5101fd0d5926810f967484", "fe23fb6054ee70b7a58dab6acd66584235ff41fd8579b7a6e9af2c8db48697a1", null],
+    "slots": ["ff9f504343a71a00ead479ebd86d9d88dcc1aad096e38816a1ddb18364b770df", "d84b950eb487e051e1bd47f25abc018ea5ea9de376dd024d5358da49000a4f7a", "e5646b0fd15390183f04082f7cfc289089364265d0f75cdf50d748a4b6cea42b"],
+    "combined": ["aeb45fb5fcbb480f4173f727e4942220ee62f2d9f31517419d073fbac404db17", "0ec6124a2678015adeb56eb76e67fb4766e347a16008bd64812af726afd66090", "e5c8b149a7bac9fac1a8fefcf6c4baa520fe32b8ffb3b6f658aa1abbef6eb547"],
+    "fanout": ["592ed42419a719f7139247d4095c7eec1c1e22d4bc582a960040865ba85bdd27", "6b6c09beef0093791b08d67a759a5b5a79418f4a9c0222631f3088c590a56dc2", "2ae133b4b97cb0928fa2c9360c78147f43abd3d9e71f460ee4e7da09be931425"],
+    "sample": ["959383837563777ff9cb633b16a42ada29ba6001e6d1d474b7f569c154a45383", "441b79a76a7b8dca5beb237c5c6b5d19d5cbb43f6a5d01718659dc8af2748e2b", "3595e232a4effc37a9e7e4d8dd4eae2a8a2e495ef7d113bebe0cdb6b0d5fab42"],
+    "refill": ["1cd395ec2f6ac3c33a06e2d54260bccee58065b416d627db09a27de1d7bca9a6", "ce8996b77ab8426920c738c504ac8ff28b0b2db0e1f90abd3ad13469c1e080c8", "4fb5648439d84c0a1eef1acb6d9911d0d781f607122c134619055ff6791c1b64"],
+    "inherit": ["7c5f1403841521ecaba9c81703b6e810b8819614b2131ebd1e554138c57b4a17", "a41da6986d058edd663c4ab8427cc2d9e0f47a239528fa08421deb97c15591bf", "1ed7d7891d625f086dc9440e18417cad3d2c58f37c22f9c3ed3bffe6390cf336"],
+    "inherit128": ["a8c735809cbb42fbd19699c2cbbb08ed7815c7332d3d69abcb953ef13fa4d808", "d71cf5e0c05fd728f8bcf6bd583fbbe49cadba02077368cab174d05cf8e65346", "7fd735691b7182b406625fa9a0a7cc31025e6aafe6a9e9b80306c5077fd0454e"],
+    "demand": ["78ca57b2c57a7e4dc5956f9dd23b483bb2654d9ef6ba9f017227ef5fd6c58cc0", "470546b0bb54893e2634dbee7513ee299c09067067fe5f532759a465438133b9", "c02fd3ec4164590b64d8d2d53e71c7c73d691b8d194f7193b2f7231b7034d1c8"],
+    "guard": ["1c35741b887a534f6eaf9163d7086b2127b5ec96ed372eb1f8466dd3d9c5b904", "218f185eb2a5c0c9be119e1cfd819994de660bd9ba27014cba481e0dc9c71884", "56cb5c8606b2577bb211e9dc8597b74871e0458d290f66310827675e661733f5"]
+  },
+  "variants": {
+    "base": "development parent",
+    "old": "operator reference rebuilt locally",
+    "slots": "dial ceiling only",
+    "fanout": "retain surplus, confounded by listener trial",
+    "sample": "delay settlement through first miss",
+    "combined": "sample plus slots",
+    "refill": "replace observed demand on exhaustion",
+    "demand": "wake and replace at observed low watermark",
+    "guard": "accepted source, including short-window correction and recovery backoff",
+    "inherit": "listener options and different backlog, discarded",
+    "inherit128": "listener options with same backlog, discarded"
+  },
+  "buildMethod": "cargo rustc --locked --release --bin rust-reality -- -C strip=none, then strip --strip-all. Trial version markers are the first 40 hex digits of patch SHA-256, not Git revisions. Stripped and debug text hashes match.",
+  "objectCode": {
+    "method": "objcopy .text, nm -S -C, objdump -Cd. Inspected controller, admission, maintenance and checkout. No direct allocator symbol in checkout. Static sizes include inlining and unrolling.",
+    "byteColumns": ["derive", "checkout", "reconcile", "prune_and_adjust", "handle_dial_completion"],
+    "bytes": {
+      "base": [3286, 3224, 2386, 2095, 3180],
+      "guard": [3413, 1826, 2488, 2284, 3212]
+    }
+  },
+  "scenarios": {
+    "easy": "200 GETs at 50/s",
+    "fast": "512 at 125/s",
+    "hot": "1000 at 250/s",
+    "s64": "8 waves of 64 every 500 ms",
+    "b8": "8 workers, 10 GETs each, 1 MiB per GET"
+  },
+  "units": "Bodies 256 B except b8. Milliseconds from request start through body completion. Nearest-rank percentiles pooled across four trials. IP bytes sum both directions including drain. CPU is sampled LINE plus LANDING task time. FD maxima sampled every 40 ms. Trace runs separate. Raw tree digest hashes sorted SHA256SUMS lines relative to raw/.",
+  "schedule": "steady pins LINE/LANDING to 0/2, alternates base with slots, then old with refill, then guard. paired pins them to 13/14 with base/demand in ABBA order. Do not compare CPU or tails across schedules as an isolated causal effect.",
+  "traceColumns": ["lineConnect", "lineSocket", "lineSetSockOpt", "lineAllSyscalls", "cold", "poolRefill"],
+  "resultColumns": ["case", "build", "runs", "verified", "p50", "p95", "p99", "mean", "cold", "hit", "over150", "ipBytes", "cpuMs", "linePeakFd", "landingPeakFd"],
+  "steady": {
+    "driverSha256": "2f67069ab3ae8362ef2b6c8c673f66613fe93cb8ec8f76b19071ba73f9eca928",
+    "rawTreeSha256": "b47f570a1a28223868b1b91ee6e6c8e4122bbecad7501b893b8b653ca517931c",
+    "trace": {
+      "base": [1062, 1064, 7841, 42398, 186, 358],
+      "combined": [1060, 1062, 7831, 42658, 10, 532],
+      "guard": [1058, 1060, 7821, 41823, 8, 532],
+      "refill": [1060, 1062, 7831, 41757, 10, 532]
+    },
+    "results": [
+      ["b8", "base", 4, 320, 756.678, 766.805, 773.195, 757.946, 0, 320, 320, 360073482, 2520.686, 67, 36],
+      ["b8", "guard", 4, 320, 756.151, 765.283, 770.085, 757.029, 0, 320, 320, 360128160, 2334.549, 67, 36],
+      ["b8", "old", 4, 320, 754.755, 769.133, 868.308, 761.11, 16, 304, 320, 360152299, 2487.832, 67, 36],
+      ["b8", "refill", 4, 320, 755.878, 771.263, 779.973, 758.11, 0, 320, 320, 360126421, 2758.889, 67, 36],
+      ["easy", "base", 4, 800, 103.192, 104.356, 105.289, 103.313, 0, 800, 0, 2582038, 772.627, 34, 28],
+      ["easy", "guard", 4, 800, 103.223, 106.813, 107.958, 103.807, 0, 800, 0, 2570291, 911.537, 34, 28],
+      ["easy", "old", 4, 800, 103.139, 106.992, 203.131, 104.848, 10, 790, 10, 2581637, 882.414, 44, 28],
+      ["easy", "refill", 4, 800, 104.655, 107.653, 108.638, 104.776, 1, 799, 1, 2586151, 1122.507, 40, 28],
+      ["easy", "slots", 4, 800, 103.198, 104.129, 105.091, 103.273, 0, 800, 0, 2578768, 767.914, 34, 28],
+      ["fast", "base", 4, 2048, 103.628, 204.045, 205.668, 139.62, 740, 1308, 740, 6572460, 1844.438, 69, 48],
+      ["fast", "guard", 4, 2048, 102.766, 104.121, 202.592, 104.49, 32, 2016, 32, 6582364, 1818.877, 74, 54],
+      ["fast", "old", 4, 2048, 103.206, 203.491, 204.738, 140.532, 768, 1280, 768, 6578484, 1897.273, 71, 52],
+      ["fast", "refill", 4, 2048, 103.216, 105.439, 203.76, 105.38, 40, 2008, 40, 6633779, 2096.677, 79, 59],
+      ["fast", "slots", 4, 2048, 102.779, 104.102, 203.211, 104.824, 40, 2008, 40, 6610303, 1754.416, 83, 59],
+      ["hot", "base", 4, 4000, 202.591, 203.85, 206.963, 170.681, 2704, 1296, 2704, 13035533, 2898.572, 138, 76],
+      ["hot", "guard", 4, 4000, 102.748, 202.939, 205.256, 139.45, 1472, 2528, 1472, 13100134, 2536.575, 139, 85],
+      ["hot", "old", 4, 4000, 202.43, 204.228, 206.681, 171.914, 2752, 1248, 2752, 13032611, 3014.151, 140, 82],
+      ["hot", "refill", 4, 4000, 102.781, 203.128, 205.856, 139.675, 1477, 2523, 1477, 13068685, 2765.356, 133, 82],
+      ["hot", "slots", 4, 4000, 103.059, 203.312, 205.588, 139.927, 1482, 2518, 1482, 13089326, 2712.477, 143, 81],
+      ["s64", "base", 4, 2048, 277.153, 302.582, 331.005, 236.376, 1128, 920, 1923, 6649897, 1093.657, 323, 128],
+      ["s64", "guard", 4, 2048, 268.309, 316.167, 335.458, 230.961, 1121, 927, 1944, 6632658, 1119.58, 350, 144],
+      ["s64", "old", 4, 2048, 274.269, 450.598, 523.685, 271.382, 1114, 934, 1964, 6638105, 1587.942, 363, 140],
+      ["s64", "refill", 4, 2048, 270.584, 409.477, 503.535, 259.483, 1113, 935, 1923, 6628735, 1528.499, 311, 144],
+      ["s64", "slots", 4, 2048, 273.927, 310.358, 351.759, 236.298, 1125, 923, 1934, 6647647, 1068.135, 351, 128]
+    ]
+  },
+  "paired": {
+    "driverSha256": "ab3de046222189691bab46160e6aca0be4bc3ce07f2553cd27da5bbfc280a60c",
+    "rawTreeSha256": "eb3a29bf4d5120127303a858f55136773ff85fad6aa2bf4e56c32b5deccd1fa1",
+    "trace": {
+      "base": [1062, 1064, 7841, 41817, 186, 358],
+      "demand": [1058, 1060, 7821, 42427, 8, 532]
+    },
+    "results": [
+      ["b8", "base", 4, 320, 756.545, 774.283, 779.58, 759.966, 0, 320, 320, 360153540, 3275.044, 67, 36],
+      ["b8", "demand", 4, 320, 756.426, 782.811, 803.389, 761.922, 0, 320, 320, 360146994, 3788.39, 67, 36],
+      ["easy", "base", 4, 800, 105.806, 110.249, 114.295, 106.212, 1, 799, 1, 2591198, 1415.81, 38, 28],
+      ["easy", "demand", 4, 800, 104.913, 107.288, 108.261, 105.279, 0, 800, 0, 2594381, 1253.109, 34, 28],
+      ["fast", "base", 4, 2048, 105.604, 205.264, 206.406, 140.643, 740, 1308, 740, 6642725, 2235.544, 68, 47],
+      ["fast", "demand", 4, 2048, 103.97, 106.702, 205.044, 105.904, 32, 2016, 32, 6683533, 2275.543, 78, 54],
+      ["hot", "base", 4, 4000, 204.363, 217.404, 227.317, 175.541, 2704, 1296, 2704, 13191795, 4001.966, 162, 75],
+      ["hot", "demand", 4, 4000, 118.512, 230.036, 267.177, 150.816, 1472, 2528, 1650, 13187410, 3988.051, 221, 98],
+      ["s64", "base", 4, 2048, 322.526, 370.495, 378.936, 283.573, 1097, 951, 1979, 6623662, 1953.182, 287, 132],
+      ["s64", "demand", 4, 2048, 331.601, 386.512, 409.184, 290.848, 1108, 940, 2017, 6611719, 1990.152, 331, 140]
+    ]
+  },
+  "startup": {
+    "builds": ["base", "demand"],
+    "design": "Separate runs with a 100 ms Handoff RTT. Each run starts with one request. Three repeats per schedule. Count all cold fallbacks and report first response body P95 for follow-ups only. Timings include local scheduling noise.",
+    "columns": ["followUp", "requestsEach", "baseCold", "demandCold", "baseP95Ms", "demandP95Ms"],
+    "results": [
+      ["two waves each N=6..11 at 150 ms gaps", 324, 99, 0, 241.1, 153.0],
+      ["two waves N=12 at 150 ms gaps", 75, 36, 3, 235.1, 141.0],
+      ["one wave N=8 at 150/250/500 ms", 81, 36, 0, 223.5, 121.7],
+      ["one wave N=12 at 150/250/500 ms", 117, 72, 9, 246.3, 227.8]
+    ]
+  },
+  "recovery": {
+    "archiveSha256": "81cff5f5d79c6b875be17eb34c4af156b0d15c9d57d6aab48748518ad9e5cecd",
+    "design": "Private LANDING restart during 125/s load. Each fast trial sends 250 GETs before the cut and 25 during it. After LISTEN, probe at +40 ms then every 400 ms. Infer a hit from latency and established sockets. firstHitMs is the request start, not exact recovery time. Controls leave the peer up. Boot trials start the peer late. Include failures.",
+    "columns": ["trial", "peerGapMs", "refillErrors", "warmSeenMs", "firstHitMs", "postColdInferred", "postN", "postP95", "postFailed", "steadyAtCutFailed", "outageFailed", "extraGets", "postBytes", "allBytes"],
+    "results": [
+      ["base-boot-1", 187.581, 4, 1220.081, 1240.111, 3, 10, 205.651, 0, 0, 0, 0, 32289, 32689],
+      ["base-boot-2", 189.624, 4, 1220.212, 1240.206, 3, 10, 205.448, 0, 0, 0, 0, 32911, 33311],
+      ["base-fast-1", 291.341, 8, 14420.399, 14444.002, 36, 87, 210.979, 0, 7, 25, 0, 283220, 1073838],
+      ["base-fast-2", 294.421, 8, 14420.109, 14440.091, 36, 87, 212.118, 0, 6, 25, 0, 282772, 1070955],
+      ["base-fast-3", 308.016, 8, 14420.07, 14440.077, 36, 87, 205.389, 0, 10, 25, 0, 285346, 1070978],
+      ["base-fast-control", 310.435, 0, 20.084, 40.087, 0, 87, 105.568, 0, 0, 0, 0, 304876, 1175321],
+      ["demand-boot-1", 210.371, 4, 1220.084, 840.826, 2, 10, 215.357, 0, 0, 0, 0, 32278, 32678],
+      ["demand-boot-2", 187.844, 4, 1220.084, 1240.081, 3, 10, 206.017, 0, 0, 0, 0, 31726, 32126],
+      ["demand-fast-1", 292.049, 13, 28820.848, 28852.593, 72, 87, 216.624, 0, 1, 25, 0, 282157, 1094408],
+      ["demand-fast-2", 303.314, 16, 30420.069, 30440.115, 76, 87, 217.086, 0, 0, 25, 0, 282083, 1095129],
+      ["demand-fast-3", 306.936, 13, 28820.119, 28840.074, 72, 87, 208.103, 0, 4, 25, 0, 281991, 1095345],
+      ["demand-fast-control", 284.183, 0, 26.608, 62.434, 0, 87, 105.199, 0, 0, 0, 0, 287626, 1175965],
+      ["guard-boot-1", 195.814, 4, 420.071, 440.108, 1, 10, 203.858, 0, 0, 0, 0, 32798, 33198],
+      ["guard-boot-2", 185.787, 4, 420.329, 440.097, 1, 10, 204.114, 0, 0, 0, 0, 32325, 32725],
+      ["guard-fast-1", 288.444, 17, 420.99, 440.06, 1, 87, 110.038, 0, 4, 25, 0, 287581, 1100136],
+      ["guard-fast-2", 298.894, 17, 420.096, 440.065, 1, 87, 105.765, 0, 4, 25, 0, 285333, 1094323],
+      ["guard-fast-3", 294.284, 17, 420.551, 440.109, 1, 87, 106.043, 0, 4, 25, 0, 289443, 1102443],
+      ["guard-fast-4", 304.979, 17, 420.106, 440.08, 1, 87, 107.187, 0, 5, 25, 0, 292416, 1113305],
+      ["guard-fast-5", 289.935, 17, 420.11, 440.107, 1, 87, 107.661, 0, 4, 25, 0, 289823, 1092276],
+      ["guard-fast-control", 308.064, 0, 21.082, 41.007, 0, 87, 105.015, 0, 0, 0, 0, 284135, 1178787],
+      ["old-fast-1", 308.091, 8, 14420.191, 14440.198, 36, 87, 204.847, 0, 8, 25, 0, 281672, 1080852]
+    ]
+  },
+  "controls": {
+    "inherit.tgz": "b876edc09ccedf75c6ac3844c6345a5e42c7c855e44d2b5e41ea8b3668e8ec6c",
+    "inherit128.tgz": "ae2a883a6b4f6c329e226dc7bc7809e606568bd401fddd8231fdd0499b6e3098",
+    "splice.tgz": "4d5a04da5101fc552088daf86784380696ee8d1d8ddb9511a0c98d0f69168951",
+    "tcp-info-992ed764.tar.gz": "04ef52f232ee05dadec4fe50df4ce5c0f245995b28b343ca3d0b1f9bcbc31578"
+  },
+  "limits": [
+    "Cold connections move off the request path. Total connects remain comparable. Peak descriptors can rise.",
+    "Large bursts, sustained overload and long-transfer loss recovery remain distinct limits. No universal CPU, throughput or tail improvement.",
+    "Socket inheritance cut setsockopt calls but raised s64 P99 in the matched backlog trial. Retain the original listener and relay.",
+    "The startup and retry tests use a paused clock for the 2 ms final sample and two groups of 16 and 4 failed dials. Live link or release qualification requires separate evidence."
+  ]
+}

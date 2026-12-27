@@ -155,10 +155,10 @@ rust-reality format -c config.json --write  # 原地改写
 | --- | --- |
 | `users` | `role` |
 | `routing` 和 `outbounds` | `listeners` |
-| `dns` 服务器 | `network` |
+| 未启用 QUIC 时的 `landing.psk` | `network` |
 | `log` 等级和目的地 | `runtime`（profile、tuning、limits、statusFile） |
 | `assets` | `dns`（解析器策略） |
-| 落地节点密钥，包括轮换 | |
+| `landing.privateKey` 和退役密钥 | 落地协议、重放保留时间、实际 `udpPort`、`quicPort`、启用 QUIC 时的当前 `psk` |
 
 这条线是结构性的，不是谁维护的一张清单：冷配置就是那些在第一个连接被接受之前，
 每一个池、每一个上限、每一个 socket 都据以定尺寸的东西。改动其中之一的重载会被

@@ -32,7 +32,6 @@ use super::deployment_probe::json_string;
 use super::deployment_state::RunState;
 use super::deployment_transport::{
     identity_for, landing_config_at, landing_variant_config, line_spec_to, transport_line_config,
-    xray_client_ports,
 };
 use super::suites;
 
@@ -622,10 +621,6 @@ fn build_rtt_handoff_pair(
         Some(landing_private.expose()),
     )
     .to_python_json();
-    let xray_raw =
-        crate::bench::config::xray_client(&identity, warm_line_port, warm_socks, &reality_public)
-            .to_python_json();
-
     let line_base = soak::patch_server_config(
         &line_raw,
         &state.workspace,
@@ -696,45 +691,28 @@ fn build_rtt_handoff_pair(
         &cold_line,
         &state.workspace.join("rtt-handoff-cold-line.log"),
     )?;
-    spawn_rtt_xray_config(
+    spawn_rtt_xray_client(
         state,
         runtime,
         "rtt-handoff-warm-client",
+        warm_line_port,
         warm_socks,
-        &xray_client_ports(&xray_raw, warm_line_port, warm_socks)?,
+        &identity,
+        &reality_public,
     )?;
-    spawn_rtt_xray_config(
+    spawn_rtt_xray_client(
         state,
         runtime,
         "rtt-handoff-cold-client",
+        cold_line_port,
         cold_socks,
-        &xray_client_ports(&xray_raw, cold_line_port, cold_socks)?,
+        &identity,
+        &reality_public,
     )?;
     runtime.socks_ports.insert("handoff-warm", warm_socks);
     runtime.socks_ports.insert("handoff-cold", cold_socks);
     runtime.warm_children.insert("handoff", warm_index);
     runtime.warm_logs.insert("handoff", warm_log);
-    Ok(())
-}
-
-fn spawn_rtt_xray_config(
-    state: &RunState<'_>,
-    runtime: &mut RttRuntime,
-    label: &str,
-    socks_port: u16,
-    json: &str,
-) -> Result<(), String> {
-    let config_path = state.workspace.join(&format!("{label}.json"));
-    soak::write_config(&config_path, json)?;
-    let child = soak::spawn_xray_client(
-        &format!("deployment-{label}"),
-        &state.xray,
-        &config_path,
-        &state.workspace,
-        &state.workspace.join(&format!("{label}.log")),
-        socks_port,
-    )?;
-    runtime.children.push(child);
     Ok(())
 }
 

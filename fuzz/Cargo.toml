@@ -179,3 +179,10 @@ path = "fuzz_targets/browser_offer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "send_queue_limits"
+path = "fuzz_targets/send_queue_limits.rs"
+test = false
+doc = false
+bench = false

@@ -65,7 +65,6 @@ pub(crate) use super::deployment_routing::{
 )]
 pub(crate) use super::deployment_transport::{
     landing_config_at, landing_variant_config, line_spec_to, transport_line_config,
-    xray_client_ports,
 };
 
 pub(crate) use super::deployment_summary::parsed_to_json;

@@ -59,6 +59,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "src/protocol/reality/tls13/record.rs",
             "src/protocol/reality/tls13/record/tests.rs",
+            // ADR 0084: rustls' explicit ring provider for Quinn.
+            "src/server/handoff/quic/tls.rs",
         ],
     ),
     // The RustCrypto AEADs. `record.rs` is the `--no-default-features`
@@ -116,6 +118,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/keys.rs",
             "src/protocol/reality/tls13/messages.rs",
+            // ADR 0084: digest for the QUIC role identity HKDF.
+            "src/server/handoff/quic/tls.rs",
         ],
     ),
     (
@@ -140,6 +144,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
             "src/protocol/reality/auth.rs",
             "src/protocol/reality/auth/tests.rs",
             "src/protocol/reality/tls13/keys.rs",
+            // ADR 0084: domain-separated QUIC role identity.
+            "src/server/handoff/quic/tls.rs",
         ],
     ),
     // The signature provider, used once per session for CertificateVerify.
@@ -148,6 +154,8 @@ const PROVIDERS: &[(&str, &[&str])] = &[
         &[
             "src/protocol/reality/client_verify.rs",
             "src/protocol/reality/tls13/messages.rs",
+            // ADR 0084: PKCS#8 identity for mutual QUIC authentication.
+            "src/server/handoff/quic/tls.rs",
         ],
     ),
     // C3c removed the last production call site: every remaining `src/` file

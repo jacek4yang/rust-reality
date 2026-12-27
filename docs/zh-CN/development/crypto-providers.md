@@ -22,6 +22,7 @@ KeyShare 扩展此集合。具体版本由 `Cargo.lock` 锁定。下表说明各
 | ChaCha20-Poly1305 TLS 记录 | 默认 ring；关闭默认特性时使用 RustCrypto `chacha20poly1305` |
 | Handoff ChaCha20-Poly1305 | RustCrypto `chacha20poly1305` |
 | Ed25519 | RustCrypto `ed25519-dalek` |
+| 可选的 Handoff QUIC | Quinn 和 rustls 使用 ring 完成 TLS 1.3 与包保护。RustCrypto HKDF、Ed25519 与 rcgen 生成角色证书（[ADR 0084](../../adr/0084-handoff-over-quic-streams.md)） |
 | ML-KEM-768 | RustCrypto `ml-kem` |
 
 资源 HTTPS 下载使用 `ureq`/rustls 和 ring 自身的 TLS 内部实现，包括密钥交换。

@@ -518,24 +518,7 @@ async fn landing_ends_a_transferred_session_silently_when_the_egress_blackholes(
 
 #[tokio::test(flavor = "current_thread")]
 async fn line_aborts_the_client_when_landing_rejects_the_transfer() {
-    // A landing node with the WRONG psk: every transfer fails
-    // authentication and closes silently.
-    let wrong_psk_handler = {
-        let replay = HandoffReplayCache::new(1_024, Duration::from_secs(120))
-            .expect("test replay cache must compile");
-        HandoffLandingHandler::new(
-            HandoffLandingKeys::single(
-                HandoffPsk::new([0x66; 32]),
-                StaticX25519Key::new(&LANDING_SECRET),
-            ),
-            replay,
-            30,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            test_relay(),
-            Duration::from_secs(1),
-        )
-    };
+    let wrong_psk_handler = test_landing_handler_with_psk([0x66; 32]);
     let landing_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("landing must bind");
@@ -543,6 +526,17 @@ async fn line_aborts_the_client_when_landing_rejects_the_transfer() {
         .local_addr()
         .expect("landing address must exist");
     let line_handler = handoff_vision_handler(landing_address);
+    assert_transfer_rejected(
+        &line_handler,
+        accept_tcp(&landing_listener, &wrong_psk_handler),
+    )
+    .await;
+}
+
+async fn assert_transfer_rejected(
+    line_handler: &VisionHandler,
+    landing: impl Future<Output = Result<RelayStats, HandoffLandingError>>,
+) {
     let (mut client, server) = tcp_pair().await;
     let (established_tls, mut client_write_records, _client_read_records) = tls_states();
     let established =
@@ -551,13 +545,6 @@ async fn line_aborts_the_client_when_landing_rejects_the_transfer() {
 
     let exchange = async {
         let line = line_handler.handle(established);
-        let landing = async {
-            let (stream, _) = landing_listener.accept().await?;
-            wrong_psk_handler
-                .handle(stream)
-                .await
-                .map_err(io::Error::other)
-        };
         let client_io = async {
             let mut record = Vec::new();
             client_write_records
@@ -586,7 +573,10 @@ async fn line_aborts_the_client_when_landing_rejects_the_transfer() {
     let (line, landing, client_result) = timeout(TEST_TIMEOUT, exchange)
         .await
         .expect("rejection exchange must not time out");
-    assert!(landing.is_err(), "the wrong psk must fail authentication");
+    assert!(matches!(
+        landing,
+        Err(HandoffLandingError::Protocol(HandoffError::Authentication))
+    ));
     client_result.expect("client I/O must succeed");
     let error = line.expect_err("LINE must fail the session, never serve it locally");
     assert!(
@@ -645,6 +635,7 @@ fn handoff_line_rejects_undecodable_settings() {
     assert!(
         HandoffLine::from_settings(&HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: "127.0.0.1".to_owned(),
             port: 443,
@@ -659,6 +650,7 @@ fn handoff_line_rejects_undecodable_settings() {
     assert!(
         HandoffLine::from_settings(&HandoffOutboundConfig {
             udp_port: None,
+            quic_port: None,
             udp_mtu: None,
             address: "127.0.0.1".to_owned(),
             port: 443,
@@ -966,4 +958,138 @@ async fn listen_only_handoff_landing_outage_recovers_when_listener_returns() {
         .await
         .expect("Handoff recovery exchange must not time out");
     landing.expect("recovered landing must consume the new transfer");
+}
+
+async fn line_with_quic() -> (TcpListener, quinn::Endpoint, VisionHandler) {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let budget = FdBudget::new(128);
+    let server = crate::server::handoff::quic::server_endpoint(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &PSK,
+        budget.try_acquire(1).unwrap(),
+    )
+    .unwrap();
+    let line = handoff_vision_handler_on(
+        tcp.local_addr().unwrap(),
+        false,
+        budget,
+        Some(server.local_addr().unwrap().port()),
+    );
+    (tcp, server, line)
+}
+
+async fn accept_quic(
+    peer: &quinn::Connection,
+    handler: &HandoffLandingHandler,
+) -> Result<RelayStats, HandoffLandingError> {
+    let (send, recv) = peer.accept_bi().await.expect("LANDING QUIC accept");
+    handler
+        .handle_quic(crate::transport::QuicStream::new(send, recv))
+        .await
+}
+
+#[tokio::test]
+async fn a_single_line_uses_cold_tcp_then_concurrent_quic_then_tcp_after_close() {
+    timeout(Duration::from_secs(10), async {
+        let (tcp, server, line) = line_with_quic().await;
+        let handler = test_landing_handler();
+
+        // A single small session must not start a dial. Withhold the QUIC
+        // handshake until even the second TCP session has finished.
+        let over_tcp = |ticket| {
+            Box::pin(exchange_vision(
+                ticket,
+                &line,
+                accept_tcp(&tcp, &handler),
+                "tcp",
+                SMALL_SESSION,
+            ))
+        };
+        tokio::select! {
+            biased;
+            _ = server.accept() => panic!("the first small request dialed QUIC"),
+            _ = over_tcp(false) => {}
+        }
+        over_tcp(true).await;
+        assert_eq!(handler.replay.entry_count(), 2);
+        let peer = server.accept().await.unwrap().await.unwrap();
+
+        // Accept only the expected carrier. Any fallback during concurrent
+        // streams would leave a TCP socket unserved.
+        let over_quic = |ticket| {
+            Box::pin(exchange_vision(
+                ticket,
+                &line,
+                accept_quic(&peer, &handler),
+                "quic",
+                SMALL_SESSION,
+            ))
+        };
+        tokio::join!(over_quic(false), over_quic(true));
+
+        // Reject a complete HND1 on an authenticated QUIC connection.
+        // LINE must reset this client without replaying the transfer on TCP.
+        let wrong_psk = test_landing_handler_with_psk([0x66; 32]);
+        tokio::select! {
+            biased;
+            _ = tcp.accept() => panic!("committed QUIC transfer retried over TCP"),
+            () = Box::pin(assert_transfer_rejected(&line, accept_quic(&peer, &wrong_psk))) => {}
+        }
+        assert!(peer.close_reason().is_none());
+        peer.close(0u32.into(), b"retire");
+        server.wait_idle().await;
+        over_tcp(true).await;
+        assert_eq!(handler.replay.entry_count(), 5);
+    })
+    .await
+    .expect("carrier transitions must remain bounded");
+}
+
+#[tokio::test]
+async fn first_large_tcp_relay_in_either_direction_warms_quic_for_the_next_session() {
+    use crate::transport::RelayDirection::{Downlink, Uplink};
+
+    // Leave more than 128 KiB for the raw uplink even after TLS read-ahead.
+    let body: Vec<_> = (0..65_536_u32).flat_map(u32::to_be_bytes).collect();
+    for direction in [Uplink, Downlink] {
+        timeout(TEST_TIMEOUT, async {
+            let (tcp, server, line) = line_with_quic().await;
+            let handler = test_landing_handler();
+            let payload = match direction {
+                Uplink => (body.as_slice(), SMALL_SESSION.1),
+                Downlink => (SMALL_SESSION.0, body.as_slice()),
+            };
+            let stats = Box::pin(exchange_vision(
+                false,
+                &line,
+                accept_tcp(&tcp, &handler),
+                "tcp",
+                payload,
+            ))
+            .await;
+            let large = 128 * 1024;
+            assert_eq!(stats.uplink_bytes() >= large, direction == Uplink);
+            assert_eq!(stats.downlink_bytes() >= large, direction == Downlink);
+            assert_eq!(handler.replay.entry_count(), 1);
+
+            // Wait for a dial before issuing any second request. Prewarming
+            // cannot depend on another checkout or repeat the original HND1.
+            let peer = server.accept().await.unwrap().await.unwrap();
+            Box::pin(exchange_vision(
+                true,
+                &line,
+                accept_quic(&peer, &handler),
+                "quic",
+                SMALL_SESSION,
+            ))
+            .await;
+            assert_eq!(handler.replay.entry_count(), 2);
+            let tcp = tcp.into_std().unwrap();
+            assert!(
+                matches!(tcp.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("a large first TCP {direction} must prewarm QUIC"));
+    }
 }

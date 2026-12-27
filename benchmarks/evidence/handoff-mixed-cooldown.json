@@ -1,0 +1,887 @@
+{
+  "baseCommit": "5c9852d058aa5ddd3fca26d3db015eab14dfd1b2",
+  "patchSha256": "7b6cab0693b96e53d87fb834db74544938443626344df06640e2ec71acc67399",
+  "client": "Xray 26.12.22",
+  "xraySha256": "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd",
+  "originToolSha256": "e4735a90132550aa129cc59d61052b66a6a860d454ac6504e80c9a5fa0cde71c",
+  "driverSha256": [
+    "31152488cb476f1d5ded755c6f767559fb86f0b6670d2864518f72c68beedbea",
+    "1a0807a853293e63b85316e190873763beb2835f329bb256c7fbafb2cee65a38"
+  ],
+  "method": [
+    "Single host isolated loopback, 100 ms RTT on Handoff, no injected loss. CPU affinity 12-15, other work on the host. TCP preconnection enabled.",
+    "Eight separate sequential TLS 1.3 GETs to one IP and port via stock Xray, 150 ms gaps. Each is 1 MiB except request four at 16 KiB. Steady uses eight 1 MiB objects. Each trial also verifies two direct controls.",
+    "Only QUIC downlink is limited. Slow and steady 4 Mbit/s, fast uncapped, plain TCP only. Restored raises the limit from 4 to 1000 Mbit/s before request five. Four earlier rateUnchanged attempts retained 4 Mbit/s on readback and are not recovery evidence.",
+    "Times in ms from SOCKS setup, total sums client completion times excluding gaps. Carrier sequence t TCP, q QUIC. Pilot and syscall trace trials excluded from comparisons. Development builds, not release qualification."
+  ],
+  "builds": {
+    "base": {
+      "sha256": "38be265deaf1e907420f8a48d81a5ddc54c690afd3547c989d5505b3f5673536",
+      "text": "5582c28d0df924a0c22136c01e29542a0056b16ddc4c29a265862b244d135477",
+      "completed": {
+        "offset": 4409600,
+        "size": 1853,
+        "sha": "4dce3cf2b963676b36a50e0beba90375f6143af0c5dbc10f3052e146803a3c98",
+        "assembly": "399954531756b22acb093182af07bf365f209cb4bc87a21c6fdb782613693680",
+        "calls": 5,
+        "file": "base-000000000064de00.asm"
+      }
+    },
+    "keep": {
+      "sha256": "f462feb66056e33d1662f81218f747721dbd2c132f7514df53f7b9f70d1fe31e",
+      "text": "0b02ce98b9e3472d5e8202b3fc6138a38bae27627274d0721d9f934a0ab6b637",
+      "completed": {
+        "offset": 4409600,
+        "size": 2027,
+        "sha": "f6d116fabf7240e7f12ee699f5b5c00eb19dc37bd3855dd44c61b82d394a71cf",
+        "assembly": "07b8871926f679e234837d5304d7cddc4f8f64f8acf9ec9730c94dd7e7a555ab",
+        "calls": 5,
+        "file": "keep-000000000064de00.asm"
+      }
+    }
+  },
+  "syscalls": {
+    "base-slow-t1": {
+      "line": {
+        "splice": 4654,
+        "epoll_wait": 2377,
+        "recvmmsg": 413,
+        "sendmsg": 218
+      },
+      "landing": {
+        "epoll_wait": 1232,
+        "sendmsg": 211,
+        "splice": 214,
+        "recvmmsg": 414
+      }
+    },
+    "keep-slow-t1": {
+      "line": {
+        "splice": 5490,
+        "epoll_wait": 2457,
+        "recvmmsg": 223,
+        "sendmsg": 124
+      },
+      "landing": {
+        "epoll_wait": 1090,
+        "sendmsg": 114,
+        "splice": 261,
+        "recvmmsg": 231
+      }
+    }
+  },
+  "trials": [
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "pilot",
+      "transport": "ttqtttqt",
+      "total": 9733.16,
+      "requestMs": [
+        839.298,
+        815.002,
+        2797.491,
+        282.746,
+        814.328,
+        814.194,
+        2571.203,
+        798.898
+      ],
+      "firstBodyMs": [
+        276.64,
+        275.899,
+        405.896,
+        282.698,
+        275.556,
+        275.23,
+        396.525,
+        278.741
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "t1",
+      "transport": "ttqtttqt",
+      "total": 9970.243,
+      "requestMs": [
+        851.971,
+        820.881,
+        2886.082,
+        282.282,
+        851.43,
+        851.183,
+        2580.461,
+        845.953
+      ],
+      "firstBodyMs": [
+        286.233,
+        281.777,
+        422.939,
+        282.147,
+        285.691,
+        285.142,
+        421.667,
+        283.431
+      ],
+      "drops": 0,
+      "trace": true
+    },
+    {
+      "build": "base",
+      "case": "fast",
+      "trial": "pilot",
+      "transport": "ttqqttqq",
+      "total": 5350.382,
+      "requestMs": [
+        825.473,
+        822.64,
+        788.18,
+        359.454,
+        823.619,
+        822.848,
+        488.145,
+        420.023
+      ],
+      "firstBodyMs": [
+        285.138,
+        291.147,
+        355.058,
+        359.42,
+        290.111,
+        290.149,
+        357.972,
+        357.734
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "1",
+      "transport": "ttqtttqt",
+      "total": 9872.387,
+      "requestMs": [
+        846.876,
+        841.984,
+        2807.293,
+        278.883,
+        845.146,
+        839.866,
+        2573.127,
+        839.212
+      ],
+      "firstBodyMs": [
+        280.922,
+        279.604,
+        410.459,
+        278.824,
+        278.901,
+        278.157,
+        409.928,
+        277.515
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "slow",
+      "trial": "1",
+      "transport": "ttqttttt",
+      "total": 8045.829,
+      "requestMs": [
+        841.926,
+        810.915,
+        2801.499,
+        282.312,
+        814.658,
+        842.721,
+        837.715,
+        814.083
+      ],
+      "firstBodyMs": [
+        276.15,
+        282.612,
+        413.469,
+        282.265,
+        275.679,
+        278.891,
+        275.054,
+        274.974
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "slow",
+      "trial": "2",
+      "transport": "ttqttttt",
+      "total": 8018.559,
+      "requestMs": [
+        817.406,
+        815.101,
+        2798.846,
+        290.775,
+        823.884,
+        804.723,
+        848.539,
+        819.285
+      ],
+      "firstBodyMs": [
+        281.576,
+        283.408,
+        395.905,
+        290.684,
+        291.135,
+        289.523,
+        281.576,
+        290.122
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "2",
+      "transport": "ttqtttqt",
+      "total": 9758.965,
+      "requestMs": [
+        803.492,
+        820.518,
+        2827.445,
+        275.195,
+        814.041,
+        813.501,
+        2570.816,
+        833.957
+      ],
+      "firstBodyMs": [
+        289.818,
+        291.094,
+        407.418,
+        275.154,
+        275.655,
+        275.25,
+        423.092,
+        275.933
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "rateUnchanged",
+      "trial": "1",
+      "transport": "ttqttttt",
+      "total": 8023.821,
+      "requestMs": [
+        839.899,
+        818.404,
+        2805.967,
+        279.161,
+        811.506,
+        816.319,
+        837.847,
+        814.718
+      ],
+      "firstBodyMs": [
+        280.551,
+        277.087,
+        405.079,
+        279.113,
+        282.82,
+        276.771,
+        275.739,
+        275.903
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "rateUnchanged",
+      "trial": "1",
+      "transport": "ttqtttqt",
+      "total": 9785.921,
+      "requestMs": [
+        846.706,
+        841.165,
+        2791.171,
+        285.691,
+        818.811,
+        817.631,
+        2570.845,
+        813.901
+      ],
+      "firstBodyMs": [
+        275.986,
+        289.825,
+        394.972,
+        285.637,
+        277.276,
+        276.087,
+        394.584,
+        275.052
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "fast",
+      "trial": "1",
+      "transport": "ttqqttqq",
+      "total": 5362.977,
+      "requestMs": [
+        816.366,
+        812.822,
+        821.869,
+        348.283,
+        814.472,
+        847.246,
+        485.244,
+        416.675
+      ],
+      "firstBodyMs": [
+        276.871,
+        282.226,
+        348.337,
+        348.252,
+        275.494,
+        275.879,
+        348.669,
+        348.007
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "fast",
+      "trial": "1",
+      "transport": "ttqqttqq",
+      "total": 5366.595,
+      "requestMs": [
+        838.762,
+        841.636,
+        768.906,
+        349.33,
+        844.415,
+        812.934,
+        491.362,
+        419.25
+      ],
+      "firstBodyMs": [
+        276.031,
+        276.115,
+        349.099,
+        349.288,
+        280.619,
+        284.373,
+        348.626,
+        348.17
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "plain",
+      "trial": "1",
+      "transport": "tttttttt",
+      "total": 6033.729,
+      "requestMs": [
+        818.314,
+        842.223,
+        814.681,
+        275.54,
+        815.751,
+        818.866,
+        832.854,
+        815.5
+      ],
+      "firstBodyMs": [
+        278.06,
+        276.757,
+        283.627,
+        275.497,
+        274.991,
+        278.729,
+        274.87,
+        274.561
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "plain",
+      "trial": "1",
+      "transport": "tttttttt",
+      "total": 6033.359,
+      "requestMs": [
+        837.74,
+        842.127,
+        796.296,
+        275.934,
+        815.551,
+        838.536,
+        813.252,
+        813.923
+      ],
+      "firstBodyMs": [
+        275.835,
+        275.88,
+        278.926,
+        275.891,
+        279.384,
+        278.804,
+        274.624,
+        275.427
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "steady",
+      "trial": "1",
+      "transport": "ttqttttt",
+      "total": 8507.189,
+      "requestMs": [
+        799.171,
+        815.293,
+        2806.972,
+        798.396,
+        815.949,
+        814.415,
+        814.918,
+        842.075
+      ],
+      "firstBodyMs": [
+        280.872,
+        275.593,
+        393.978,
+        279.397,
+        279.894,
+        274.96,
+        279.248,
+        275.528
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "steady",
+      "trial": "1",
+      "transport": "ttqttttt",
+      "total": 8595.821,
+      "requestMs": [
+        815.309,
+        843.939,
+        2803.578,
+        814.984,
+        814.87,
+        848.208,
+        816.403,
+        838.53
+      ],
+      "firstBodyMs": [
+        277.384,
+        276.265,
+        405.948,
+        276.501,
+        276.054,
+        276.113,
+        276.32,
+        275.639
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "rateUnchanged",
+      "trial": "2",
+      "transport": "ttqtttqt",
+      "total": 9793.117,
+      "requestMs": [
+        842.579,
+        844.776,
+        2763.735,
+        278.238,
+        840.34,
+        815.124,
+        2571.017,
+        837.308
+      ],
+      "firstBodyMs": [
+        284.944,
+        278.088,
+        401.285,
+        278.198,
+        278.589,
+        276.749,
+        410.096,
+        276.736
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "rateUnchanged",
+      "trial": "2",
+      "transport": "ttqttttt",
+      "total": 8067.64,
+      "requestMs": [
+        842.432,
+        815.592,
+        2807.228,
+        284.794,
+        842.911,
+        841.609,
+        815.123,
+        817.951
+      ],
+      "firstBodyMs": [
+        277.656,
+        276.969,
+        407.306,
+        284.732,
+        278.013,
+        276.774,
+        277.586,
+        277.072
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "fast",
+      "trial": "2",
+      "transport": "ttqqttqq",
+      "total": 5433.537,
+      "requestMs": [
+        799.75,
+        840.093,
+        802.744,
+        351.358,
+        839.093,
+        842.975,
+        494.986,
+        462.538
+      ],
+      "firstBodyMs": [
+        281.983,
+        277.681,
+        349.408,
+        351.326,
+        276.547,
+        278.15,
+        351.189,
+        351.519
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "fast",
+      "trial": "2",
+      "transport": "ttqqttqq",
+      "total": 5416.445,
+      "requestMs": [
+        826.069,
+        819.624,
+        832.199,
+        354.613,
+        847.922,
+        844.433,
+        473.067,
+        418.518
+      ],
+      "firstBodyMs": [
+        287.158,
+        288.256,
+        356.564,
+        354.567,
+        282.93,
+        289.153,
+        354.16,
+        355.653
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "3",
+      "transport": "ttqtttqt",
+      "total": 9784.318,
+      "requestMs": [
+        818.697,
+        814.035,
+        2827.377,
+        283.342,
+        819.396,
+        823.086,
+        2576.424,
+        821.961
+      ],
+      "firstBodyMs": [
+        294.809,
+        291.005,
+        422.296,
+        283.263,
+        290.782,
+        284.262,
+        401.915,
+        289.357
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "slow",
+      "trial": "3",
+      "transport": "ttqttttt",
+      "total": 8062.414,
+      "requestMs": [
+        824.601,
+        815.469,
+        2826.49,
+        289.23,
+        818.483,
+        823.699,
+        842.479,
+        821.963
+      ],
+      "firstBodyMs": [
+        291.095,
+        288.512,
+        409.47,
+        289.174,
+        289.48,
+        293.052,
+        291.853,
+        284.912
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "slow",
+      "trial": "4",
+      "transport": "ttqttttt",
+      "total": 7949.442,
+      "requestMs": [
+        819.948,
+        814.737,
+        2809.365,
+        279.889,
+        814.084,
+        805.719,
+        805.879,
+        799.821
+      ],
+      "firstBodyMs": [
+        295.967,
+        276.119,
+        405.44,
+        279.841,
+        276.094,
+        282.209,
+        282.583,
+        280.255
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "slow",
+      "trial": "4",
+      "transport": "ttqtttqt",
+      "total": 9746.656,
+      "requestMs": [
+        836.564,
+        843.656,
+        2746.97,
+        276.725,
+        838.424,
+        817.139,
+        2571.597,
+        815.581
+      ],
+      "firstBodyMs": [
+        283.835,
+        276.327,
+        408.646,
+        276.671,
+        283.051,
+        277.986,
+        396.499,
+        283.842
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "slow",
+      "trial": "t1",
+      "transport": "ttqttttt",
+      "total": 8114.694,
+      "requestMs": [
+        844.193,
+        817.516,
+        2883.563,
+        280.36,
+        814.933,
+        815.367,
+        824.53,
+        834.232
+      ],
+      "firstBodyMs": [
+        277.869,
+        277.954,
+        416.878,
+        280.292,
+        276.507,
+        276.14,
+        289.532,
+        283.533
+      ],
+      "drops": 0,
+      "trace": true
+    },
+    {
+      "build": "keep",
+      "case": "restored",
+      "trial": "1",
+      "transport": "ttqttttt",
+      "total": 8018.562,
+      "requestMs": [
+        831.878,
+        849.464,
+        2815.149,
+        283.317,
+        817.318,
+        807.119,
+        806.631,
+        807.686
+      ],
+      "firstBodyMs": [
+        298.984,
+        277.246,
+        418.555,
+        283.262,
+        283.904,
+        283.935,
+        286.939,
+        288.283
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "restored",
+      "trial": "1",
+      "transport": "ttqtttqq",
+      "total": 7819.218,
+      "requestMs": [
+        856.766,
+        856.631,
+        2795.991,
+        292.249,
+        827.991,
+        855.243,
+        848.413,
+        485.934
+      ],
+      "firstBodyMs": [
+        283.975,
+        285.131,
+        415.755,
+        292.133,
+        299.209,
+        290.33,
+        365.932,
+        357.183
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "base",
+      "case": "restored",
+      "trial": "2",
+      "transport": "ttqtttqq",
+      "total": 7816.204,
+      "requestMs": [
+        870.077,
+        831.008,
+        2812.47,
+        298.167,
+        854.036,
+        815.256,
+        841.139,
+        494.051
+      ],
+      "firstBodyMs": [
+        305.155,
+        299.261,
+        428.783,
+        298.068,
+        287.613,
+        291.417,
+        353.42,
+        360.292
+      ],
+      "drops": 0,
+      "trace": false
+    },
+    {
+      "build": "keep",
+      "case": "restored",
+      "trial": "2",
+      "transport": "ttqttttt",
+      "total": 7990.142,
+      "requestMs": [
+        852.222,
+        817.87,
+        2770.665,
+        275.873,
+        814.702,
+        799.277,
+        816.998,
+        842.535
+      ],
+      "firstBodyMs": [
+        289.992,
+        287.862,
+        412.943,
+        275.819,
+        295.376,
+        278.971,
+        283.407,
+        276.187
+      ],
+      "drops": 0,
+      "trace": false
+    }
+  ]
+}

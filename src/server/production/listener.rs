@@ -35,7 +35,7 @@ use super::{
 };
 
 /// How long a stopping server waits for live relays before aborting them.
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Logs a descriptor-pressure transition observed after a permit was granted.
 ///

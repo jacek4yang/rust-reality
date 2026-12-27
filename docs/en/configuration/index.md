@@ -179,10 +179,10 @@ that by running the real parser and formatter over every one of them.
 | --- | --- |
 | `users` | `role` |
 | `routing` and `outbounds` | `listeners` |
-| `dns` servers | `network` |
+| `landing.psk` with QUIC disabled | `network` |
 | `log` level and destination | `runtime` (profile, tuning, limits, statusFile) |
 | `assets` | `dns` (resolver policy) |
-| landing keys, including rotation | |
+| `landing.privateKey` and retired keys | landing protocol, replay retention, effective `udpPort`, `quicPort` and active `psk` with QUIC |
 
 The line is structural rather than a list someone maintains: cold settings are
 the ones every pool, ceiling, and socket was sized against before the first

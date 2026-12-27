@@ -164,11 +164,12 @@ in full; this page covers the fields.
 | `landingPublicKey` | yes | the **public** half of the landing's key pair |
 | `connectTimeoutMs` | no | dial deadline for the landing; default 10000 |
 | `firstByteTimeoutMs` | no | deadline for the landing's first byte; default 15000 |
+| `quicPort` | no | dedicated UDP port for [TCP over QUIC](handoff.md#optional-quic-streams-for-tcp), disabled by default |
+| `udpPort` | no | native XUDP port, defaults to `port` |
+| `udpMtu` | no | native XUDP path MTU, discovered automatically by default |
 
-The entry node holds the landing's *public* key. The landing holds the
-private half. Nothing in an entry node's file should be a landing's private
-key, and a value appearing in both files that is not the shared `psk` is a
-mistake.
+Keep the landing's private key on LANDING. Give LINE the public key and
+the shared `psk`.
 
 ## Warm connections
 

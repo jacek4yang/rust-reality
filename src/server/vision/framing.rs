@@ -2,11 +2,11 @@
 //!
 //! Internal to [`crate::server::vision`]: packs authenticated Vision frames into
 //! TLS application records and relays post-`End` outer downlink bytes without
-//! changing wire image or steady-state allocation behavior.
+//! allocating a separate plaintext buffer.
 
 use std::time::Duration;
 
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncReadExt, AsyncWrite};
 
 use crate::protocol::{
     reality::tls13::{MAX_PLAINTEXT_LEN, TlsApplicationWriter, VectoredRead},
@@ -153,16 +153,20 @@ where
 {
     let mut copied = 0_u64;
     loop {
-        // The batched variant (experiment D11) lands one vectored destination
-        // read in the plaintext regions of up to four record slots of the
-        // connection's grow-only buffer, seals each filled slot in place, and
-        // writes the contiguous sealed prefix with one write: no scratch
-        // buffer and no per-chunk copy exist on this path, and a full batch
-        // costs one read plus one write syscall instead of one per record.
-        let read = writer
-            .write_application_read_from_batched(reader, timeout)
-            .await
-            .map_err(VisionSessionError::Tls)?;
+        // A full TLS record can span two initial TCP flights. A short
+        // prefix may arrive separately, so keep the next record small
+        // until we have forwarded at least 1 KiB. Never wait to fill it.
+        let read = if copied < 1024 {
+            writer
+                .write_application_read_from(&mut (&mut *reader).take(8 * 1024), timeout)
+                .await
+        } else {
+            // Resume in-place vectored reads of up to four records.
+            writer
+                .write_application_read_from_batched(reader, timeout)
+                .await
+        }
+        .map_err(VisionSessionError::Tls)?;
         if read == 0 {
             writer
                 .shutdown(timeout)

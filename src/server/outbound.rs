@@ -38,9 +38,11 @@ use rr_session::AttemptTransport;
 
 use super::{
     connector::{AccountedTcpStream, DestinationConnectError, DestinationConnector},
-    counted_write::write_all_counted_before,
+    counted_write::{CountedWriteError, write_all_counted_before},
     handoff::HandoffLine,
-    warm_pool::{AdaptiveTcpPool, WarmPoolAuthority, WarmPoolSnapshot, WarmUsePermit},
+    warm_pool::{
+        AdaptiveTcpPool, WarmCheckout, WarmPoolAuthority, WarmPoolSnapshot, WarmUsePermit,
+    },
 };
 use crate::config::node::network::NetworkConfig;
 use crate::config::node::outbound::{NxrOutboundConfig, OutboundConfig, Socks5Config};
@@ -51,7 +53,6 @@ const SOCKS_AUTH_VERSION: u8 = 1;
 const SOCKS_CONNECT: u8 = 1;
 const SOCKS_NO_AUTH: u8 = 0;
 const SOCKS_USERNAME_PASSWORD: u8 = 2;
-const SOCKS_NO_ACCEPTABLE_METHODS: u8 = 0xff;
 /// Benchmarked crossover for immutable outbound tags: sorted lookup is faster
 /// at one and four entries; hashing wins by sixteen entries.
 const SORTED_OUTBOUND_LIMIT: usize = 4;
@@ -317,7 +318,7 @@ impl OutboundRegistry {
             .ok_or_else(|| OutboundConnectError::UnknownTag(tag.to_owned()))?;
         match outbound {
             CompiledOutbound::Nxr(Some(settings)) => {
-                let (prepared, session) = dial_nxr_udp_carrier(
+                dial_nxr_udp_carrier(
                     settings,
                     destination,
                     user_id,
@@ -325,17 +326,7 @@ impl OutboundRegistry {
                     &self.connector,
                     &self.fd_budget,
                 )
-                .await?;
-                let (connection, warm_permit) = prepared.into_parts();
-                let (stream, fd_permit) = connection.into_parts();
-                Ok((
-                    OutboundConnection {
-                        stream,
-                        fd_permit,
-                        warm_permit,
-                    },
-                    session,
-                ))
+                .await
             }
             CompiledOutbound::Nxr(None) => Err(OutboundConnectError::NxrOutboundConfig),
             CompiledOutbound::Handoff(_) => Err(OutboundConnectError::HandoffUnsupported),
@@ -385,54 +376,35 @@ impl OutboundRegistry {
                     .connect_resolved_accounted(destination, resolved_ips, &self.fd_budget)
                     .await
                     .map_err(map_direct_error)?;
-                let (stream, fd_permit) = connected.into_parts();
                 // The barrier permit bounds the dial phase only: every error
                 // return above drops it implicitly, and a resolved connect
                 // releases it here before the session starts. The descriptor
                 // permit is different — it rides the socket for its entire
                 // lifetime so the unit is never freed before the close.
                 drop(permit);
-                Ok(OutboundConnectOutcome::Connected(OutboundConnection {
-                    stream,
-                    fd_permit,
-                    warm_permit: None,
-                }))
+                Ok(OutboundConnectOutcome::Connected(OutboundConnection::cold(
+                    connected,
+                )))
             }
             CompiledOutbound::Block => Ok(OutboundConnectOutcome::Blocked),
-            CompiledOutbound::Socks5(settings) => {
-                let connected = connect_socks5(
-                    settings,
-                    destination,
-                    self.connect_timeout,
-                    &self.connector,
-                    &self.fd_budget,
-                )
-                .await?;
-                let (connection, warm_permit) = connected.into_parts();
-                let (stream, fd_permit) = connection.into_parts();
-                Ok(OutboundConnectOutcome::Connected(OutboundConnection {
-                    stream,
-                    fd_permit,
-                    warm_permit,
-                }))
-            }
-            CompiledOutbound::Nxr(Some(settings)) => {
-                let connected = connect_nxr(
-                    settings,
-                    destination,
-                    self.connect_timeout,
-                    &self.connector,
-                    &self.fd_budget,
-                )
-                .await?;
-                let (connection, warm_permit) = connected.into_parts();
-                let (stream, fd_permit) = connection.into_parts();
-                Ok(OutboundConnectOutcome::Connected(OutboundConnection {
-                    stream,
-                    fd_permit,
-                    warm_permit,
-                }))
-            }
+            CompiledOutbound::Socks5(settings) => connect_socks5(
+                settings,
+                destination,
+                self.connect_timeout,
+                &self.connector,
+                &self.fd_budget,
+            )
+            .await
+            .map(OutboundConnectOutcome::Connected),
+            CompiledOutbound::Nxr(Some(settings)) => connect_nxr(
+                settings,
+                destination,
+                self.connect_timeout,
+                &self.connector,
+                &self.fd_budget,
+            )
+            .await
+            .map(OutboundConnectOutcome::Connected),
             CompiledOutbound::Nxr(None) => Err(OutboundConnectError::NxrOutboundConfig),
             // The Vision session pipeline intercepts a handoff route at the
             // session boundary via `handoff_line`; a handoff outbound never
@@ -559,6 +531,9 @@ impl CompiledOutbound {
     }
 
     fn deactivate_warm_pool(&self) {
+        if let Self::Handoff(Some(line)) = self {
+            line.retire_quic();
+        }
         if let Some(pool) = self.warm_pool() {
             let _deactivated = pool.deactivate();
         }
@@ -693,19 +668,34 @@ impl CompiledNxr {
 
 /// A connected outbound stream retaining its lifetime descriptor permit.
 pub struct OutboundConnection {
-    stream: TcpStream,
-    fd_permit: FdPermit,
+    connection: AccountedTcpStream,
     warm_permit: Option<WarmUsePermit>,
 }
 
 impl OutboundConnection {
+    fn cold(connection: AccountedTcpStream) -> Self {
+        Self {
+            connection,
+            warm_permit: None,
+        }
+    }
+
+    fn warm(checkout: WarmCheckout) -> Self {
+        let (connection, permit) = checkout.into_parts();
+        Self {
+            connection,
+            warm_permit: Some(permit),
+        }
+    }
+
     /// Separates the stream and its lifetime permit for a session relay.
     #[must_use]
     pub fn into_parts(self) -> (TcpStream, OutboundPermit) {
+        let (stream, fd) = self.connection.into_parts();
         (
-            self.stream,
+            stream,
             OutboundPermit {
-                _fd: self.fd_permit,
+                _fd: fd,
                 _warm: self.warm_permit,
             },
         )
@@ -841,6 +831,15 @@ fn map_nxr_connect_error(error: DestinationConnectError) -> OutboundConnectError
     }
 }
 
+fn map_nxr_write_error(error: CountedWriteError) -> OutboundConnectError {
+    let source = error.into_source();
+    if source.kind() == io::ErrorKind::TimedOut {
+        OutboundConnectError::NxrTimeout
+    } else {
+        OutboundConnectError::NxrConnect(source)
+    }
+}
+
 /// A SOCKS5 server returned invalid negotiation data or a failure reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Socks5ProtocolError {
@@ -877,24 +876,19 @@ async fn connect_nxr(
     timeout: Duration,
     connector: &DestinationConnector,
     fd_budget: &FdBudget,
-) -> Result<PreparedConnection, OutboundConnectError> {
+) -> Result<OutboundConnection, OutboundConnectError> {
     if let Some(pool) = &settings.pool {
-        if let Some(checkout) = pool.checkout() {
+        if let Some(mut checkout) = pool.checkout() {
             let deadline = Instant::now()
                 .checked_add(timeout)
                 .ok_or(OutboundConnectError::NxrTimeout)?;
-            let (connection, warm_permit) = checkout.into_parts();
-            let (mut stream, fd_permit) = connection.into_parts();
             let request = fresh_nxr_request(settings, destination)?;
-            match write_all_counted_before(&mut stream, &request, deadline).await {
+            match write_all_counted_before(checkout.stream_mut(), &request, deadline).await {
                 Ok(committed) => {
                     // The warm socket carried its own fresh request to
                     // completion, so it now owns this session.
                     committed.commit_transport_ownership();
-                    return Ok(PreparedConnection {
-                        connection: AccountedTcpStream::from_parts(stream, fd_permit),
-                        warm_permit: Some(warm_permit),
-                    });
+                    return Ok(OutboundConnection::warm(checkout));
                 }
                 Err(error) => {
                     // The error type proves no byte was authenticated, and the
@@ -917,29 +911,18 @@ async fn connect_nxr(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(OutboundConnectError::NxrTimeout)?;
-    let connected = time::timeout_at(
+    let mut connected = time::timeout_at(
         deadline,
         connector.connect_host_accounted(settings.address.as_ref(), settings.port, fd_budget),
     )
     .await
     .map_err(|_| OutboundConnectError::NxrTimeout)?
     .map_err(map_nxr_connect_error)?;
-    let (mut stream, fd_permit) = connected.into_parts();
     let request = fresh_nxr_request(settings, destination)?;
-    write_all_counted_before(&mut stream, &request, deadline)
+    write_all_counted_before(connected.stream_mut(), &request, deadline)
         .await
-        .map_err(|error| {
-            let source = error.into_source();
-            if source.kind() == io::ErrorKind::TimedOut {
-                OutboundConnectError::NxrTimeout
-            } else {
-                OutboundConnectError::NxrConnect(source)
-            }
-        })?;
-    Ok(PreparedConnection {
-        connection: AccountedTcpStream::from_parts(stream, fd_permit),
-        warm_permit: None,
-    })
+        .map_err(map_nxr_write_error)?;
+    Ok(OutboundConnection::cold(connected))
 }
 
 fn fresh_nxr_request(
@@ -995,18 +978,17 @@ async fn dial_nxr_udp_carrier(
     timeout: Duration,
     connector: &DestinationConnector,
     fd_budget: &FdBudget,
-) -> Result<(PreparedConnection, NxrUdpSessionKey), OutboundConnectError> {
+) -> Result<(OutboundConnection, NxrUdpSessionKey), OutboundConnectError> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(OutboundConnectError::NxrTimeout)?;
-    let connected = time::timeout_at(
+    let mut connected = time::timeout_at(
         deadline,
         connector.connect_host_accounted(settings.address.as_ref(), settings.port, fd_budget),
     )
     .await
     .map_err(|_| OutboundConnectError::NxrTimeout)?
     .map_err(map_nxr_connect_error)?;
-    let (mut stream, fd_permit) = connected.into_parts();
     let request = fresh_nxr_udp_request(settings, destination, user_id)?;
     let prefix = open_authenticated_prefix(&request).ok_or_else(|| {
         OutboundConnectError::NxrProtocol(NxrProtocolError::from(
@@ -1014,23 +996,10 @@ async fn dial_nxr_udp_carrier(
         ))
     })?;
     let session = NxrUdpSessionKey::derive(&settings.key, prefix);
-    write_all_counted_before(&mut stream, &request, deadline)
+    write_all_counted_before(connected.stream_mut(), &request, deadline)
         .await
-        .map_err(|error| {
-            let source = error.into_source();
-            if source.kind() == io::ErrorKind::TimedOut {
-                OutboundConnectError::NxrTimeout
-            } else {
-                OutboundConnectError::NxrConnect(source)
-            }
-        })?;
-    Ok((
-        PreparedConnection {
-            connection: AccountedTcpStream::from_parts(stream, fd_permit),
-            warm_permit: None,
-        },
-        session,
-    ))
+        .map_err(map_nxr_write_error)?;
+    Ok((OutboundConnection::cold(connected), session))
 }
 
 async fn connect_socks5(
@@ -1039,28 +1008,20 @@ async fn connect_socks5(
     timeout: Duration,
     connector: &DestinationConnector,
     fd_budget: &FdBudget,
-) -> Result<PreparedConnection, OutboundConnectError> {
+) -> Result<OutboundConnection, OutboundConnectError> {
     if let Some(pool) = &settings.pool {
         for _attempt in 0..2 {
-            let Some(checkout) = pool.checkout() else {
+            let Some(mut checkout) = pool.checkout() else {
                 break;
             };
             let deadline = Instant::now()
                 .checked_add(timeout)
                 .ok_or(OutboundConnectError::SocksTimeout)?;
-            let (connection, warm_permit) = checkout.into_parts();
-            let (mut stream, fd_permit) = connection.into_parts();
-            match negotiate_socks5_retryable(&mut stream, settings, destination, deadline).await {
-                Ok(()) => {
-                    return Ok(PreparedConnection {
-                        connection: AccountedTcpStream::from_parts(stream, fd_permit),
-                        warm_permit: Some(warm_permit),
-                    });
-                }
-                Err((error, true)) => {
-                    pool.record_stale_checkout();
-                    let _unused = error;
-                }
+            match negotiate_socks5_retryable(checkout.stream_mut(), settings, destination, deadline)
+                .await
+            {
+                Ok(()) => return Ok(OutboundConnection::warm(checkout)),
+                Err((_, true)) => pool.record_stale_checkout(),
                 Err((error, false)) => return Err(error),
             }
         }
@@ -1073,42 +1034,18 @@ async fn connect_socks5(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(OutboundConnectError::SocksTimeout)?;
-    let connected = time::timeout_at(
+    let mut connected = time::timeout_at(
         deadline,
         connector.connect_host_accounted(settings.address.as_ref(), settings.port, fd_budget),
     )
     .await
     .map_err(|_| OutboundConnectError::SocksTimeout)?
     .map_err(map_socks_connect_error)?;
-    let (mut stream, fd_permit) = connected.into_parts();
 
-    negotiate_socks5(&mut stream, settings, destination, deadline).await?;
-    Ok(PreparedConnection {
-        connection: AccountedTcpStream::from_parts(stream, fd_permit),
-        warm_permit: None,
-    })
-}
-
-struct PreparedConnection {
-    connection: AccountedTcpStream,
-    warm_permit: Option<WarmUsePermit>,
-}
-
-impl PreparedConnection {
-    fn into_parts(self) -> (AccountedTcpStream, Option<WarmUsePermit>) {
-        (self.connection, self.warm_permit)
-    }
-}
-
-async fn negotiate_socks5(
-    stream: &mut TcpStream,
-    settings: &CompiledSocks5,
-    destination: &Destination,
-    deadline: Instant,
-) -> Result<(), OutboundConnectError> {
-    negotiate_socks5_retryable(stream, settings, destination, deadline)
+    negotiate_socks5_retryable(connected.stream_mut(), settings, destination, deadline)
         .await
-        .map_err(|(error, _retryable)| error)
+        .map_err(|(error, _)| error)?;
+    Ok(OutboundConnection::cold(connected))
 }
 
 /// Returns whether an error occurred before SOCKS CONNECT began and is
@@ -1132,16 +1069,8 @@ async fn negotiate_socks5_retryable(
     read_before(stream, &mut method_reply, deadline)
         .await
         .map_err(|error| (error, true))?;
+    // The server must select the only offered method. This also rejects 0xff.
     if method_reply[0] != SOCKS_VERSION || method_reply[1] != method {
-        return Err((
-            OutboundConnectError::SocksProtocol(Socks5ProtocolError::UnexpectedMethod {
-                expected: method,
-                received: method_reply[1],
-            }),
-            false,
-        ));
-    }
-    if method_reply[1] == SOCKS_NO_ACCEPTABLE_METHODS {
         return Err((
             OutboundConnectError::SocksProtocol(Socks5ProtocolError::UnexpectedMethod {
                 expected: method,

@@ -63,7 +63,9 @@ STANDALONE.json 保持有效。`fallbackTimeoutMs` 仍控制 fallback 生命周�
      越过 raw 边界的每个缓冲字节在任何 raw relay 开始前按顺序排空到对端；
    - 两个方向成功的读写共用一个活动标记，由一个连接级协调器每五分钟采样；
      完全空闲的 framed 会话在两个采样窗口内回收，绝不只因一个方向安静而终止；
-   - 独立的 120 秒待写阻塞期限，只在实际部分写入推进后重置；
+   - 等待 raw 转发缓冲区最多 120 秒，待写数据另有独立的 120 秒期限。
+     每次实际写入推进后重置写入期限。即使首字节还没写出，超时也会中止会话。
+     安静的已认证读取不会触发该期限。
      已认证读取不会重置或轮询定时器；
    - 外层下行把目标字节直接读入 AEAD 明文区域并原地 seal（只有一次拷贝：
      socket 读取）；
@@ -139,6 +141,11 @@ Direct 复用已有的路由 DNS 快照。对于 NXR 和 Handoff，即使 LINE �
 选择路由，也会把已授权的原始域名传给 LANDING，由后者直接出站时使用自己的解析器。
 IP 字面量直接进入 planner。
 
+[纳入文件描述符预算的 TCP 拨号](../adr/0092-stagger-accounted-tcp-candidates.md)
+即使只有一个地址族，也可以错开启动第二个候选。候选遵循规划顺序，共用一个截止时间。
+前一个地址连接失败或等到回退延迟（默认 250 毫秒）后，只要还有套接字预算，就能尝试
+下一个地址。只有胜出的连接会接收应用数据。
+
 启动路由/源地址选择只计算并缓存一次。运行期工作只发生在连接建立阶段：普通计划执行
 固定原子读取，周期执行仅限内核的刷新，并在 connect 完成后按错误类别被动更新。强地址
 族失败需通过滞后门槛；拒绝、重置、单目标超时和被取消的竞速落败者不会产生硬惩罚。
@@ -196,7 +203,7 @@ Aho-Corasick 扫描覆盖目标域名的全部 keyword 匹配器。域名组无�
 | fallback | 连接任务 | 前缀 vec（有界） | fallback CAS、FD CAS ×2、connect | connect、前缀写，然后 relay | 仅前缀写 |
 | VLESS 请求 | 连接任务 | 初始 533 B；仅为同记录载荷增长；接受后域名拥有一次 | 0 | TLS 记录 | Addons/域名/预取均借用解析 |
 | 路由 | 连接任务 | 无 DNS 命中路径 0 | 一次 UUID 查找；组策略由 Arc 共享 | 必要时通过共享解析器做有界查询 | 0 |
-| 出站连接 | 连接任务 | 一个有界地址计划；数字/单地址族跳过 DNS 与任务生成 | 一次 tag 查找；warm checkout 或每候选一次 FD CAS；无锁速率 + 并发 CAS | checkout 或 connect | 0 |
+| 出站连接 | 连接任务 | 地址计划有界，IP 字面量跳过 DNS，拨号不创建子任务 | 一次 tag 查找；warm checkout 或每候选一次 FD CAS；无锁速率 + 并发 CAS | checkout 或 connect | 0 |
 | Vision framed 上行 | 方向任务 | socket 缓冲区一次（只增） | 循环内 0 | 每次补充 1 读（≤64 KiB）、每记录 1 写 | AEAD 原地 open；Vision 借用解码（0） |
 | Vision framed 下行 | 方向任务 | socket 缓冲区一次 | 循环内 0 | 每次补充 1 读、每组打包记录 1 写 | AEAD 原地 seal；Vision 帧打包 |
 | Direct 转换 | 两个任务 | 0 | 2 个原子量 + 1 个互斥锁（一次） | 0 | 待排空数据写入 |
@@ -265,7 +272,12 @@ LINE_OWNED -> HANDOFF_IN_PROGRESS -> LANDING_OWNED | ABORTED
   停滞或非 TLS 字节——就是拒绝信号，LINE 用 `SO_LINGER{on,0}` 重置客户端
   socket（RST，绝不是 FIN），而不会带着已消费的状态在本地继续服务。
 
-转移成功后 LINE 变成纯 raw relay：它在两个方向上对客户端密文与 handoff
+[启用 QUIC](../adr/0084-handoff-over-quic-streams.md) 后，一条已建立的连接可承载多个独立的
+TCP 会话。每条流都遵守相同的属主转移规则。LINE 用有界缓冲区复制客户端密文，
+LANDING 借用流的收发两端处理 Vision。切换到 Direct 时每个方向单独获取一次
+原始转发权限。共享 UDP 套接字始终归 Quinn 管理。只有新会话可以另选传输方式。
+
+使用独立 TCP 连接时，LINE 负责原始转发。它在两个方向上对客户端密文与 handoff
 socket 做 splice，不再触碰任何 TLS 记录——会话的逐字节密码学属主已移到
 LANDING。拆除时重置的客户端（最终 close_notify 未读就关闭）只让受影响的
 splice 方向按 EOF 结束，因为两个 socket 承载的都是 TLS 记录，其关闭语义由
@@ -422,6 +434,8 @@ XUDP 支持 Direct、NXR 和 Handoff 出站。LINE 保留 REALITY/Vision/XUDP，
 分别限制每个监听器和每个会话等待 DNS 的数据报数量，使共享 UDP 监听器能继续服务
 其他会话。两条路径都不会回退到 Direct。通配监听的 UDP 通道固定回包源地址，内核接口边界见
 [ADR 0074](../adr/0074-handoff-udp-local-reply-address.md)。
+对符合条件的 Handoff TCP 下载，rr-linux 还会设置未发送数据阈值，详见
+[ADR 0091](../adr/0091-limit-unsent-handoff-download-data.md)。
 
 XUDP 关联从建立过程到销毁始终拥有自己的 GlobalID 租约。失败和取消会自动释放
 租约；同一认证用户的并发关联分别持有租约，最后一个所有者释放后才开始既有宽限期。

@@ -23,6 +23,7 @@ agreement. Production scalars always come from operating-system entropy.
 | ChaCha20-Poly1305 TLS records | ring by default; RustCrypto `chacha20poly1305` without default features |
 | Handoff ChaCha20-Poly1305 | RustCrypto `chacha20poly1305` |
 | Ed25519 | RustCrypto `ed25519-dalek` |
+| Optional Handoff QUIC | Quinn and rustls with ring for TLS 1.3 and packet protection. RustCrypto HKDF and Ed25519 with rcgen for role certificates ([ADR 0084](../../adr/0084-handoff-over-quic-streams.md)) |
 | ML-KEM-768 | RustCrypto `ml-kem` |
 
 Asset HTTPS uses `ureq`/rustls and ring's TLS internals, including its own key

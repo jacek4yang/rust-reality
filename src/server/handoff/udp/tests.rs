@@ -89,10 +89,31 @@ fn start_landing(policy: LandingUdpPolicy) -> Landing {
     start_landing_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), policy)
 }
 
+#[tokio::test]
+async fn closing_the_shutdown_channel_releases_the_landing_socket() {
+    let socket = bind_landing_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = socket.local_addr().unwrap();
+    let (shutdown, receiver) = watch::channel(false);
+    drop(shutdown);
+    let listener = run_landing_udp(
+        socket,
+        || None,
+        FdBudget::new(8),
+        Arc::default(),
+        crate::logging::Logger::new(&Default::default()).unwrap(),
+        receiver,
+    );
+    timeout(Duration::from_secs(1), listener)
+        .await
+        .expect("a closed channel must stop the listener");
+    bind_landing_udp(address).expect("shutdown releases the listener socket");
+}
+
 fn line(landing: SocketAddr, udp_mtu: Option<u16>, connect_timeout_ms: u64) -> HandoffLine {
     let landing_public = StaticX25519Key::new(&SECRET).public_key();
     HandoffLine::from_settings(&HandoffOutboundConfig {
         udp_port: Some(landing.port()),
+        quic_port: None,
         udp_mtu,
         address: landing.ip().to_string(),
         // The TCP port is never dialed by the UDP channel.
@@ -1616,24 +1637,29 @@ async fn ready_downlink_preserves_frame_limits_controls_and_overflow_across_upli
         .expect("downlink stalled");
 }
 
-async fn exercise_downlink_batch() {
+pub(super) async fn manual_landing(
+    globals: &XudpGlobalMap,
+) -> (
+    XudpHandoffUdpAssociation<'_>,
+    UdpSocket,
+    SocketAddr,
+    UdpChannel,
+) {
     use crate::protocol::handoff::{
         HandoffReplayCache,
-        udp::{OPEN_LEN, accept_open, split_fragments},
+        udp::{OPEN_LEN, accept_open},
     };
 
     // A manual LANDING lets us queue an exact burst before LINE starts reading.
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = socket.local_addr().unwrap();
-    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
-    let globals = XudpGlobalMap::new();
-    let mut assoc = XudpHandoffUdpAssociation::open(
+    let assoc = XudpHandoffUdpAssociation::open(
         &line(addr, Some(1_500), 3_000),
         &FdBudget::new(1),
         &Destination::from(addr),
         USER,
         None,
-        &globals,
+        globals,
         Instant::now(),
     )
     .await
@@ -1641,8 +1667,18 @@ async fn exercise_downlink_batch() {
     let mut open = [0; OPEN_LEN];
     let (_, peer) = socket.recv_from(&mut open).await.unwrap();
     let replay = HandoffReplayCache::new(1, Duration::from_secs(61)).unwrap();
-    let (_, mut channel) =
-        accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+    let (_, channel) = accept_open(&open, &policy(None, true).keys, &replay, unix(), 30).unwrap();
+
+    (assoc, socket, peer, channel)
+}
+
+async fn exercise_downlink_batch() {
+    use crate::protocol::handoff::udp::split_fragments;
+
+    let globals = XudpGlobalMap::new();
+    let (mut assoc, socket, peer, mut channel) = manual_landing(&globals).await;
+    let addr = socket.local_addr().unwrap();
+    let v6 = "[::1]:8443".parse::<SocketAddr>().unwrap();
     let mut wire = Vec::new();
     let mut send = async |kind, body: &[u8]| {
         channel.seal(kind, body, &mut wire).unwrap();

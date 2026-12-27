@@ -167,11 +167,34 @@ impl RawRelayTransition {
         current: DirectionState,
         peer: DirectionState,
     ) -> Result<Self, InvalidTransition> {
-        let (decision, next_state) = match peer {
-            DirectionState::RawReady | DirectionState::PairPending => {
-                (RawDecision::Pair, DirectionState::PairPending)
-            }
-            _ => (RawDecision::Directional, DirectionState::Relaying),
+        let decision = match peer {
+            DirectionState::RawReady | DirectionState::PairPending => RawDecision::Pair,
+            _ => RawDecision::Directional,
+        };
+        Self::transition(direction, current, decision)
+    }
+
+    /// Plans a raw transfer for a transport with no bilateral relay capability.
+    /// Both directions use this policy, so neither can wait for a pair deposit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidTransition`] unless `current` is exactly `RawReady`.
+    pub const fn plan_directional(
+        direction: Direction,
+        current: DirectionState,
+    ) -> Result<Self, InvalidTransition> {
+        Self::transition(direction, current, RawDecision::Directional)
+    }
+
+    const fn transition(
+        direction: Direction,
+        current: DirectionState,
+        decision: RawDecision,
+    ) -> Result<Self, InvalidTransition> {
+        let next_state = match decision {
+            RawDecision::Pair => DirectionState::PairPending,
+            RawDecision::Directional => DirectionState::Relaying,
         };
         if !current.permits(next_state) {
             return Err(InvalidTransition {
@@ -377,6 +400,24 @@ mod tests {
     fn invalid_transition_is_core_error() {
         fn assert_error<T: core::error::Error>() {}
         assert_error::<InvalidTransition>();
+    }
+
+    #[test]
+    fn unpairable_transport_grants_each_direction_only_at_its_own_boundary() {
+        for direction in [Direction::Uplink, Direction::Downlink] {
+            for current in ALL_STATES {
+                let planned = RawRelayTransition::plan_directional(direction, current);
+                if current == DirectionState::RawReady {
+                    let transition = planned.expect("valid raw boundary");
+                    assert_eq!(transition.next_state(), DirectionState::Relaying);
+                    let grant = transition.into_grant();
+                    assert_eq!(grant.direction(), direction);
+                    assert_eq!(grant.into_decision(), RawDecision::Directional);
+                } else {
+                    assert!(planned.is_err());
+                }
+            }
+        }
     }
 
     #[test]

@@ -105,15 +105,9 @@ pub(super) fn idle_failure(error: IdleError) -> VisionSessionError {
 
 /// Returns whether a raw-stage I/O error is a benign peer-teardown race.
 ///
-/// A reset or broken pipe once the raw relay owns the sockets means the peer
-/// tore the connection down mid-transfer. An idle `TimedOut` reaching here
-/// never moved a byte: the relay reclassifies a write_stall timeout that
-/// truncated a live transfer as `ConnectionAborted` after resetting both
-/// sockets, so a `TimedOut` is always the relay's own write_stall policy ending
-/// a stalled, untouched direction — a clean teardown from the session's
-/// perspective, never a transport failure. In all three cases the session's
-/// accumulated counts stay valid and must not be suppressed by a
-/// session-level relay error.
+/// Keep the accumulated counts on a peer reset, broken pipe or plain
+/// timeout during teardown. Buffer admission and pending payload timeouts
+/// arrive as `ConnectionAborted`, including before the first successful write.
 pub(super) fn is_benign_teardown(error: &io::Error) -> bool {
     matches!(
         error.kind(),

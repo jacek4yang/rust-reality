@@ -14,6 +14,19 @@ use rustix::{
     },
 };
 
+/// Request a larger UDP receive queue if the current one is smaller.
+/// Linux doubles the requested size for bookkeeping and limits it by
+/// the host's unprivileged socket policy. No memory is preallocated.
+///
+/// # Errors
+/// Returns the kernel error if either socket option is unavailable.
+pub fn request_receive_queue(fd: impl AsFd, bytes: usize) -> Result<(), Errno> {
+    if sockopt::socket_recv_buffer_size(&fd)? < bytes {
+        sockopt::set_socket_recv_buffer_size(&fd, bytes / 2)?;
+    }
+    Ok(())
+}
+
 /// Bind an independent nonblocking socket per family, with packet info for wildcards.
 ///
 /// # Errors
@@ -51,16 +64,11 @@ pub fn bind_listener(address: SocketAddr) -> Result<OwnedFd, Errno> {
             )
         } < 0
         {
-            return Err(last_error());
+            return Err(crate::errno::last_error());
         }
     }
     rustix::net::bind(&fd, &address)?;
     Ok(fd)
-}
-
-fn last_error() -> Errno {
-    // SAFETY: Linux libc returns a valid pointer to this thread's errno.
-    Errno::from_raw_os_error(unsafe { *libc::__errno_location() })
 }
 
 #[repr(C)]
@@ -186,7 +194,7 @@ impl<'a> Receiver<'a> {
         // the exclusively borrowed buffer, with lengths set to their capacities.
         let n = unsafe { libc::recvmsg(self.0.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
         if n < 0 {
-            return Err(last_error());
+            return Err(crate::errno::last_error());
         }
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return Err(Errno::MSGSIZE);
@@ -275,7 +283,7 @@ pub fn send(
         )
     };
     if n < 0 {
-        Err(last_error())
+        Err(crate::errno::last_error())
     } else {
         Ok(n as usize)
     }
@@ -285,6 +293,19 @@ pub fn send(
 mod tests {
     use super::*;
     use std::{net::UdpSocket, os::unix::net::UnixDatagram};
+
+    #[test]
+    fn receive_queue_request_keeps_a_larger_existing_buffer() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let initial = sockopt::socket_recv_buffer_size(&socket).unwrap();
+        request_receive_queue(&socket, initial / 2).unwrap();
+        assert_eq!(sockopt::socket_recv_buffer_size(&socket).unwrap(), initial);
+        // Let the kernel select its own ceiling, including on constrained hosts.
+        sockopt::set_socket_recv_buffer_size(&socket, 4096).unwrap();
+        let small = sockopt::socket_recv_buffer_size(&socket).unwrap();
+        request_receive_queue(&socket, 64 * 1024).unwrap();
+        assert!(sockopt::socket_recv_buffer_size(&socket).unwrap() >= small);
+    }
 
     #[test]
     fn rejects_unix_sockets_and_missing_packet_info() {

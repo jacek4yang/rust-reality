@@ -204,6 +204,26 @@ If you cannot confirm the pair, regenerate: `rust-reality generate x25519` on
 the landing, private half into `landing.privateKey`, public half into the line
 node's `landingPublicKey`.
 
+### Handoff still uses TCP after enabling QUIC
+
+The TCP probe above checks only the TCP listener. Look for `landing/quic`
+in LANDING startup logs, compare `quicPort` and the active PSK on both
+nodes, and check the UDP firewall rule for that port. XUDP uses its own
+port. A working XUDP channel does not establish QUIC reachability.
+
+Temporarily set `log.level` to `debug` on LINE and reload. Finish a download
+larger than 128 KiB. After the background handshake, open and close another
+session on that outbound within 30 seconds. Inspect the `connection_completed`
+events. Small requests alone can all take ready TCP connections.
+`handoff_transport` reports the transport actually used, `tcp` or `quic`.
+Other sessions omit the field. `relay_backend` describes how bytes moved.
+Restore the previous log level and reload after testing.
+
+LINE uses TCP during QUIC setup or when a healthy stream is unavailable.
+If an established QUIC stream fails, reconnect the client. LINE cannot
+replay a completed transfer on TCP. See
+[Handoff](../configuration/handoff.md#optional-quic-streams-for-tcp).
+
 ### After a key rotation
 
 Check whether the window is still open:
@@ -235,7 +255,8 @@ cold change or restart:
 
 | message | change it names |
 | --- | --- |
-| `listener addresses require a process restart` | `listeners` |
+| `listener addresses and Handoff UDP ports require a process restart` | `listeners`, landing protocol, or effective `landing.udpPort` |
+| `changing the Handoff QUIC port or its active PSK requires a process restart` | `landing.quicPort` or `landing.psk` with QUIC enabled |
 | `network dial policy requires a process restart` | `network` |
 | `DNS resolver policy requires a process restart` | `dns` |
 | `runtime profile, tuning, or resource-mode changes require a process restart` | any `runtime` field |

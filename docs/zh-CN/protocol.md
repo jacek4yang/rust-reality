@@ -99,7 +99,7 @@ TLS 密文。
 落地机重建会话的 TLS 记录层并连接转移过来的目标——默认直接连接，或经监听器
 `egress` 设置指定的出站（`direct`、`block`，或一个已声明的出站；Handoff
 不链式嵌套）——随后恢复会话。在密钥轮换窗口内，落地机还接受最多两个已退役的
-配对 PSK 和静态密钥对（`previousPreSharedKeys`/`previousPrivateKeys`），从而
+配对 PSK 和静态密钥对（`previousPsks`/`previousPrivateKeys`），从而
 实现不停机轮换；窗口结束后应及时移除退役密钥。落地机不对
 转移的目标应用路由策略，且持有活跃会话密钥，因此其内存属于会话保密边界的
 一部分。Handoff listener 必须只允许线路机的地址访问。
@@ -107,6 +107,10 @@ TLS 密文。
 当前使用 `HND1` 封装、协议版本 1 和续接状态版本 3（显式会话类型、入站标签和
 密封的 Handoff 策略快照）。版本 1 与版本 2 的状态会被拒绝，不会转换。升级与
 回滚的部署和排空边界见 [Handoff 运维契约](configuration/handoff.md#部署与回滚当前契约)。
+
+可选的私有 QUIC 监听使用 TLS 1.3 双向认证和 ALPN `rr-handoff/1`。
+每条双向流只承载一次 HND1 和随后的会话字节，不额外添加应用层确认、数据报或多路复用头。
+详见 [ADR 0084](../adr/0084-handoff-over-quic-streams.md)。
 
 TCP 同样可以提前建立，且不改变 Handoff wire bytes 或权限。首个 transfer 字节
 结束有界零字节 idle 阶段并启动短 transfer 认证截止时间。每次 checkout 都密封

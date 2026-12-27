@@ -51,12 +51,9 @@ pub(super) struct SessionContext<'session> {
 
 /// Runs one independent directional raw relay at a Direct boundary.
 ///
-/// A benign peer-teardown race (`BrokenPipe`, `ConnectionReset`, or the raw
-/// stage's idle-policy `TimedOut` on an untouched ledger) closes the
-/// direction cleanly with its accumulated stats instead of failing the whole
-/// session; a write_stall timeout after bytes moved aborts both sockets and
-/// arrives as `ConnectionAborted`, failing the session. Errors from the
-/// framed and authentication phases never reach here.
+/// Preserve the accumulated stats on a benign peer teardown. A buffer
+/// admission timeout or a stalled payload aborts the session even when
+/// the first raw byte has yet to reach the destination.
 pub(super) async fn run_directional(
     context: &SessionContext<'_>,
     direction: Direction,

@@ -26,6 +26,7 @@ sharded smoke passes over all targets on every PR. The current set covers:
 - cover ServerHello flight parsing (`cover_flight`);
 - TLS 1.3 record open/seal, post-handshake KeyUpdate reconstruction, and
   transcript-hash differential (`tls13_record`, `key_update`, `transcript_diff`);
+- startup checks of Linux TCP send queue limits (`send_queue_limits`)
 - configuration JSON deserialization on the exact `load_config` decode path
   (`config_json`, `config_diagnostic`);
 - REALITY authentication round trip and session-engine semantics

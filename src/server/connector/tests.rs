@@ -824,3 +824,156 @@ fn landward_xudp_egress_prefers_ipv4_while_direct_keeps_routable_resolver_order(
         Some(v6)
     );
 }
+
+fn same_family_candidates() -> Vec<SocketAddr> {
+    (1..=3)
+        .map(|host| SocketAddr::from(([192, 0, 2, host], 443)))
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn accounted_same_family_keeps_fast_path_and_recycles_a_refusal_immediately() {
+    for refuse in [false, true] {
+        let budget = FdBudget::new(2);
+        let started = Instant::now();
+        let addresses = same_family_candidates();
+        let expected = addresses.clone();
+        let (winner, permit) = race_with(
+            test_planner(DialPolicy::Ipv4Only, 250),
+            addresses.clone(),
+            started + Duration::from_secs(10),
+            Duration::from_secs(10),
+            Some(budget.clone()),
+            move |address| {
+                let first = address == expected[0];
+                async move {
+                    if first && refuse {
+                        return Err(io::ErrorKind::ConnectionRefused.into());
+                    }
+                    time::sleep(Duration::from_millis(20)).await;
+                    Ok(address)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, addresses[usize::from(refuse)]);
+        assert_eq!(started.elapsed(), Duration::from_millis(20));
+        assert_eq!(budget.peak_in_use(), 1);
+        drop(permit);
+        assert_eq!(budget.in_use(), 0);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn silent_address_overlaps_only_when_a_second_permit_is_available() {
+    for capacity in [1, 2, 3] {
+        let budget = FdBudget::new(capacity);
+        let held = (capacity == 3).then(|| budget.try_acquire(2).unwrap());
+        let started = Instant::now();
+        let mut addresses = same_family_candidates();
+        addresses.truncate(2);
+        let silent = addresses[0];
+        let (winner, permit) = race_with(
+            test_planner(DialPolicy::Ipv4Only, 250),
+            addresses.clone(),
+            started + Duration::from_secs(10),
+            Duration::from_secs(10),
+            Some(budget.clone()),
+            move |address| async move {
+                if address == silent {
+                    std::future::pending::<()>().await;
+                }
+                Ok(address)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, addresses[1]);
+        let expected = if capacity == 2 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
+        assert_eq!(started.elapsed(), expected);
+        assert_eq!(budget.peak_in_use(), capacity);
+        drop(held);
+        assert_eq!(budget.in_use(), 1);
+        drop(permit);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn two_silent_same_family_candidates_leave_time_for_the_last_address() {
+    let started = Instant::now();
+    let budget = FdBudget::new(8);
+    let addresses = same_family_candidates();
+    let live = addresses[2];
+    let (winner, permit) = race_with(
+        test_planner(DialPolicy::Ipv4Only, 250),
+        addresses,
+        started + Duration::from_secs(12),
+        Duration::from_secs(12),
+        Some(budget.clone()),
+        move |address| async move {
+            if address != live {
+                std::future::pending::<()>().await;
+            }
+            time::sleep(Duration::from_millis(100)).await;
+            Ok(address)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(winner, live);
+    assert_eq!(started.elapsed(), Duration::from_millis(4100));
+    assert_eq!(budget.peak_in_use(), 2);
+    assert_eq!(budget.in_use(), 1);
+    drop(permit);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancelled_or_expired_same_family_race_drops_both_attempts_synchronously() {
+    for cancel in [true, false] {
+        let started = Instant::now();
+        let budget = FdBudget::new(8);
+        let active = Arc::new(AtomicUsize::new(0));
+        let observed = active.clone();
+        let mut dial = Box::pin(race_with(
+            test_planner(DialPolicy::Ipv4Only, 250),
+            same_family_candidates(),
+            started + Duration::from_secs(1),
+            Duration::from_secs(1),
+            Some(budget.clone()),
+            move |_| {
+                let active = observed.clone();
+                async move {
+                    active.fetch_add(1, Ordering::AcqRel);
+                    let _guard = ActiveAttempt(active);
+                    std::future::pending::<io::Result<SocketAddr>>().await
+                }
+            },
+        ));
+        tokio::select! {
+            _ = &mut dial => panic!("dial ended before cancellation"),
+            () = time::sleep(Duration::from_millis(300)) => {}
+        }
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        if cancel {
+            drop(dial);
+        } else {
+            assert!(matches!(
+                dial.await,
+                Err(DestinationConnectError::TimedOut { .. })
+            ));
+            assert_eq!(started.elapsed(), Duration::from_secs(1));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(budget.peak_in_use(), 2);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.underflows(), 0);
+    }
+}

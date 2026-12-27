@@ -1,8 +1,7 @@
 //! LANDING-side Handoff session resume handler.
 //!
-//! Internal to [`crate::server::handoff`]: opens a sealed transfer, reconstructs
-//! TLS application halves, and runs the resumed Vision session. Behavior-
-//! preserving modularization only — no wire, crypto, or trust changes.
+//! TCP sockets and QUIC streams share one transfer verifier, replay cache,
+//! TLS continuation format and destination policy.
 
 use std::{
     sync::Arc,
@@ -12,7 +11,7 @@ use std::{
 use crate::crypto::StaticX25519Key;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     net::TcpStream,
     time::{self, Instant},
 };
@@ -30,14 +29,14 @@ use crate::{
         vless::UserId,
     },
     runtime::{PressureGauge, ResourceGovernor},
-    transport::{relay::RelayStats, tcp_relay::TcpRelay},
+    transport::{QuicStream, RelayDirection, relay::RelayStats, tcp_relay::TcpRelay},
 };
 
 use super::super::{
     connector::{DestinationConnectError, DestinationConnector},
     outbound::{OutboundConnectOutcome, OutboundRegistry},
-    pre_auth::{PreAuthGeneration, begin_authentication},
-    vision::run_resumed_session,
+    pre_auth::{AuthenticationStart, PreAuthGeneration, begin_authentication},
+    vision::{VisionSessionError, run_quic_resumed_session, run_resumed_session},
 };
 use super::error::{HandoffLandingConfigError, HandoffLandingError};
 use crate::config::node::network::NetworkConfig;
@@ -50,7 +49,6 @@ use crate::runtime::policy::ResourceGovernorPolicy;
 /// Every failure before the session relay starts closes the connection with
 /// zero response bytes; LINE observes the close as a transfer rejection.
 #[derive(Clone)]
-
 pub struct HandoffLandingHandler {
     pub(crate) keys: HandoffLandingKeys,
     pub(crate) replay: HandoffReplayCache,
@@ -77,6 +75,11 @@ pub struct HandoffLandingHandler {
 struct LandingEgress {
     registry: OutboundRegistry,
     tag: Arc<str>,
+}
+
+enum LandingStream {
+    Tcp(TcpStream),
+    Quic(QuicStream),
 }
 
 impl HandoffLandingHandler {
@@ -232,9 +235,25 @@ impl HandoffLandingHandler {
     ///
     /// Returns bounded transfer-read, clock, authentication, destination, or
     /// relay errors. Callers must silently close on every error.
-    pub async fn handle(&self, mut inbound: TcpStream) -> Result<RelayStats, HandoffLandingError> {
+    pub async fn handle(&self, inbound: TcpStream) -> Result<RelayStats, HandoffLandingError> {
+        self.handle_stream(LandingStream::Tcp(inbound)).await
+    }
+
+    /// QUIC transport authentication grants no Handoff authority. Each stream
+    /// shares the TCP listener's admission limits, credentials and replay cache.
+    pub(crate) async fn handle_quic(
+        &self,
+        stream: QuicStream,
+    ) -> Result<RelayStats, HandoffLandingError> {
+        self.handle_stream(LandingStream::Quic(stream)).await
+    }
+
+    async fn read_transfer(
+        &self,
+        inbound: &mut (impl AsyncRead + Unpin),
+    ) -> Result<(AuthenticationStart, Vec<u8>), HandoffLandingError> {
         let authentication = begin_authentication(
-            &mut inbound,
+            inbound,
             self.pre_auth_idle_timeout,
             self.authentication_timeout,
             &self.governor,
@@ -243,12 +262,20 @@ impl HandoffLandingHandler {
         )
         .await
         .map_err(HandoffLandingError::from_pre_auth)?;
-        let message = read_transfer_after_first(
-            &mut inbound,
-            authentication.first_byte,
-            authentication.deadline,
-        )
-        .await?;
+        let message =
+            read_transfer_after_first(inbound, authentication.first_byte, authentication.deadline)
+                .await?;
+        Ok((authentication, message))
+    }
+
+    async fn handle_stream(
+        &self,
+        mut inbound: LandingStream,
+    ) -> Result<RelayStats, HandoffLandingError> {
+        let (authentication, message) = match &mut inbound {
+            LandingStream::Tcp(socket) => self.read_transfer(socket).await?,
+            LandingStream::Quic(stream) => self.read_transfer(stream.halves().0).await?,
+        };
         let now = unix_seconds()?;
         let opened = open_transfer(
             &message,
@@ -327,25 +354,56 @@ impl HandoffLandingHandler {
                 stream
             }
         };
-        let (reader_half, writer_half) = inbound.into_split();
-        let (client_reader, client_writer) = resume_application_halves(
-            reader_half,
-            pending,
-            writer_half,
-            tls,
-            key_update_response_pending,
-        );
-        let stats = run_resumed_session(
-            client_reader,
-            client_writer,
-            destination,
-            user_id,
-            prefetched,
-            &self.relay,
-            self.io_timeout,
-        )
-        .await
-        .map_err(HandoffLandingError::Session)?;
+        let stats = match inbound {
+            LandingStream::Tcp(socket) => {
+                let (reader, writer) = socket.into_split();
+                let (client_reader, client_writer) = resume_application_halves(
+                    reader,
+                    pending,
+                    writer,
+                    tls,
+                    key_update_response_pending,
+                );
+                run_resumed_session(
+                    client_reader,
+                    client_writer,
+                    destination,
+                    user_id,
+                    prefetched,
+                    &self.relay,
+                    self.io_timeout,
+                )
+                .await
+                .map_err(HandoffLandingError::Session)?
+            }
+            LandingStream::Quic(mut stream) => {
+                let (reader, writer) = stream.halves();
+                let (client_reader, client_writer) = resume_application_halves(
+                    reader,
+                    pending,
+                    writer,
+                    tls,
+                    key_update_response_pending,
+                );
+                let stats = run_quic_resumed_session(
+                    client_reader,
+                    client_writer,
+                    destination,
+                    user_id,
+                    prefetched,
+                    &self.relay,
+                    self.io_timeout,
+                )
+                .await
+                .map_err(HandoffLandingError::Session)?;
+                stream
+                    .complete(RelayDirection::Downlink, self.io_timeout)
+                    .await
+                    .map_err(VisionSessionError::Relay)
+                    .map_err(HandoffLandingError::Session)?;
+                stats
+            }
+        };
         Ok(RelayStats::new(
             stats.uplink_bytes(),
             stats.downlink_bytes(),
@@ -374,7 +432,7 @@ pub(super) fn resume_tls(state: ExportedTlsState) -> Result<EstablishedTls, Hand
 }
 
 async fn read_transfer_after_first(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     first_byte: u8,
     deadline: Instant,
 ) -> Result<Vec<u8>, HandoffLandingError> {
@@ -393,7 +451,7 @@ async fn read_transfer_after_first(
 }
 
 async fn read_exact_before(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     output: &mut [u8],
     deadline: Instant,
 ) -> Result<(), HandoffLandingError> {

@@ -126,7 +126,7 @@ destination — directly by default, or through the outbound named by the
 listener's `egress` setting (`direct`, `block`, or a declared outbound;
 Handoff never chains) — and resumes the session. During a key-rotation window the landing also accepts
 up to two retired pre-shared keys and static key pairs
-(`previousPreSharedKeys`/`previousPrivateKeys`), so peers can rotate without
+(`previousPsks`/`previousPrivateKeys`), so peers can rotate without
 downtime; retired keys are dropped promptly after the window. The landing
 node applies no
 routing policy to the transferred destination and holds live session keys, so
@@ -138,6 +138,11 @@ version 3 (explicit session kind, inbound tag, and sealed Handoff policy
 snapshot). Version-1 and version-2 state are rejected, not converted. The
 deployment and drain boundary for upgrades and rollback is the
 [Handoff operator contract](configuration/handoff.md#deploying-and-rolling-back-the-current-contract).
+
+The optional private QUIC listener uses TLS 1.3 mutual authentication
+and ALPN `rr-handoff/1`. One bidirectional stream carries exactly one HND1
+and the subsequent session bytes. No application acknowledgement, datagram
+or multiplexing header is added. See [ADR 0084](../adr/0084-handoff-over-quic-streams.md).
 
 The TCP connection may likewise be established in advance without changing
 Handoff wire bytes or authority. The first transfer byte ends a bounded

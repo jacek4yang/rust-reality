@@ -1,0 +1,629 @@
+{
+  "title": "Stagger accounted TCP candidates",
+  "adr": "0092",
+  "baseCommit": "072baa075326557158790b10f314010f82736854",
+  "archiveSha256": "69abb4b7358ebcb7a8635833106b91c04186b3c95fc5c2642bd5d48c19ecab04",
+  "probe": "Release library, Rust 1.99.1, Linux x86_64. DestinationConnector::connect_resolved_accounted, pre-resolved TCP loopback addresses in a private user and network namespace. No external resolver, TLS or relay.",
+  "conditions": "Three strace runs per case, CPUs 8\u201311 with concurrent builds. Untraced fast controls are 64 alternating pairs on CPU 8. Allocation counts are current-thread medians over calls 3\u201332.",
+  "cases": {
+    "ok": "Fast first success",
+    "refused": "Immediate TCP refusal, then success",
+    "drop": "Silent first address, then success",
+    "one": "Silent first address with one descriptor",
+    "all": "All silent",
+    "slow": "First outgoing direction delayed by 450 ms"
+  },
+  "outcome": "Retain inline. Reject trial because allocating a futures queue increased healthy dual-address allocations. Under strace, inline had one healthy 7.568 ms outlier. In the separate alternating control refused p95 rose 0.040 ms. The connector future grew by 200 bytes. Short deadlines may expire before all addresses receive an attempt.",
+  "arms": {
+    "base": {
+      "probeSha256": "b7bb11f3f9c2ba74a48760123612a5c19d808afa0ed9243f104eeeee882583b1",
+      "allocationProbeSha256": "7af86205edd3c1c7d74b223f806ffee2d2adbd4dae17f625a87481ade8199c15",
+      "traced": {
+        "ok": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            0.312,
+            0.289,
+            0.293
+          ],
+          "verifiedPayloads": 3
+        },
+        "refused": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            0.531,
+            0.61,
+            0.54
+          ],
+          "verifiedPayloads": 3
+        },
+        "drop": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            5001.484,
+            5001.364,
+            5001.467
+          ],
+          "verifiedPayloads": 3
+        },
+        "one": {
+          "timeoutMs": 6000,
+          "fdLimit": 1,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            3001.851,
+            3006.507,
+            3002.267
+          ],
+          "verifiedPayloads": 3
+        },
+        "all": {
+          "timeoutMs": 800,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            801.832,
+            801.769,
+            801.841
+          ],
+          "verifiedPayloads": 0
+        },
+        "slow": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            451.053,
+            455.923,
+            451.081
+          ],
+          "verifiedPayloads": 3
+        }
+      },
+      "allocation": {
+        "oneIp": {
+          "calls": 4,
+          "bytes": 352,
+          "futureBytes": 1056
+        },
+        "ok": {
+          "calls": 4,
+          "bytes": 416,
+          "futureBytes": 1056
+        },
+        "refused": {
+          "calls": 6,
+          "bytes": 704,
+          "futureBytes": 1056
+        }
+      },
+      "untracedMs": {
+        "ok": [
+          0.107,
+          0.109,
+          0.071,
+          0.104,
+          0.092,
+          0.12,
+          0.079,
+          0.065,
+          0.075,
+          0.07,
+          0.073,
+          0.072,
+          0.073,
+          0.073,
+          0.068,
+          0.084,
+          0.059,
+          0.079,
+          0.079,
+          0.063,
+          0.063,
+          0.073,
+          0.082,
+          0.071,
+          0.096,
+          0.08,
+          0.074,
+          0.08,
+          0.073,
+          0.076,
+          0.076,
+          0.078,
+          0.073,
+          0.062,
+          0.068,
+          0.063,
+          0.06,
+          0.074,
+          0.076,
+          0.075,
+          0.072,
+          0.098,
+          0.071,
+          0.071,
+          0.078,
+          0.081,
+          0.072,
+          0.079,
+          0.076,
+          0.077,
+          0.222,
+          0.077,
+          0.07,
+          0.074,
+          0.081,
+          0.071,
+          0.075,
+          0.074,
+          0.076,
+          0.078,
+          0.084,
+          0.077,
+          0.077,
+          0.095
+        ],
+        "refused": [
+          0.12,
+          0.109,
+          0.112,
+          0.112,
+          0.113,
+          0.107,
+          0.099,
+          0.117,
+          0.099,
+          0.09,
+          0.118,
+          0.1,
+          0.098,
+          0.099,
+          0.099,
+          0.1,
+          0.091,
+          0.101,
+          0.101,
+          0.093,
+          0.104,
+          0.104,
+          0.103,
+          0.101,
+          0.102,
+          0.107,
+          0.112,
+          0.1,
+          0.111,
+          0.107,
+          0.1,
+          0.103,
+          0.097,
+          0.099,
+          0.097,
+          0.089,
+          0.09,
+          0.113,
+          0.098,
+          0.097,
+          0.094,
+          0.101,
+          0.093,
+          0.24,
+          0.122,
+          0.099,
+          0.104,
+          0.102,
+          0.1,
+          0.102,
+          0.103,
+          0.106,
+          0.106,
+          0.119,
+          0.12,
+          0.112,
+          0.105,
+          0.108,
+          0.108,
+          0.101,
+          0.107,
+          0.109,
+          0.108,
+          0.118
+        ]
+      }
+    },
+    "trial": {
+      "probeSha256": "228ed9d17022a0ff6ecdd6e8f1fc28d8bc1ae07a36921cf593d0732038edbde7",
+      "allocationProbeSha256": "bfc131eb1e3006e1b2ea05a31a2f3ba1712f95ef39f64b7550f49bc9dc9d8923",
+      "traced": {
+        "ok": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            0.291,
+            0.306,
+            0.276
+          ],
+          "verifiedPayloads": 3
+        },
+        "refused": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            0.447,
+            0.537,
+            0.529
+          ],
+          "verifiedPayloads": 3
+        },
+        "drop": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            251.865,
+            253.551,
+            251.844
+          ],
+          "verifiedPayloads": 3
+        },
+        "one": {
+          "timeoutMs": 6000,
+          "fdLimit": 1,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            3001.427,
+            3002.33,
+            3001.508
+          ],
+          "verifiedPayloads": 3
+        },
+        "all": {
+          "timeoutMs": 800,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            801.413,
+            801.712,
+            801.27
+          ],
+          "verifiedPayloads": 0
+        },
+        "slow": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            251.466,
+            251.334,
+            251.77
+          ],
+          "verifiedPayloads": 3
+        }
+      },
+      "allocation": {
+        "oneIp": {
+          "calls": 4,
+          "bytes": 352,
+          "futureBytes": 1024
+        },
+        "ok": {
+          "calls": 8,
+          "bytes": 1424,
+          "futureBytes": 1024
+        },
+        "refused": {
+          "calls": 11,
+          "bytes": 2152,
+          "futureBytes": 1024
+        }
+      },
+      "untracedMs": {},
+      "patchSha256": "32f4b6718f36a07b79628488715fbf9a3816a332100cc92460491241dabdef1b"
+    },
+    "inline": {
+      "probeSha256": "9a4612e3528589cc5179e54bf8d6b916a4478dbaa7eb6e4ee0c01dbc1edd8edc",
+      "allocationProbeSha256": "f0e7dc7e96ac1b5016c49423ed4a7ffa153e85feb48d4246b17761be8a068538",
+      "traced": {
+        "ok": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            0.986,
+            0.79,
+            7.568
+          ],
+          "verifiedPayloads": 3
+        },
+        "refused": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            1.494,
+            1.386,
+            1.303
+          ],
+          "verifiedPayloads": 3
+        },
+        "drop": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            252.084,
+            251.29,
+            252.106
+          ],
+          "verifiedPayloads": 3
+        },
+        "one": {
+          "timeoutMs": 6000,
+          "fdLimit": 1,
+          "fdPeak": [
+            1,
+            1,
+            1
+          ],
+          "elapsedMs": [
+            3002.571,
+            3002.678,
+            3003.128
+          ],
+          "verifiedPayloads": 3
+        },
+        "all": {
+          "timeoutMs": 800,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            801.565,
+            802.444,
+            802.714
+          ],
+          "verifiedPayloads": 0
+        },
+        "slow": {
+          "timeoutMs": 10000,
+          "fdLimit": 2,
+          "fdPeak": [
+            2,
+            2,
+            2
+          ],
+          "elapsedMs": [
+            253.592,
+            252.5,
+            253.337
+          ],
+          "verifiedPayloads": 3
+        }
+      },
+      "allocation": {
+        "oneIp": {
+          "calls": 4,
+          "bytes": 352,
+          "futureBytes": 1256
+        },
+        "ok": {
+          "calls": 4,
+          "bytes": 416,
+          "futureBytes": 1256
+        },
+        "refused": {
+          "calls": 6,
+          "bytes": 704,
+          "futureBytes": 1256
+        }
+      },
+      "untracedMs": {
+        "ok": [
+          0.097,
+          0.101,
+          0.08,
+          0.092,
+          0.104,
+          0.076,
+          0.078,
+          0.062,
+          0.09,
+          0.074,
+          0.065,
+          0.067,
+          0.069,
+          0.103,
+          0.074,
+          0.068,
+          0.077,
+          0.068,
+          0.067,
+          0.066,
+          0.074,
+          0.074,
+          0.07,
+          0.081,
+          0.081,
+          0.075,
+          0.076,
+          0.076,
+          0.073,
+          0.077,
+          0.081,
+          0.07,
+          0.077,
+          0.062,
+          0.065,
+          0.065,
+          0.065,
+          0.078,
+          0.077,
+          0.07,
+          0.073,
+          0.076,
+          0.076,
+          0.074,
+          0.237,
+          0.072,
+          0.076,
+          0.223,
+          0.073,
+          0.074,
+          0.085,
+          0.076,
+          0.077,
+          0.083,
+          0.085,
+          0.179,
+          0.08,
+          0.078,
+          0.079,
+          0.085,
+          0.078,
+          0.079,
+          0.083,
+          0.09
+        ],
+        "refused": [
+          0.132,
+          0.12,
+          0.091,
+          0.113,
+          0.173,
+          0.124,
+          0.116,
+          0.095,
+          0.098,
+          0.101,
+          0.1,
+          0.1,
+          0.099,
+          0.101,
+          0.213,
+          0.105,
+          0.094,
+          0.099,
+          0.098,
+          0.093,
+          0.099,
+          0.1,
+          0.107,
+          0.107,
+          0.098,
+          0.103,
+          0.136,
+          0.16,
+          0.114,
+          0.113,
+          0.099,
+          0.096,
+          0.109,
+          0.096,
+          0.094,
+          0.098,
+          0.096,
+          0.1,
+          0.102,
+          0.103,
+          0.1,
+          0.113,
+          0.111,
+          0.107,
+          0.102,
+          0.109,
+          0.116,
+          0.1,
+          0.1,
+          0.111,
+          0.112,
+          0.111,
+          0.109,
+          0.108,
+          0.105,
+          0.109,
+          0.116,
+          0.113,
+          0.115,
+          0.108,
+          0.106,
+          0.136,
+          0.115,
+          0.251
+        ]
+      },
+      "patchSha256": "951b17c53718d9e533e372139b8ea0058194685cfc7711330b01006555d229f0"
+    }
+  }
+}

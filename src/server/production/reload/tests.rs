@@ -63,6 +63,56 @@ fn replay_retention_changes_keep_the_previous_generation_and_require_restart() {
 }
 
 #[test]
+fn changing_the_effective_handoff_udp_port_requires_restart() {
+    let base = rotation_config(7443, ROTATION_PSK_A, ROTATION_SECRET_A, &[], &[]);
+    let server = ProductionServer::from_config(base.clone()).expect("landing must compile");
+    let with_port = |port| {
+        let mut node = base.clone().into_node();
+        let NodeConfig::Landing(landing) = &mut node else {
+            panic!("landing fixture")
+        };
+        let crate::config::node::landing::LandingProtocol::Handoff(settings) = &mut landing.landing
+        else {
+            panic!("handoff fixture")
+        };
+        settings.udp_port = Some(port);
+        node
+    };
+    server
+        .runtime
+        .publish(with_port(7443))
+        .expect("explicit default leaves the bound socket unchanged");
+    let previous = server.runtime.load();
+    assert!(matches!(
+        server.runtime.publish(with_port(7444)),
+        Err(RuntimeUpdateError::ListenerTopologyChanged)
+    ));
+    assert!(Arc::ptr_eq(&previous, &server.runtime.load()));
+}
+
+#[test]
+fn quic_endpoint_and_identity_are_cold_but_stream_keys_remain_hot() {
+    let initial = quic_config(Some(8443), ROTATION_PSK_A, &[]);
+    let server = ProductionServer::from_config(initial).expect("landing must compile");
+    server
+        .runtime
+        .publish(quic_config(Some(8443), ROTATION_PSK_A, &[ROTATION_PSK_B]).into_node())
+        .expect("previous PSKs only affect stream authentication");
+    let last_good = server.runtime.load();
+    for candidate in [
+        quic_config(None, ROTATION_PSK_A, &[]),
+        quic_config(Some(9443), ROTATION_PSK_A, &[]),
+        quic_config(Some(8443), ROTATION_PSK_B, &[ROTATION_PSK_A]),
+    ] {
+        assert!(matches!(
+            server.runtime.publish(candidate.into_node()),
+            Err(RuntimeUpdateError::QuicListenerChanged)
+        ));
+        assert!(Arc::ptr_eq(&last_good, &server.runtime.load()));
+    }
+}
+
+#[test]
 fn listener_topology_and_dial_policy_changes_require_restart() {
     let config = entry_config(8443);
     let server = ProductionServer::from_config(config.clone()).expect("server must compile");
@@ -148,6 +198,19 @@ fn rotation_config(
     ))
 }
 
+fn quic_config(quic_port: Option<u16>, psk: [u8; 32], previous: &[[u8; 32]]) -> ValidatedConfig {
+    let mut node = rotation_config(7443, psk, ROTATION_SECRET_A, previous, &[]).into_node();
+    let NodeConfig::Landing(landing) = &mut node else {
+        panic!("landing fixture")
+    };
+    let crate::config::node::landing::LandingProtocol::Handoff(settings) = &mut landing.landing
+    else {
+        panic!("handoff fixture")
+    };
+    settings.quic_port = quic_port;
+    crate::config::semantics::validate(node).expect("valid QUIC fixture")
+}
+
 /// Rotates only the landing's key material, keeping the listener topology
 /// — and therefore hot reload compatibility — intact.
 fn rotated_config(
@@ -187,6 +250,10 @@ fn handoff_handler(
 /// landing authenticates it, the dial fails — proving every
 /// authentication step passed without standing up a destination.
 fn rotation_message(psk: [u8; 32], landing_secret: [u8; 32]) -> Vec<u8> {
+    rotation_message_to(psk, landing_secret, 9)
+}
+
+fn rotation_message_to(psk: [u8; 32], landing_secret: [u8; 32], port: u16) -> Vec<u8> {
     use crate::protocol::{
         handoff::{
             ContinuationState, HandoffPolicySnapshot, HandoffPsk, SessionKind, seal_transfer,
@@ -195,7 +262,7 @@ fn rotation_message(psk: [u8; 32], landing_secret: [u8; 32]) -> Vec<u8> {
     };
     let landing_public = crate::crypto::StaticX25519Key::new(&landing_secret).public_key();
     let suite = CipherSuite::ChaCha20Poly1305Sha256;
-    let destination = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), 9);
+    let destination = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), port);
     let state = ContinuationState::new(
         suite,
         TrafficSecret::from_bytes(suite.hash(), &[0x11; 32]).expect("client secret"),
@@ -229,6 +296,115 @@ fn rotation_message(psk: [u8; 32], landing_secret: [u8; 32]) -> Vec<u8> {
     message
 }
 
+#[tokio::test]
+async fn a_reused_quic_connection_admits_each_stream_against_the_current_landing() {
+    use crate::{
+        protocol::handoff::HandoffError,
+        runtime::AdmissionKind,
+        server::{
+            handoff::{HandoffLandingError, quic::test_dial},
+            production::{ProductionServerError, quic},
+        },
+    };
+    use tokio::time::{Duration, timeout};
+
+    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let xudp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let local = udp.local_addr().unwrap();
+    let tcp_a = unused_loopback_port();
+    let tcp_b = unused_loopback_port();
+    let a = tcp_a.port();
+    let b = tcp_b.port();
+    let config = |first, second, secret: [u8; 32]| {
+        fixture::validated(&format!(
+            r#"{{
+              "role":"landing",
+              "listeners":[
+                {{"port":{first},"ip":"ipv4Only","ipv4":"127.0.0.1"}},
+                {{"port":{second},"ip":"ipv4Only","ipv4":"127.0.0.1"}}
+              ],
+              "landing":{{"protocol":"handoff","psk":"{}","privateKey":"{}","quicPort":{},"udpPort":{}}}
+            }}"#,
+            BASE64_URL_SAFE_NO_PAD.encode(ROTATION_PSK_A),
+            BASE64_URL_SAFE_NO_PAD.encode(secret),
+            local.port(),
+            xudp.local_addr().unwrap().port()
+        ))
+    };
+    let base = config(a, b, ROTATION_SECRET_A);
+    let rotated = config(b, a, ROTATION_SECRET_B);
+    let addresses = [a, b].map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let server = ProductionServer::from_config(base).unwrap();
+    let runtime = Arc::clone(&server.runtime);
+    assert!(matches!(
+        quic::bind(&runtime.load(), &runtime, addresses.iter().copied()),
+        Err(ProductionServerError::Bind { address, .. }) if address == local
+    ));
+    assert_eq!(
+        runtime.fd_budget.in_use(),
+        0,
+        "failed bind must refund the FD"
+    );
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let governor = &runtime.authorities.governor;
+
+    drop((udp, xudp, tcp_a, tcp_b));
+    timeout(
+        Duration::from_secs(5),
+        server.run_until(async {
+            let client = test_dial(local, &ROTATION_PSK_A).await;
+            // The carrier uses one connection permit. Exhaustion resets just the
+            // new stream, leaving the established carrier usable.
+            governor.set_ceiling(AdmissionKind::Connection, 1);
+            let (mut tx, mut rx) = client.open_bi().await.unwrap();
+            tx.write_all(b"x").await.unwrap();
+            assert!(matches!(
+                rx.read(&mut [0]).await,
+                Err(quinn::ReadError::Reset(_))
+            ));
+            governor.set_ceiling(AdmissionKind::Connection, 3);
+
+            let message = rotation_message_to(ROTATION_PSK_A, ROTATION_SECRET_A, port);
+            let (mut first, _response) = client.open_bi().await.unwrap();
+            first.write_all(&message).await.unwrap();
+            let _old = target.accept().await.unwrap();
+            assert_eq!(governor.in_flight(AdmissionKind::Connection), 2);
+
+            // The QUIC socket is associated with the first TCP listener. A
+            // transfer replayed on the second TCP listener must still be spent.
+            let handler = {
+                let snapshot = runtime.load();
+                let ConnectionHandler::Handoff(handler) =
+                    &snapshot.connections[&addresses[1]].handler
+                else {
+                    panic!("Handoff listener")
+                };
+                handler.clone()
+            };
+            assert!(matches!(
+                deliver(&handler, &message).await,
+                HandoffLandingError::Protocol(HandoffError::Replay)
+            ));
+
+            // Reordering the TCP listeners does not change the shared endpoints
+            // or replay cache. Only the new stream should use the new private key.
+            runtime.publish(rotated.into_node()).unwrap();
+            let (mut second, _response) = client.open_bi().await.unwrap();
+            let message = rotation_message_to(ROTATION_PSK_A, ROTATION_SECRET_B, port);
+            second.write_all(&message).await.unwrap();
+            let _new = target.accept().await.unwrap();
+            assert_eq!(governor.in_flight(AdmissionKind::Connection), 3);
+            client.close(0u32.into(), b"test finished");
+            Ok(())
+        }),
+    )
+    .await
+    .expect("QUIC listener, stream rotation and shutdown must be bounded")
+    .unwrap();
+    assert_eq!(governor.in_flight(AdmissionKind::Connection), 0);
+}
+
 async fn deliver(
     handler: &crate::server::handoff::HandoffLandingHandler,
     message: &[u8],
@@ -244,7 +420,7 @@ async fn deliver(
     peer.write_all(message).await.expect("message must write");
     let result = handler.handle(stream).await;
     drop(peer);
-    result.expect_err("a transfer toward the discard port never relays")
+    result.expect_err("a rejected transfer must never relay")
 }
 
 #[tokio::test(flavor = "current_thread")]

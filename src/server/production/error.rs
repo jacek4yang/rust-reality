@@ -36,6 +36,7 @@ pub enum RuntimeUpdateError {
     MissingNxrReplay(SocketAddr),
     MissingHandoffReplay(SocketAddr),
     ListenerTopologyChanged,
+    QuicListenerChanged,
     NetworkDialPolicyChanged,
     DnsPolicyChanged,
     ReplayPolicyChanged,
@@ -70,9 +71,11 @@ impl fmt::Display for RuntimeUpdateError {
                     "Handoff replay cache is missing for listener {address}"
                 )
             }
-            Self::ListenerTopologyChanged => {
-                formatter.write_str("listener addresses require a process restart")
-            }
+            Self::ListenerTopologyChanged => formatter
+                .write_str("listener addresses and Handoff UDP ports require a process restart"),
+            Self::QuicListenerChanged => formatter.write_str(
+                "changing the Handoff QUIC port or its active PSK requires a process restart",
+            ),
             Self::NetworkDialPolicyChanged => {
                 formatter.write_str("network dial policy requires a process restart")
             }
@@ -111,6 +114,7 @@ impl Error for RuntimeUpdateError {
             | Self::MissingNxrReplay(_)
             | Self::MissingHandoffReplay(_)
             | Self::ListenerTopologyChanged
+            | Self::QuicListenerChanged
             | Self::NetworkDialPolicyChanged
             | Self::DnsPolicyChanged
             | Self::ReplayPolicyChanged

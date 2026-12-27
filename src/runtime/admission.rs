@@ -149,6 +149,18 @@ impl ResourceGovernor {
     /// Returns [`AdmissionDenied`] when the selected limit is full, the
     /// pressure state pauses the category, or synchronization is unavailable.
     pub fn try_acquire(&self, kind: AdmissionKind) -> Result<AdmissionPermit, AdmissionDenied> {
+        self.try_acquire_with_reserve::<0>(kind)
+    }
+
+    /// A carrier consumes a connection but needs another for its first session.
+    pub(crate) fn try_acquire_carrier(&self) -> Result<AdmissionPermit, AdmissionDenied> {
+        self.try_acquire_with_reserve::<1>(AdmissionKind::Connection)
+    }
+
+    fn try_acquire_with_reserve<const RESERVE: u64>(
+        &self,
+        kind: AdmissionKind,
+    ) -> Result<AdmissionPermit, AdmissionDenied> {
         if let Some(gauge) = &self.inner.pressure
             && !gauge.state().admits(kind)
         {
@@ -156,7 +168,7 @@ impl ResourceGovernor {
         }
         let permit = self
             .pool(kind)
-            .try_acquire()
+            .try_acquire_with_reserve::<RESERVE>()
             .ok_or(AdmissionDenied::Limit(kind))?;
         Ok(AdmissionPermit {
             kind,

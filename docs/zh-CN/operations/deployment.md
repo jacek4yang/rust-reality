@@ -122,6 +122,10 @@ sudo iptables -A INPUT -p udp --dport 7443 -s <entry-node-address> -j ACCEPT
 sudo iptables -A INPUT -p udp --dport 7443 -j DROP
 ```
 
+如果启用 [Handoff TCP 的 QUIC 流](../configuration/handoff.md#通过-quic-流承载-tcp-会话)，
+对新增的 UDP 端口（例如 7444）施加相同的来源限制。保留 LINE 对 TCP 7443 和原生
+XUDP 端口的访问。启动后，在 `listener_started` 日志中核对 `landing/quic` 标签和监听地址。
+
 一个从互联网可达的落地节点，就是一个 IP 可以被发现的落地节点，这就把要它的理由抵消
 了。把它绑到私有地址而不是通配地址，这样防火墙配错也不会把它暴露出去：
 
@@ -188,8 +192,10 @@ journalctl -u rust-reality -f
 I/O 失败。不保存端点、用户标签或错误原文。以普通 I/O 错误返回的 DNS 失败仍归入
 `pool_connect_io`，不能仅凭该计数推断更具体原因。
 
-`pool_failure_streak` 与 `pool_backoff_remaining_ms` 表示当前推测性拨号的连续失败
-和剩余退避时间；后者向下取整到毫秒。成功连接被接纳进入就绪池后，两者归零。
+`pool_failure_streak` 表示连续失败轮数。首次失败开始退避，同一退避窗口内的
+其他失败仍逐条计入拨号失败总数，但不会延长本轮退避。恢复时，重试并发量最多
+为最低储备数（储备为零时最多一条），原有上限仍然生效。`pool_backoff_remaining_ms`
+表示剩余退避时间，向下取整到毫秒。成功连接被接纳进入就绪池后，两者归零。
 累计原因计数保留到该池代次销毁。退避不延迟普通冷连接路径。取消的拨号，以及
 连接成功但未被接纳的 socket，不算拨号失败。这些观测不证明对端健康，也不改变
 重试策略。
@@ -229,9 +235,10 @@ sudo systemctl reload rust-reality
 编译不过的候选配置会让当前这一代继续服务，并记录 `configuration_rejected`，完整诊断
 打到 stderr。已建立的连接永远在接纳它们的那一代上跑完。
 
-冷配置需要重启而不是重载：`role`、`listeners`、`network`、`dns`，以及 `runtime` 的每个
-字段。改动其中之一的重载会被指名拒绝。完整表格见
-[热冷一览](../configuration/reference.md#热冷一览)。
+变更 `role`、`listeners`、`network`、`dns` 或 `runtime` 后需要重启。Handoff 落地节点
+变更 `landing.quicPort`、实际 `landing.udpPort`，或在启用 QUIC 时更换当前
+`landing.psk`，也需要先排空会话再重启。LINE 修改 `outbounds.<名字>.quicPort`
+后重载即可。完整表格见[热冷一览](../configuration/reference.md#热冷一览)。
 
 ```shell
 sudo systemctl restart rust-reality

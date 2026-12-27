@@ -136,38 +136,6 @@ pub(crate) fn landing_variant_config(raw: &str, inbound_port: u16) -> Result<Str
     Ok(suites::render_compact(&Value::Object(root)))
 }
 
-pub(crate) fn xray_client_ports(
-    raw: &str,
-    server_port: u16,
-    socks_port: u16,
-) -> Result<String, String> {
-    let mut root = root_object(raw)?;
-    let Some(Value::Array(inbounds)) = root.get_mut("inbounds") else {
-        return Err("generated Xray client has no inbounds array".to_owned());
-    };
-    let Some(Value::Object(inbound)) = inbounds.first_mut() else {
-        return Err("generated Xray client has no first inbound".to_owned());
-    };
-    inbound.insert("port".to_owned(), number(u64::from(socks_port)));
-    let Some(Value::Array(outbounds)) = root.get_mut("outbounds") else {
-        return Err("generated Xray client has no outbounds array".to_owned());
-    };
-    let Some(Value::Object(outbound)) = outbounds.first_mut() else {
-        return Err("generated Xray client has no first outbound".to_owned());
-    };
-    let Some(Value::Object(settings)) = outbound.get_mut("settings") else {
-        return Err("generated Xray client outbound has no settings".to_owned());
-    };
-    let Some(Value::Array(servers)) = settings.get_mut("vnext") else {
-        return Err("generated Xray client has no vnext array".to_owned());
-    };
-    let Some(Value::Object(server)) = servers.first_mut() else {
-        return Err("generated Xray client has no first vnext server".to_owned());
-    };
-    server.insert("port".to_owned(), number(u64::from(server_port)));
-    Ok(suites::render_compact(&Value::Object(root)))
-}
-
 pub(crate) fn identity_for(
     generated: &soak::GeneratedPublicConfig,
     cover_port: u16,

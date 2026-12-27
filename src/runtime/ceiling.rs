@@ -83,7 +83,13 @@ impl CeilingSemaphore {
     /// extra racing acquirer, but never above the hard bound, and the new
     /// ceiling reliably applies to subsequent calls.
     pub(crate) fn try_acquire(&self) -> Option<CeilingPermit> {
-        let ceiling = self.ceiling();
+        self.try_acquire_with_reserve::<0>()
+    }
+
+    /// Leave headroom for other callers in the same CAS that claims a slot.
+    /// A separate occupancy check would let racing acquirers take the last one.
+    pub(crate) fn try_acquire_with_reserve<const RESERVE: u64>(&self) -> Option<CeilingPermit> {
+        let ceiling = self.ceiling().saturating_sub(RESERVE);
         let mut observed = self.in_flight.load(Ordering::Relaxed);
         loop {
             if observed >= ceiling {

@@ -531,11 +531,39 @@ fn check_handoff_udp(
     Ok(())
 }
 
+fn check_quic_port(
+    path: &str,
+    quic_port: Option<u16>,
+    xudp_port: u16,
+) -> Result<(), SemanticError> {
+    if quic_port == Some(0) {
+        return fail(format!("{path}.quicPort"), "must be between 1 and 65535");
+    }
+    if quic_port == Some(xudp_port) {
+        return fail(
+            format!("{path}.quicPort"),
+            format!(
+                "must differ from the Handoff XUDP port ({xudp_port}), which defaults to the TCP port"
+            ),
+        );
+    }
+    Ok(())
+}
+
 fn validate_landing(landing: &LandingConfig) -> Result<(), SemanticError> {
     validate_listeners(&landing.listeners)?;
     reject_client_only_protocol(&landing.listeners)?;
     let outbounds = validate_outbounds(landing.outbounds.as_ref())?;
     validate_landing_protocol(&landing.landing)?;
+    if let LandingProtocol::Handoff(settings) = &landing.landing {
+        for listener in &landing.listeners {
+            check_quic_port(
+                "landing",
+                settings.quic_port,
+                settings.udp_port.unwrap_or(listener.port),
+            )?;
+        }
+    }
     validate_egress(landing, &outbounds)?;
     validate_dns(landing.dns.as_ref())?;
     validate_log(landing.log.as_ref())?;
@@ -796,6 +824,7 @@ fn validate_outbound(path: &str, outbound: &OutboundConfig) -> Result<(), Semant
                 );
             }
             check_handoff_udp(path, settings.udp_port, settings.udp_mtu)?;
+            check_quic_port(path, settings.quic_port, settings.udp_port())?;
         }
     }
     Ok(())

@@ -296,3 +296,46 @@ fn test_directory(name: &str) -> std::path::PathBuf {
 fn cleanup(directory: &std::path::Path) {
     std::fs::remove_dir_all(directory).expect("test directory must be removed");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn send_slots_charge_the_effective_buffer_and_respect_memory_high() {
+    let mut machine = MachineReport::conservative();
+    assert_eq!(machine.send_slots(), 0);
+    machine.memory_total = (512 << 20) - 1;
+    assert_eq!(machine.send_slots(), 0);
+    machine.memory_total += 1;
+    assert_eq!(machine.send_slots(), 1);
+    machine.memory_total = u64::MAX;
+    assert_eq!(machine.send_slots(), 16);
+    machine.memory_high = Some(2 << 30);
+    assert_eq!(machine.send_slots(), 4);
+    machine.memory_high = Some(0);
+    assert_eq!(machine.send_slots(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn keep_autotuning_if_the_explicit_limit_is_small_or_the_system_is_tuned() {
+    use super::supports_larger_send_queue as supported;
+    let tcp = "4096\t16384\t4194304\n";
+    assert!(supported("4194304\n", tcp));
+    assert!(supported("8388608", tcp));
+    for core in ["", "212992", "4194303", "4194304 extra", "4294967296"] {
+        assert!(!supported(core, tcp));
+    }
+    for invalid in [
+        "",
+        "4096",
+        "4096 16384",
+        "0 16384 4194304",
+        "8192 1 4194304",
+        "4096 8192 8388608",
+        "4096 8192 2097152",
+        "4096 8192 4194304 0",
+        "4096 4294967296 4194304",
+        "1 8388608 4194304",
+    ] {
+        assert!(!supported("16777216", invalid));
+    }
+}

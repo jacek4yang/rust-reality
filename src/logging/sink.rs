@@ -586,6 +586,9 @@ pub enum LogEvent {
         /// consumed sequence zero without exposing keys or packet contents.
         #[serde(skip_serializing_if = "Option::is_none")]
         handoff_server_sequence: Option<u64>,
+        /// Actual LINE transport for a completed Handoff TCP session.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        handoff_transport: Option<&'static str>,
         /// The raw-relay pipe capacity was downgraded by kernel pipe-page
         /// limits (skipped when false, so normal connections stay quiet).
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -937,6 +940,40 @@ mod tests {
 
     static TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    fn completion(transport: Option<&'static str>) -> LogEvent {
+        LogEvent::ConnectionCompleted {
+            duration_ms: 0,
+            uplink_bytes: 0,
+            downlink_bytes: 0,
+            uplink_direct: false,
+            downlink_direct: false,
+            relay_backend: None,
+            uplink_direct_at_bytes: 0,
+            downlink_direct_at_bytes: 0,
+            uplink_backend: None,
+            downlink_backend: None,
+            uplink_handoff_delay_us: 0,
+            downlink_handoff_delay_us: 0,
+            handoff_server_sequence: transport.map(|_| 7),
+            handoff_transport: transport,
+            pipe_capacity_downgraded: false,
+        }
+    }
+
+    #[test]
+    fn only_handoff_completions_include_a_transport_in_debug_logs() {
+        let plain = serde_json::to_value(completion(None)).unwrap();
+        assert!(plain.get("handoff_transport").is_none());
+        assert!(plain.get("handoff_server_sequence").is_none());
+        for transport in ["tcp", "quic"] {
+            let event = completion(Some(transport));
+            assert_eq!(event.level(), LogLevel::Debug);
+            let fields = serde_json::to_value(event).unwrap();
+            assert_eq!(fields["handoff_transport"], transport);
+            assert_eq!(fields["handoff_server_sequence"], 7);
+        }
+    }
+
     /// rr-dev qualification (Native benches, Frozen stability) matches these
     /// `event` tags in product logs; a rename would only surface there.
     /// Field values are placeholders: only the tag is asserted.
@@ -1006,25 +1043,7 @@ mod tests {
                 },
                 "accept_error_recovered",
             ),
-            (
-                LogEvent::ConnectionCompleted {
-                    duration_ms: 0,
-                    uplink_bytes: 0,
-                    downlink_bytes: 0,
-                    uplink_direct: false,
-                    downlink_direct: false,
-                    relay_backend: None,
-                    uplink_direct_at_bytes: 0,
-                    downlink_direct_at_bytes: 0,
-                    uplink_backend: None,
-                    downlink_backend: None,
-                    uplink_handoff_delay_us: 0,
-                    downlink_handoff_delay_us: 0,
-                    handoff_server_sequence: None,
-                    pipe_capacity_downgraded: false,
-                },
-                "connection_completed",
-            ),
+            (completion(None), "connection_completed"),
             (
                 LogEvent::ConfigurationPublished { generation: 0 },
                 "configuration_published",

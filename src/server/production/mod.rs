@@ -28,6 +28,7 @@ mod event;
 mod failure;
 mod listener;
 mod monitor;
+mod quic;
 mod reload;
 mod resources;
 mod snapshot;

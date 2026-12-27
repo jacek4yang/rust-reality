@@ -124,3 +124,17 @@ of the law is what it is.
 | [0081](0081-resolve-destinations-at-egress.md) | Resolve destinations at egress | Accepted |
 | [0082](0082-bound-handoff-dns-by-target-and-bytes.md) | Bound Handoff DNS by target and bytes | Accepted |
 | [0083](0083-renew-the-warm-tcp-reserve-before-expiry.md) | Renew the warm TCP reserve before expiry | Accepted |
+| [0084](0084-handoff-over-quic-streams.md) | Carry Handoff TCP sessions on independent QUIC streams | Accepted |
+| [0085](0085-scope-handoff-transport-preferences.md) | Scope Handoff transport preferences to repeated transfers | Accepted |
+| [0086](0086-bound-handoff-probe-wait-and-download-credit.md) | Bound Handoff probe wait and download credit | Accepted |
+| [0087](0087-use-transfer-times-and-bound-quic-recovery.md) | Use transfer times and bound QUIC recovery | Accepted |
+| [0088](0088-refill-warm-tcp-pools-from-observed-demand.md) | Refill warm TCP pools from observed demand | Accepted |
+| [0089](0089-overlap-refills-with-descriptor-headroom.md) | Overlap refills with descriptor headroom | Accepted |
+| [0090](0090-bound-tcp-send-capacity-on-handoff-downloads.md) | Bound TCP send capacity on Handoff downloads | Accepted |
+| [0091](0091-limit-unsent-handoff-download-data.md) | Limit unsent Handoff download data | Accepted |
+| [0092](0092-stagger-accounted-tcp-candidates.md) | Stagger accounted TCP candidates | Accepted |
+| [0093](0093-preserve-active-handoff-cooldowns.md) | Preserve active Handoff cooldowns across small responses | Accepted |
+| [0094](0094-refresh-a-recent-handoff-burst-once.md) | Refresh a recent Handoff burst once | Accepted |
+| [0095](0095-batch-small-handoff-download-reads.md) | Batch small Handoff download reads on limited links | Accepted |
+| [0096](0096-adjust-handoff-download-queues.md) | Adjust Handoff download queues under TCP send pressure | Accepted |
+| [0097](0097-bound-raw-buffer-admission.md) | Bound raw buffer admission and preserve transport ownership | Accepted |

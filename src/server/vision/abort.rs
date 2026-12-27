@@ -180,3 +180,58 @@ impl<C: AbortableSocket, D: AbortableSocket> Drop for DirectionAbortGuard<'_, C,
         arm_abort(self.destination);
     }
 }
+
+/// Hold the client's write half until the transfer commits. A borrowed
+/// linger guard alone cannot suppress Tokio's shutdown-on-drop FIN when
+/// dialing, sealing or submitting HND1 fails or is cancelled.
+pub(super) struct PendingHandoffWriter(Option<OwnedWriteHalf>);
+
+impl PendingHandoffWriter {
+    pub(super) fn new(writer: OwnedWriteHalf) -> Self {
+        Self(Some(writer))
+    }
+
+    pub(super) fn release(mut self) -> OwnedWriteHalf {
+        self.0
+            .take()
+            .expect("only the consuming release takes the writer")
+    }
+}
+
+impl Drop for PendingHandoffWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            arm_abort(&writer);
+            writer.release_aborted();
+        }
+    }
+}
+
+/// Whole TCP peer of a QUIC stream. Borrowed split halves do not send a FIN
+/// on drop. Cancellation releases both borrows before this owner can reset and
+/// close the socket, including when one direction has already completed.
+pub(super) struct QuicTcpPeer {
+    pub(super) socket: TcpStream,
+    completed: bool,
+}
+
+impl QuicTcpPeer {
+    pub(super) fn new(socket: TcpStream) -> Self {
+        Self {
+            socket,
+            completed: false,
+        }
+    }
+
+    pub(super) fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for QuicTcpPeer {
+    fn drop(&mut self) {
+        if !self.completed {
+            arm_abort(&self.socket);
+        }
+    }
+}

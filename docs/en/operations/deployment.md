@@ -138,6 +138,11 @@ sudo iptables -A INPUT -p udp --dport 7443 -s <entry-node-address> -j ACCEPT
 sudo iptables -A INPUT -p udp --dport 7443 -j DROP
 ```
 
+If you enable [QUIC streams for Handoff TCP](../configuration/handoff.md#optional-quic-streams-for-tcp),
+apply the same source restriction to the additional UDP port, for example
+7444. Keep both TCP 7443 and the native XUDP port open to LINE. At startup,
+check for `listener_started` with tag `landing/quic` and the expected address.
+
 A landing reachable from the internet is a landing whose IP can be discovered,
 which defeats the reason for having one. Bind it to its private address rather
 than the wildcard, so a firewall mistake does not expose it:
@@ -218,10 +223,14 @@ contain no endpoint, user label or error-message text. DNS failures that arrive
 as an unclassified I/O error remain in `pool_connect_io`; do not infer a more
 specific cause from that counter alone.
 
-`pool_failure_streak` and `pool_backoff_remaining_ms` describe the pool's current
-speculative retry state; the latter is rounded down to whole milliseconds.
-They return to zero when a successful connection is admitted to the ready
-pool. Cumulative reason counters remain until that pool generation is dropped.
+`pool_failure_streak` counts consecutive failed retry rounds. The first
+failure opens a backoff window. Other failures within it still count toward
+the per-dial totals without extending that window. While recovering, the
+pool limits concurrent retries to its minimum reserve (one if the reserve
+is zero), subject to its usual bounds. `pool_backoff_remaining_ms` is the
+remaining wait rounded down to whole milliseconds. Both fields return to
+zero when a successful connection is admitted to the ready pool.
+Cumulative reason counters remain until that pool generation is dropped.
 The backoff does not delay the ordinary cold connection path. Cancelled dials
 and successfully connected sockets discarded before admission are not dial
 failures. These observations do not prove peer health or change retry policy.
@@ -266,10 +275,12 @@ A candidate that fails to compile leaves the current generation serving and
 logs `configuration_rejected` with the full diagnostic on stderr. Established
 connections always finish on the generation that admitted them.
 
-Cold settings need a restart rather than a reload: `role`, `listeners`,
-`network`, `dns`, and every `runtime` field. A reload that changes one is
-refused by name. The complete table is
-[the reload summary](../configuration/reference.md#reload-summary).
+Restart for changes to `role`, `listeners`, `network`, `dns`, or `runtime`.
+On Handoff LANDING, changes to `landing.quicPort`, the effective
+`landing.udpPort`, or the active `landing.psk` with QUIC enabled also
+require a restart. Drain active sessions first. On LINE, changes to
+`outbounds.<name>.quicPort` take effect on reload. See the
+[reload summary](../configuration/reference.md#reload-summary).
 
 ```shell
 sudo systemctl restart rust-reality
