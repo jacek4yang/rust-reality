@@ -57,6 +57,9 @@
   Direct 由 LINE 解析，NXR 和 Handoff 由 LANDING 解析。IP 分流规则需要时，LINE 也会查询。
   **从 v2.5.0 之前的版本升级时，先升级 LANDING，再升级 LINE。** 旧版接收端可能
   丢弃以域名为目标的数据报。升级后请分别使用 IP 地址和域名测试 XUDP 回包。
+- Handoff 默认使用 TCP。在两端配置[独立的 UDP 端口](docs/zh-CN/configuration/handoff.md#通过-quic-流承载-tcp-会话)
+  后，也可以通过已认证的 QUIC 流承载 TCP 会话。LINE 为新会话选择传输方式。
+  已经提交到 LANDING 的会话不能迁移到另一种传输方式。
 - [TCP 预连接池](docs/adr/0083-renew-the-warm-tcp-reserve-before-expiry.md)
   会在空闲连接到期前提前补足最低储备。请求恰好遇到多条连接集中到期时，
   可以省去一次 TCP 建连往返。
@@ -92,7 +95,9 @@
 
 ## 与 Xray-core 的性能对比
 
-v2.5.1 保留下表的历史测量结果及其原始硬件信息。
+本次 Handoff 的测量结果见 [v2.6.0 下载与网页延迟对照](docs/zh-CN/performance.md#v260-发布证据)。
+
+v2.6.0 保留下表的历史测量结果及其原始硬件信息。
 当前密码学实现选择及证据边界见
 [ADR 0028](docs/adr/0028-finalize-the-v2-crypto-provider-set.md)。
 
@@ -217,7 +222,7 @@ GNU 或 musl。公网入站不支持纯 VLESS、仅 TLS 的 VLESS、WebSocket、
 或非 Vision flow。UDP 仅作为 REALITY + Vision 内的 **XUDP** 承载
 （SOCKS5 UDP ASSOCIATE / Mux `0x03`），不是裸 UDP 代理入站。NXR 不是公网协议，一次
 认证请求完成后也不会加密后续载荷。公网协议带有使用未经修改的 Xray-core
-26.7.28 客户端的端到端互操作门禁；部署者仍须根据自己的 VPS 审查威胁模型、
+26.10.31 客户端的端到端互操作门禁。部署者仍须根据自己的 VPS 审查威胁模型、
 防火墙、REALITY 目标和资源限制。
 
 ## 快速开始

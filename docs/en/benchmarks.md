@@ -434,6 +434,27 @@ and RSS growth over the soak with zero transfer failures.
 - Results are measurements of this host and are not a universal
   performance claim.
 
+## v2.6.0 release comparison evidence
+
+[PR #558](https://github.com/jacek4yang/rust-reality/pull/558#issuecomment-8104828656) compares
+the v2.5.1 release executable with the feature build at `57aad878`.
+During v2.6.0 development that build still reported 2.5.1.
+The stock Xray 26.12.22 client sent TLS requests through matching LINE and LANDING
+builds on a local Linux host. Only the private veth hop had a simulated
+100 ms round trip. TCP Handoff and warm connections were enabled.
+
+Each mixed run held a WebSocket open across a 12-second idle period,
+then sent 28 echoes during a download and six concurrent 16 KiB HTTPS
+requests. At 25, 50, 100, 150, 200 and 300 Mbit/s the downloads were 16,
+32, 64, 96, 128 and 192 MiB respectively. Each version ran five times
+per rate. The order rotated across five builds, including v2.4.2, the
+preceding development build and an all-Xray reference. Page timing starts
+at the local SOCKS connection attempt and ends at the first HTTP body byte.
+The reported page value is the median
+of the five run medians. Echo percentiles pool the messages at each rate.
+The standalone downloads used separate runs. The historical Xray tables
+retain their original binaries and hardware attribution.
+
 ## v2.5.1 release comparison evidence
 
 For v2.5.1, [PR #556](https://github.com/jacek4yang/rust-reality/pull/556) compares

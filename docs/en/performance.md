@@ -463,6 +463,42 @@ that is the consensus rule working, and relaxing it is a separate decision.
 The before/after binaries were built from the same tree with only
 `src/protocol/reality/tls13/cover_profile.rs` differing.
 
+## v2.6.0 release evidence
+
+In the [local comparison](benchmarks.md#v260-release-comparison-evidence),
+each arrow goes from v2.5.1 to the v2.6.0 feature build. A stock Xray client
+connected to LINE. LINE used warm TCP Handoff to reach LANDING over a
+100 ms private hop. The last column counts how many of the 140 WebSocket
+replies during downloads took more than 200 ms.
+
+| Mbit/s | MiB/s | Page body median, ms | WSS median, ms | WSS p95, ms | Over 200 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 25 | 2.50 → 2.46 | 552.64 → 321.19 | 136.61 → 142.21 | 298.69 → 298.38 | 25 → 25 |
+| 50 | 4.94 → 5.05 | 512.15 → 293.99 | 120.95 → 125.56 | 300.57 → 300.19 | 20 → 20 |
+| 100 | 9.94 → 10.06 | 865.44 → 272.39 | 259.52 → 113.90 | 299.01 → 300.33 | 123 → 25 |
+| 150 | 14.88 → 14.97 | 630.84 → 357.07 | 176.55 → 140.94 | 203.78 → 171.86 | 20 → 4 |
+| 200 | 19.71 → 19.84 | 565.26 → 320.56 | 135.68 → 127.60 | 152.92 → 149.22 | 0 → 0 |
+| 300 | 23.53 → 29.49 | 455.71 → 301.00 | 109.64 → 124.50 | 123.95 → 141.53 | 0 → 0 |
+
+Separate 64 MiB downloads used v2.4.2, v2.5.1 and the feature build in
+that order below. Each entry aggregates six runs across balanced orders.
+
+| Link | MiB/s | Combined proxy CPU, ms/MiB |
+| --- | ---: | ---: |
+| 100 Mbit/s | 10.07 → 10.08 → 10.08 | 5.37 → 5.26 → 4.35 |
+| Uncapped | 20.15 → 20.33 → 31.82 | 2.74 → 3.20 → 2.15 |
+
+A separate comparison with 12 runs per version at 25 Mbit/s gave 2.50 → 2.54 MiB/s.
+The small difference at that rate changed direction between samples.
+At 100 Mbit/s the median echo was faster but the p95 stayed near 300 ms.
+At 150 Mbit/s the slowest echo took longer (207.0 ms → 222.5 ms).
+At 300 Mbit/s throughput grew by 25.3% and WSS p95 rose by 17.6 ms.
+
+[Sender adjustments](../adr/0096-adjust-handoff-download-queues.md)
+can trade higher interactive latency or CPU time for throughput.
+Download startup can still delay concurrent traffic. Local results
+do not predict a WAN, an uninterrupted failover or a month of uptime.
+
 ## v2.5.1 release evidence
 
 In the [local Handoff comparison](benchmarks.md#v251-release-comparison-evidence),
