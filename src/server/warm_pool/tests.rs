@@ -1620,6 +1620,39 @@ async fn refill_overlap_requires_headroom_even_before_the_first_dial_is_polled()
 }
 
 #[tokio::test]
+async fn a_handoff_hit_above_the_watermark_arms_revisit_without_an_immediate_refill() {
+    use futures_util::FutureExt;
+
+    let policy = WarmConnectionPolicy {
+        min_ready: 8,
+        max_ready: 8,
+        ..WarmConnectionPolicy::default()
+    };
+    let (_fixture, pool) = primed_pool(&policy).await;
+    let pool = pool.with_handoff_startup();
+    let mut controller = Box::pin(super::run_controller(Arc::clone(&pool.inner)));
+    assert!(controller.as_mut().now_or_never().is_none());
+    let initial = pool.snapshot().refill;
+    // Seven ready sockets remain above the watermark of six. Only the
+    // controller's existing maintenance deadline should move earlier.
+    drop(pool.checkout().unwrap());
+    assert!(controller.as_mut().now_or_never().is_none());
+    time::sleep(super::REVISIT - super::ADAPT_INTERVAL).await;
+    assert!(controller.as_mut().now_or_never().is_none());
+    assert_eq!(pool.snapshot().refill, initial);
+    time::sleep(super::ADAPT_INTERVAL * 2).await;
+    assert!(controller.as_mut().now_or_never().is_none());
+    assert_eq!(
+        pool.snapshot().refill,
+        initial + 1,
+        "the new socket also fills the vacancy"
+    );
+    pool.deactivate();
+    assert!(controller.now_or_never().is_some());
+    assert_eq!(pool.inner.fd_budget.in_use(), 0);
+}
+
+#[tokio::test]
 async fn a_handoff_revisit_covers_one_burst_even_across_an_adaptation_tick() {
     use futures_util::StreamExt;
     let policy = WarmConnectionPolicy {
@@ -1687,19 +1720,21 @@ async fn revisit_budget_resets_after_a_gap_and_cannot_exceed_a_batch() {
     }
     assert_eq!(super::lock(&inner.state).revisit, Some(policy.refill_batch));
     let first = time::Instant::now() + super::REVISIT;
-    assert_eq!(
-        super::lock(&inner.state).due_for_renewal(inner.policy, first),
-        2
-    );
+    {
+        let state = super::lock(&inner.state);
+        assert_eq!(state.due_for_renewal(inner.policy, first, 0), 2);
+        assert_eq!(state.due_for_renewal(inner.policy, first, 1), 2);
+        assert_eq!(state.due_for_renewal(inner.policy, first, 2), 1);
+    }
     time::advance(super::ADAPT_INTERVAL).await;
     drop(pool.checkout().unwrap());
     let second = time::Instant::now() + super::REVISIT;
     {
         let mut state = super::lock(&inner.state);
-        assert_eq!(state.due_for_renewal(inner.policy, first), 0);
-        assert_eq!(state.due_for_renewal(inner.policy, second), 1);
+        assert_eq!(state.due_for_renewal(inner.policy, first, 0), 0);
+        assert_eq!(state.due_for_renewal(inner.policy, second, 0), 1);
         state.connect_latency_ewma_ms = 1.0;
-        assert_eq!(state.due_for_renewal(inner.policy, second), 0);
+        assert_eq!(state.due_for_renewal(inner.policy, second, 0), 0);
     }
     pool.deactivate();
     time::resume();
@@ -1707,7 +1742,7 @@ async fn revisit_budget_resets_after_a_gap_and_cannot_exceed_a_batch() {
     drop(pool.checkout().unwrap());
     let state = super::lock(&pool.inner.state);
     assert_eq!(
-        state.due_for_renewal(pool.inner.policy, time::Instant::now() + super::REVISIT),
+        state.due_for_renewal(pool.inner.policy, time::Instant::now() + super::REVISIT, 0),
         0
     );
     drop(state);

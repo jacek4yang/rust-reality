@@ -167,8 +167,11 @@ still suspend refills and clear idle sockets.
 On a Handoff hop with measured TCP setup time of at least 50 ms, LINE
 can replace some idle connections once, eight seconds after a burst.
 Checkouts less than 100 ms apart count together. The limit is the smallest
-of the group size, the steady pool target and one refill batch. An old
-connection can still serve a request while its replacement connects.
+of the group size, the steady pool target and one refill batch. A hit
+above the refill watermark can advance this deadline without triggering
+an immediate dial. A fresh connection that fills a missing reserve slot
+also counts toward the refresh. An old connection can still serve a request
+while its replacement connects.
 These extra TCP handshakes and closes cost traffic even if the user
 does not return. Without another checkout the pool keeps its usual
 renewal schedule. This can reduce delays after a short pause. It does

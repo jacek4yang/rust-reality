@@ -197,6 +197,7 @@ struct PoolInner {
     lifecycle: AtomicU8,
     state: Mutex<PoolState>,
     notify: Notify,
+    rearm_revisit: Notify,
     metrics: PoolMetrics,
     #[cfg(test)]
     before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -325,17 +326,23 @@ impl PoolState {
             .min(limit)
     }
 
-    fn renewal_deadlines(&self, policy: PoolPolicy) -> impl Iterator<Item = Instant> {
+    fn revisit_size(&self, policy: PoolPolicy) -> u32 {
         // A slow private hop may spend two extra flights sending the first
         // response on an aged socket. Refresh at most one observed burst.
-        let revisit = if policy.min_ready > 0
+        if policy.min_ready > 0
             && policy.lifetime > REVISIT
             && self.connect_latency_ewma_ms >= (ADAPT_INTERVAL / 2).as_secs_f64() * 1_000.0
         {
             self.revisit.unwrap_or_default().min(self.target_ready)
         } else {
             0
-        };
+        }
+    }
+
+    fn renewal_deadlines(&self, policy: PoolPolicy, filling: u32) -> impl Iterator<Item = Instant> {
+        // Filling a missing reserve slot puts a fresh socket at the front
+        // of the next burst. Count only the older slots it will still use.
+        let revisit = self.revisit_size(policy).saturating_sub(filling);
         let at = self.last_demand + REVISIT;
         let admission_cutoff = at + policy.lifetime;
         self.ready
@@ -355,9 +362,9 @@ impl PoolState {
             })
     }
 
-    fn due_for_renewal(&self, policy: PoolPolicy, now: Instant) -> u32 {
+    fn due_for_renewal(&self, policy: PoolPolicy, now: Instant, filling: u32) -> u32 {
         saturating_u32(
-            self.renewal_deadlines(policy)
+            self.renewal_deadlines(policy, filling)
                 .filter(|&due| due <= now)
                 .count(),
         )
@@ -516,6 +523,7 @@ impl AdaptiveTcpPool {
                     pressure_resume_at: None,
                 }),
                 notify: Notify::new(),
+                rearm_revisit: Notify::new(),
                 metrics: PoolMetrics {
                     target_ready: AtomicU32::new(policy.min_ready),
                     ..PoolMetrics::default()
@@ -595,6 +603,7 @@ impl AdaptiveTcpPool {
             return None;
         }
 
+        let mut rearm_revisit = false;
         for attempt in 0..MAX_STALE_CHECKS_PER_CHECKOUT {
             let (candidate, ready_after, target_ready) = {
                 let mut state = lock(&self.inner.state);
@@ -615,10 +624,15 @@ impl AdaptiveTcpPool {
                     // consecutive arrivals once, including a cold miss.
                     let gap = now.saturating_duration_since(state.last_demand);
                     if let Some(burst) = &mut state.revisit {
+                        // An unexpired revisit already wakes us in time.
+                        let first = *burst == 0 || gap >= REVISIT;
                         let previous = if gap < ADAPT_INTERVAL { *burst } else { 0 };
                         *burst = previous
                             .saturating_add(1)
                             .min(self.inner.policy.refill_batch);
+                        rearm_revisit = first
+                            && !matches!(state.startup, Startup::Reserved { .. })
+                            && state.revisit_size(self.inner.policy) > 0;
                     }
                     state.last_demand = now;
                 }
@@ -649,6 +663,8 @@ impl AdaptiveTcpPool {
             drop(candidate.ready_permit);
             if ready_after <= low_watermark(target_ready) {
                 self.inner.notify.notify_one();
+            } else if rearm_revisit {
+                self.inner.rearm_revisit.notify_one();
             }
             return Some(WarmCheckout {
                 connection: candidate.connection,
@@ -759,11 +775,8 @@ async fn run_controller(inner: Arc<PoolInner>) {
     let mut resource_pressure = inner.authority.pressure.state();
     let mut fd_pressure = inner.fd_budget.pressure();
     prune_and_adjust(&inner, Instant::now());
-    loop {
-        if inner.lifecycle.load(Ordering::Acquire) != LIFECYCLE_ACTIVE {
-            break;
-        }
-        reconcile(&inner, &mut dials);
+    reconcile(&inner, &mut dials);
+    while inner.lifecycle.load(Ordering::Acquire) == LIFECYCLE_ACTIVE {
         #[cfg(test)]
         if let Some(before_wait) = lock(&inner.before_wait).take() {
             before_wait();
@@ -814,7 +827,16 @@ async fn run_controller(inner: Arc<PoolInner>) {
                 prune_and_adjust(&inner, now);
                 maintenance.as_mut().reset(next_maintenance_deadline(&inner, now));
             }
+            () = inner.rearm_revisit.notified() => {
+                // Preserve earlier work and coalesce hits above the watermark.
+                let at = lock(&inner.state).last_demand + REVISIT;
+                if at < maintenance.deadline() {
+                    maintenance.as_mut().reset(at);
+                }
+                continue;
+            }
         }
+        reconcile(&inner, &mut dials);
     }
     drop(dials);
     let mut state = lock(&inner.state);
@@ -877,7 +899,7 @@ fn next_maintenance_deadline(inner: &PoolInner, now: Instant) -> Instant {
     if let Some(oldest) = state.ready.front() {
         next = next.min(oldest.expires_at + Duration::from_millis(1));
     }
-    for due in state.renewal_deadlines(inner.policy) {
+    for due in state.renewal_deadlines(inner.policy, 0) {
         if due > now {
             next = next.min(due);
         }
@@ -1050,7 +1072,8 @@ fn reconcile(inner: &Arc<PoolInner>, dials: &mut FuturesUnordered<DialFuture>) {
     } else {
         (0, 0)
     };
-    let reserve = missing_reserve.saturating_add(state.due_for_renewal(inner.policy, now));
+    let reserve =
+        missing_reserve.saturating_add(state.due_for_renewal(inner.policy, now, missing_reserve));
     // Keep ordinary refills unchanged. Only overlap old and new connections
     // when there is room for both candidate addresses of each speculative dial.
     let wanted =
@@ -1154,7 +1177,7 @@ fn handle_dial_completion(inner: &Arc<PoolInner>, outcome: DialOutcome) {
             let permit = vacant.then(|| inner.authority.try_ready()).flatten();
             let ready_permit = if let Some(permit) = permit {
                 permit
-            } else if state.due_for_renewal(inner.policy, now) > 0 {
+            } else if state.due_for_renewal(inner.policy, now, 0) > 0 {
                 let Some(retired) = state.ready.pop_front() else {
                     return;
                 };
